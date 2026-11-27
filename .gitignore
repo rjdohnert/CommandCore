@@ -1,0 +1,21 @@
+# Intermediate and debug symbols
+*.obj
+*.pdb
+*.ilk
+*.exp
+bin/*.dll
+
+# Test artifacts and temporary files
+bin/fuzz_parsers.exe
+bin/cmdc_modular_check.exe
+bin/dir.txt
+test_out.txt
+build-execution.log
+
+# IDE configuration
+.vscode/
+
+# Temporary unpackaged release folders and test files
+dist/test_install/
+dist/test.json
+dist/CommandCore-*/

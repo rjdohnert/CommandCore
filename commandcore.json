@@ -1,0 +1,21 @@
+{
+    "version": "2.6.5-2026",
+    "description": "Enterprise-grade high-performance hybrid Windows command processor and POSIX shell environment.",
+    "homepage": "https://github.com/CommandCore/CommandCore",
+    "license": "BSD-3-Clause",
+    "bin": "bin/cmdc.exe",
+    "shortcuts": [
+        [
+            "bin/cmdc.exe",
+            "CommandCore Shell"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/CommandCore/CommandCore/releases/download/v$version/cmdc.exe"
+            }
+        }
+    }
+}

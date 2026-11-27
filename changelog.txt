@@ -1,0 +1,456 @@
+===============================================================================
+CommandCore (cmdc) - Changelog
+===============================================================================
+
+This changelog summarizes the enhancements, new built-in commands, bug fixes,
+and security and stability hardening implemented in this release.
+
+-------------------------------------------------------------------------------
+1. NEW BUILT-INS, PROCESS SUBSTITUTION & FUZZ TESTING TARGETS
+-------------------------------------------------------------------------------
+
+* Native Process Substitution Syntax ('<(command)')
+  - Implemented anonymous Win32 named pipes ('\\.\pipe\cmdc_procsub_<pid>_<seq>')
+    for inline process substitution.
+  - Subcommands run in dedicated worker threads streaming stdout into FIFO pipes.
+  - Added 's_ExecDepth' protection so inner subshells do not prematurely destroy
+    active named pipes needed by parent commands (e.g. 'diff <(cmd1) <(cmd2)').
+  - Hardened file consumers ('diff'/'fc', 'type', 'comp') to recognize device and pipe
+    paths ('\\.\pipe\...'), bypassing filesystem attribute checks and avoiding non-seekable
+    UTF-8 BOM seek failures.
+
+* New Utility Built-in Commands
+  - 'sudo' / 'elevate': Escalates commands to elevated Administrator privileges via
+    Win32 'ShellExecuteExW' with 'runas' and UAC prompt, waiting for process completion
+    and capturing the elevated exit code. Opens an elevated console when called without args.
+  - 'open' / 'explore': Shell executive shortcut to launch files with their default
+    Windows application association, open folders in Explorer, or navigate to URLs.
+  - 'column': Aligns delimited text into clean multi-column tables ('-t') with custom
+    delimiters ('-s') and auto-calculated column widths.
+  - 'ts': Real-time streaming log timestamp filter with unbuffered line flushing, supporting
+    ISO-8601 ('[%Y-%m-%d %H:%M:%S]') and custom strftime format templates.
+  - 'envsubst': Substitutes '$VAR' and '${VAR}' environment variables in text streams and
+    configuration templates from the active Win32 environment block.
+
+* LLVM libFuzzer & Standalone CI Fuzz Testing Target
+  - Integrated 'tests/fuzz/fuzz_parsers.c' and 'tests/fuzz/run_fuzz.ps1'.
+  - Added dual-mode harness supporting LLVM libFuzzer ('LLVMFuzzerTestOneInput') and
+    standalone automated CI runners.
+  - Continuously fuzzes 'awk', 'sed', and 'json' parsers against arbitrary binary noise
+    and seed corpora with redirected stdio isolation.
+
+-------------------------------------------------------------------------------
+2. SECURITY & STABILITY HARDENING
+-------------------------------------------------------------------------------
+
+* NTFS Reparse Point & Circular Junction Loop Guards
+  - Hardened recursive filesystem traversals across 'del /s', 'attrib /s', 'dir /s',
+    'du', 'find', 'delq', 'replace', 'robocopy', 'tar -cf', and 'zip -r' by verifying
+    'FILE_ATTRIBUTE_REPARSE_POINT'. NTFS junctions and symbolic links are prevented
+    from circular self-referencing and unintended traversal into external drive roots.
+  - In 'robocopy' and 'filesync' mirror-purge operations, extra reparse point directories
+    are unlinked directly with 'RemoveDirectoryW' rather than recursing into junction targets.
+
+* Memory Exhaustion & Archive Bomb Protections
+  - RFC 1951 DEFLATE decompression engine capped at 1GB dynamic buffer expansion to
+    defend against zip/gzip decompression bombs.
+  - Initial allocation size in gzip stream decompressor clamped to safe limits (256MB)
+    preventing denial-of-service memory exhaustion from manipulated gzip headers.
+  - RFC 1951 'AlignByte' bit-reader alignment accurately accounts for buffered whole
+    bytes before stored block transitions.
+
+* Machine Debugger ('debug') Memory & Integer Overflow Defenses
+  - Eliminated integer overflow vulnerabilities in dump ('d') and search ('s') subcommands
+    by replacing wrapping checks with safe boundary subtraction ('len > memSize - off').
+  - Implemented 16MB ceiling on dynamic debug memory allocations with zero-initialization
+    of new blocks, preventing memory exhaustion and heap disclosure.
+
+* Recursion & Nesting Depth Limits
+  - Added loop nesting guards ('g_PosixLoopDepth >= 64') to 'while', 'until', and 'for'
+    constructs, and capped script call recursion depth ('s_ScriptCallDepth <= 64'),
+    preventing unhandled stack overflows.
+
+* Process Handle Sanitization & Signal Responsiveness
+  - Hardened pipeline and single command execution to release inherited stdio handles
+    if process attribute allocation fails.
+  - Added 'g_Interrupted' signal polling across file-streaming commands ('type', 'head',
+    'tail', 'sort', 'cut', 'sed', 'more', 'nl', 'rev', 'findstr', 'xdir', 'xdel'),
+    enabling instantaneous Ctrl+C aborts without freezing terminal sessions.
+  - In-place stream editing ('sed -i') automatically discards temporary output files
+    upon interruption, preserving original file integrity.
+
+* Destructive Operations Security Suite ('xdel', 'del'/'erase'/'rm', 'rmdir'/'rd', 'deltree', 'delq'/'eraq', 'robocopy', 'filesync')
+  - Unified non-destructive dry-run preview mode ('/DRYRUN', '--dry-run', '/WHATIF', '--what-if', plus '/T' in 'xdel', '/L' in 'robocopy', and '/N' in 'filesync') across all destructive file and directory operations.
+  - Added global pre-execution confirmation ('/CONFIRM', '--confirm', '/C') and per-item confirmation ('/P', '-i') with full recursive Cancel propagation ('[C]ancel' or '[Q]uit') that unwinds all subdirectory frames and aborts remaining targets immediately, supporting both interactive TTY and piped stdin.
+  - Enforced drive-root ('C:\') and Windows system directory ('%SystemRoot%', 'System32') protection guards across all deletion and mirror-purge commands ('xdel', 'del', 'rmdir', 'deltree', 'delq', 'truncate', 'robocopy /purge|/mir', and 'filesync /d').
+  - Hardened 'RemoveDirectoryRecursiveDepthW' and 'DeltreeNukeRecursiveDepth' to abort immediately on 'g_Interrupted' (Ctrl+C) without mutating parent directory attributes.
+  - Added Overwrite Protection ('/-y', '-i', '/confirm', '-n'/'--no-clobber', '/dryrun', and 'COPYCMD=/-Y') to 'copy' ('cp'), 'move' ('mv'), 'replace', 'unzip', and 'tar -xf', plus strict Zip-Slip traversal segment rejection in 'IsPathSafeForExtraction'.
+  - Added Recycle Bin deletion mode ('/recycle', '--trash') to 'xdel' and 'del', 'sed -i<suffix>' automatic backup support, 'truncate' '/confirm' and '/dryrun' switches, expanded REPL Tab completion for all safety switches, and optional 'CMDC_AUDIT_LOG' destructive-action audit logging.
+  - Hardened 'XdelIsProtectedSystemPath' against Win32 extended-length/device prefixes ('\\?\', '\\.\'), drive-relative root wildcards ('C:*.*'), and multi-asterisk root globs ('C:\**', 'C:\?*').
+  - Upgraded POSIX 'sh' engine with 'case ... in ... esac' pattern matching, '[[ ... ]]' and compound 'test' ('-a', '-o', '==', '!=', '=~'), 'set -u' ('nounset') and 'set -o pipefail', Here-Strings ('<<<') and multi-line 'sh -c' with positional parameters, multi-level 'break N' / 'continue N', standalone '(( expr ))' and 'let' arithmetic evaluation, and a built-in 'awk' stream processor ('Builtin_Awk').
+
+-------------------------------------------------------------------------------
+2. COMPATIBILITY & COMMAND ENGINE ENHANCEMENTS
+-------------------------------------------------------------------------------
+
+* CMD Delimiter Argument Printing ('echo.', 'echo(', 'echo/')
+  - Fixed delimiter-style echo in 'cmdc_dispatcher.c' so that delimiter syntax
+    prints arguments directly (e.g. 'echo.on', 'echo(off') instead of interpreting
+    'on' and 'off' as state toggles. Preserves standard Windows batch script idioms.
+
+* POSIX 'cut' Non-Delimited Line Pass-Through
+  - Updated 'Builtin_Cut' in 'cmdc_text_filters.c' to conform to the POSIX standard:
+    lines that do not contain the specified delimiter character are passed through
+    unmodified rather than outputting empty lines when field index > 1.
+
+* Character Range Expansion in 'tr'
+  - Implemented 'ExpandTrSet' in 'cmdc_text_filters.c' to expand character ranges
+    (e.g., 'a-z', 'A-Z', '0-9') in source and replacement sets rather than treating
+    hyphens literally.
+
+* Network Engine & Proxy Fixes ('curl')
+  - Moved proxy configuration and environment variable detection ('HTTP_PROXY',
+    'HTTPS_PROXY', 'ALL_PROXY') before 'InternetOpenW', passing 'INTERNET_OPEN_TYPE_PROXY'
+    and proxy server strings directly to the session handle.
+  - Fixed duplicate 'Range:' HTTP headers when resuming downloads with explicit
+    '-r' / '--range' arguments.
+
+* File Comparison Resync Reporting & Expanded Buffer ('diff', 'filecomp', 'fc')
+  - In 'DoSingleFileComp', expanded 'MAX_DIFF_LINES' from 128 to 1024 lines to handle
+    large structural divergence between files.
+  - Consecutive diffs exceeding the buffer threshold flush active mismatch blocks and
+    report "Resync failed. Files are too different." instead of silently discarding differing lines.
+
+* POSIX Function-Local Scoping ('local')
+  - Implemented the 'local' built-in command for shell functions in 'cmdc_script_engine.c'.
+  - Added 'LocalVarBackup' frames to 'FunctionFrame' so variables declared via 'local VAR=val'
+    or 'local VAR' are scoped exclusively to the active function call and automatically
+    restored to their previous environment values upon function return.
+
+* Stream JSON Processing & Querying ('json', 'jq')
+  - Enhanced the built-in 'json' parser to support array indexing syntax (e.g. 'items[0]').
+  - Added support for the '.length' query operator (e.g. 'json items.length file.json') to
+    report array element counts or string lengths directly.
+
+* SOCKS Proxy Gateway in 'curl'
+  - Added URL normalization for SOCKS proxy schemes ('socks5://', 'socks4://', 'socks://')
+    in 'cmdc_sys_net.c', translating CLI flags into native WinINet 'socks=host:port' format.
+
+* Job Control Process Suspension ('suspend')
+  - Added the 'suspend' built-in command in 'cmdc_sys_net.c' and 'cmdc_dispatcher.c'.
+  - Users can suspend background jobs into 'JOB_STOPPED' state via 'suspend [%job]',
+    coordinating with 'bg' and 'fg' for seamless thread resumption.
+
+* Version Bump to 2.6.5-2026
+  - Updated 'CMDC_VERSION' in 'src/modules/cmdc_core.h' to '2.6.5-2026'.
+
+* Root Path Formatting in 'filesync'
+  - Fixed path concatenation in 'filesync' to eliminate double-slash anomalies
+    (e.g., 'C:\\*') when synchronizing volume root directories.
+
+* Tab Completion Path Preservation ('cedit')
+  - Enhanced environment variable and intermediate subdirectory tab completion
+    in 'cmdc_cedit.c' (e.g., '%USERPROFILE%\...') preserving intermediate slashes.
+
+-------------------------------------------------------------------------------
+3. TEST SUITE & ENVIRONMENT RESILIENCE
+-------------------------------------------------------------------------------
+
+* Full 139-Test Regression Pass Under Sandboxed Environments
+  - Updated 'tests/run_tests.ps1' so tests validate command semantics without
+    hardcoding privileged host drives or triggering sandbox access violations.
+  - 'subst' uses 'DDD_NO_BROADCAST_SYSTEM' to prevent broadcast stalls during
+    virtual drive creation and handles unprivileged sandbox tokens gracefully.
+  - All 139 regression test cases passing (100% pass rate).
+
+===============================================================================
+CommandCore (cmdc) - Changelog
+Date: November 1, 2026
+===============================================================================
+
+This changelog summarizes the enhancements, new built-in commands, bug fixes,
+and security and stability hardening implemented in this release.
+
+-------------------------------------------------------------------------------
+1. NEW BUILT-IN COMMANDS & ALIASES
+-------------------------------------------------------------------------------
+
+* New Built-in: 'filesync'
+  - High-performance, rsync-like file and directory tree synchronization engine
+    supporting local disks and UNC network shares (\\server\share\path).
+  - Rich qualifier suite:
+      /S, /R, -r         Recursive directory synchronization.
+      /U, -u             Update mode: copy only if source file is newer or size differs.
+      /C, -c             Integrity verify: byte-by-byte post-transfer validation.
+      /D, --delete       Mirror deletion: remove destination files not present in source.
+      /N, -n             Dry-run simulation mode (test without modifying disks).
+      /P, -p             Preserve original file timestamps and attributes (default ON).
+      /B, -b             Backup mode: rename existing files with .bak extension before overwriting.
+      /X <pat>, /X:<pat> Exclude files matching wildcard patterns.
+      /V, -v             Verbose mode: detailed per-file status metrics.
+      /Q, -q             Quiet mode: suppress progress output, report errors only.
+  - Complete operation telemetry reporting scanned files, transferred files,
+    skipped files, verified files, deleted files, total bytes, and elapsed time.
+  - Hardened with recursion depth limits (64 levels max) and automatic reparse
+    point / junction filtering to prevent circular directory loops.
+
+* New Built-in: 'xdel'
+  - CommandCore extended file and directory deletion utility supporting recursive
+    directory sweeping, read-only override, empty directory cleanup, and secure wipe.
+  - Comprehensive flag suite:
+      /S, -s             Recursive deletion through matching subdirectories.
+      /P, -p             Interactive prompt before deleting each individual file [Y/N/A/Q].
+      /R, -r             Force deletion of read-only files (clears read-only attribute).
+      /D, -d             Remove empty subdirectories after file deletion.
+      /O, -o             Overwrite file contents with zeros (secure wipe/shred) before deletion.
+      /N, /Y, -n, -y     Suppress confirmation prompts and delete immediately.
+      @filelist          Process targets listed in a text file (one path per line).
+
+* Extended Directory Browser Enhancements: 'xdir'
+  - Dynamic column width scaling to eliminate filename truncation on modern long paths.
+  - In-memory sorting engine (/O:N, /O:E, /O:S, /O:D, /O:W, /O:G, and reverse '-' prefix).
+  - Dedicated shorthand sort switches: /IX (by extension) and /IW (by cluster slack waste).
+  - Human-readable unit formatting (/H, --human) displaying B, KB, MB, GB, and TB.
+  - Granular attribute filtering (/A:D, /A:-D, /A:R, /A:-R).
+  - Real physical disk allocation reporting via GetCompressedFileSizeW (accurate on
+    NTFS-compressed and sparse files).
+  - Terminal-aware pagination (/P) using console screen buffer height.
+  - Top slack space consumers breakdown under /T telemetry.
+  - Environment variable presets via %DIRCMD% with switch negation support (/-s, /-h, etc.).
+
+* New Command Alias: 'filecomp'
+  - Registered 'filecomp' as a first-class built-in alias for 'diff'.
+  - Updated output format to match CommandCore 'filecomp' styling:
+    "Comparing files <file1> and <file2>", grouped difference blocks separated
+    by five asterisks (*****), and "FC: no differences encountered" on match.
+  - Supports line numbering (/N), case-insensitivity (/C, /I), binary mode (/B),
+    abbreviated output (/A), whitespace compression (/W), and wildcard
+    multi-file comparisons (e.g., "filecomp dir1\*.txt dir2\").
+
+* New Built-in: 'sh' (alias: 'bash') & POSIX Script Enhancements
+  - Built-in 'sh' command supporting inline execution via 'sh -c "<command>"'
+    and POSIX script file execution ('sh script.sh [args...]').
+  - Trailing backslash ('\') multi-line command continuation in POSIX scripts.
+  - Added support for 'set -e' / 'set +e' (errexit) and 'set -x' / 'set +x' (xtrace).
+  - Added POSIX parameter expansions: '${VAR:-default}', '${VAR:=default}',
+    '${VAR:+alternative}', and '${#VAR}' (string length measurement).
+  - Added pattern trimming expansions with slash-resilient wildcard matching:
+    '${VAR#pattern}' (shortest prefix), '${VAR##pattern}' (longest prefix),
+    '${VAR%pattern}' (shortest suffix), and '${VAR%%pattern}' (longest suffix).
+  - Added substring slicing parameter expansion: '${VAR:offset:length}'.
+  - Transparent Windows redirection shims: mapping '/dev/null' to 'NUL',
+    '/tmp[/...]' to '%TEMP%[\...]', and Unix drive letters ('/c/...') to 'C:\...'.
+  - Native Windows environment bridge: automatic '$HOME' -> '%USERPROFILE%' and
+    '$USER' -> '%USERNAME%' fallback mapping.
+  - Relative script and binary resolution: calling './tool' or '.\tool' automatically
+    resolves against 'tool.sh', 'tool.bat', 'tool.cmd', or extensionless scripts
+    bearing a POSIX shebang ('#!').
+  - Added global 'export' built-in verb.
+  - POSIX conditional block execution: multi-line and single-line
+    'if / then / elif / else / fi' supporting nested conditional stacks.
+  - Native Here-Documents: '<< EOF', '<< 'EOF'', and '<<- EOF' feeding multi-line
+    streams directly into standard input with optional variable expansion.
+  - Dot-sourcing built-ins: 'source' and '.' to evaluate scripts directly in the
+    current process environment, preserving exported variables across caller contexts.
+  - Native POSIX Loops: multi-line and single-line 'for ... in ...; do ... done',
+    'while <cond>; do ... done', and 'until <cond>; do ... done'.
+  - Wildcard file glob expansion in 'for' loops (e.g. 'for f in *.h; do ...; done').
+  - Loop flow control: 'break' and 'continue' integrated safely alongside DOS 'BREAK ON/OFF'.
+  - Shell Function Subsystem: full support for 'name() { ... }', 'name () { ... }',
+    'function name { ... }', and 'function name() { ... }'.
+  - Heap-allocated function call frames providing isolated argument contexts
+    ('$1'..'$9', '$#', '$@', '$*') and safe recursive/nested function execution.
+  - Function 'return [code]' terminating function execution early with exit code propagation.
+  - Direct POSIX variable assignment ('IDENTIFIER=val') without requiring 'set' or 'export'.
+  - Single-line chained execution: functions and loops defined on a single line can be
+    followed immediately by chained commands (e.g. 'greet() { ... }; greet World').
+
+-------------------------------------------------------------------------------
+2. INTERACTIVE CONSOLE & REPL ENHANCEMENTS
+-------------------------------------------------------------------------------
+
+* Smooth In-Place Backspace & Line Editing
+  - Eliminated full-line blanking and console flicker when backspacing or deleting.
+  - Keystrokes edit directly in place with immediate visual updates and proper
+    cursor repositioning.
+
+* Prompt Drift & Console Scrolling Correction
+  - Fixed prompt coordinate drifting and runaway scrolling when navigating command
+    history (Up/Down arrow keys) and when editing commands at the bottom console row.
+  - Accurately tracks screen buffer window shifts and clamps cursor bounds.
+
+* Word Navigation & Readline Editing Shortcuts
+  - Ctrl+Left Arrow:  Jump cursor backward by one word.
+  - Ctrl+Right Arrow: Jump cursor forward by one word.
+  - Ctrl+W:           Delete previous word backward from cursor.
+  - Ctrl+U:           Kill/cut entire line from cursor back to start.
+  - Ctrl+K:           Kill/cut entire line from cursor forward to end.
+  - Fixed an off-by-one visual erasure bug in Ctrl+K when running in fallback mode.
+
+* Dynamic Environment Variable Tab Completion
+  - Tab path completion now dynamically expands environment variables in prefixes
+    (e.g., %USERPROFILE%\, %APPDATA%\, %WINDIR%\) while preserving the variable
+    syntax in the user's input line.
+
+-------------------------------------------------------------------------------
+3. NETWORK & UTILITY PARITY IMPROVEMENTS
+-------------------------------------------------------------------------------
+
+* 'curl' Windows CMD Parity & Reliability
+  - Matched standard Windows cmd 'curl' behavior: bare invocation exits with code 2
+    and displays the canonical common options help summary.
+  - Error messages conform to authentic format: "curl: (X) <message>".
+  - Added support for resume downloads (-C) and automated proxy fallback using
+    standard environment variables (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY).
+  - Fixed a critical Use-After-Free and Double-Free defect on HTTP redirects (301,
+    302, 303, 307, 308) with request payloads.
+  - Fixed an in-place string corruption bug during HTTP date header parsing in swscanf_s.
+
+* 'ipconfig' Banner Update
+  - Updated configuration banner from "Windows IP Configuration" to
+    "CommandCore IP Configuration".
+
+* 'osver' Modern OS Version Display
+  - Replaced legacy Service Pack output with dynamic OS version detection
+    (e.g., "25H2", "26H2") queried directly from the Windows NT registry.
+
+* 'xdir' Hidden File Filtering & /A Qualifier
+  - Hidden files are now omitted from extended directory listings by default.
+  - Added /A switch to display all files including hidden and system items.
+
+-------------------------------------------------------------------------------
+4. SECURITY, MEMORY & STABILITY AUDIT
+-------------------------------------------------------------------------------
+
+* Stack Overflow Prevention
+  - Replaced large 128 KB and 64 KB stack buffer allocations in file synchronization
+    and verification routines with dynamic heap allocations (malloc/free).
+  - Heap-allocated recursive path buffers in 'filesync' to reduce call frame sizes
+    from ~42 KB to under 1 KB, eliminating stack overflow risks on deep trees.
+
+* Infinite Loop & Interruption Safety
+  - Added 'g_Interrupted' signal checks across comparison loops in 'diff',
+    'filecomp', and 'comp', ensuring user Ctrl+C interrupts abort immediately
+    even when diffing multi-gigabyte files.
+  - Fixed 'filesync' mirror deletion (/D) to respect active exclusion patterns (/X).
+  - Added O(1) file size pre-checks to 'filesync' checksum validation to guarantee
+    instant failure detection on size mismatches.
+
+-------------------------------------------------------------------------------
+5. DOCUMENTATION & TEST SUITE
+-------------------------------------------------------------------------------
+
+* Drive Navigation & Unix Drive Normalization
+  - 'cd /c', 'cd /d', 'cd /e', and 'cd /c/path' automatically normalize and switch
+    to the target Windows drive (e.g. '/c' -> 'C:\', '/c/Users' -> 'C:\Users').
+  - Preserved authentic Windows CMD behavior: 'cd C:' prints the current working
+    directory of drive C: without changing drives, and 'cd /d C:\' or 'cd C:\' navigates
+    directly.
+  - Interactive prompt support for bare '/c', '/d', '/e' drive shortcuts alongside 'C:', 'D:'.
+
+* Updated Command Reference, User Guide & Internal Help
+  - 'command-reference.md': Full syntax documentation, switch reference, and usage
+    examples for 'filesync', 'filecomp', and the POSIX shell runner (loops, functions,
+    heredocs, dot-sourcing, conditionals, and expansions).
+  - 'user-guide.md': Practical workflows added for network synchronization,
+    mirroring, backup strategies, and exclusion filtering.
+  - Internal Help System ('help' and '/?'):
+    * Added command entries for 'while', 'until', 'continue', and 'sh'.
+    * Updated index and per-command help for 'for', 'break', and 'return' to
+      document POSIX loop behavior, wildcards, and shell function return semantics.
+    * Added full reference in 'help sh' covering loops, functions, parameter
+      expansions, heredocs, and Windows shims.
+
+* Automated Regression Test Suite
+  - Added Tests 136 to 139 to 'tests/run_tests.ps1' covering POSIX shell script runner
+    features: backslash continuation, set -e/-x, parameter expansion, Windows shell
+    compatibility shims (/dev/null, /tmp, HOME/USER bridge, parameter trimming),
+    conditionals (if/then/elif/else/fi), heredocs (<< EOF), dot-sourcing (source/.),
+    loops (for/while/until/break/continue), and shell functions with call stack isolation.
+  - Zero compiler warnings under 'clang -Wall' across both modular sources and the
+    single-file amalgamated build ('src/cmdc.c').
+
+-------------------------------------------------------------------------------
+6. EXTENDED FILE MANAGEMENT: XDIR, XDEL & ADVANCED CONTROLS
+-------------------------------------------------------------------------------
+
+* CommandCore Extended Directory Browser ('xdir')
+  - Dynamic Column Formatting: Dynamically scales the filename column (up to 64 chars)
+    to eliminate path truncation for long filenames and symbolic link annotations.
+  - In-Memory Multi-Key Sorting: Supports '/o:n' (name), '/o:s' (size), '/o:e' (extension),
+    '/o:d' (date/time), '/o:w' (slack/waste), '/o:g' (group directories first), and '-'
+    prefix to reverse sort order. Includes shorthand aliases '/ix' and '/iw'.
+  - Accurate Physical Storage Telemetry: Queries NTFS allocated storage directly via
+    'GetCompressedFileSizeW', resolves volume geometry via 'GetVolumePathNameW', and
+    displays symlink/reparse targets with normalized arrow notation ('name -> target').
+  - Machine-Readable Exports: Added '--json' (valid structured JSON array) and '--csv'
+    (RFC-compliant comma-separated values with headers) for automated script consumption.
+  - Age & Time Filtering: Added '/older:N[d|h]', '/newer:N[d|h]', '/before:YYYY-MM-DD',
+    and '/after:YYYY-MM-DD' filters.
+  - Wildcard Exclusion: Added '/exclude:pattern' and '-x pattern' supporting semicolon-
+    delimited pattern lists.
+
+* CommandCore Extended File & Directory Deletion ('xdel')
+  - Full CommandCore native implementation with zero legacy DR-DOS branding.
+  - Recursive & Batch Processing: Supports recursive directory traversal ('/s'), per-file
+    confirmation prompts ('/p'), forced read-only deletion ('/r'), empty directory pruning
+    ('/d'), non-interactive mode ('/n', '/y'), and textfile target lists ('@filelist').
+  - Reparse Point / Junction Guard: Automatically detects 'FILE_ATTRIBUTE_REPARSE_POINT' on
+    directories; never recurses into NTFS junctions or directory symlinks, preventing
+    accidental target directory destruction. Reparse points are safely unlinked using
+    'RemoveDirectoryW' when '/d' is enabled.
+  - Multi-Pass Secure Wipe (Shredding): Supports '/o' (1-pass zero fill), '/o:3' and
+    '/o:dod' (3-pass DoD 5220.22-M: 0x00, 0xFF, and pseudo-random passes), and arbitrary
+    N-pass wiping ('/o:<N>').
+  - Granular Age & Date Filters: Supports '/older:N[d|h]', '/newer:N[d|h]', '/before:YYYY-MM-DD',
+    and '/after:YYYY-MM-DD'.
+  - Wildcard Exclusions: Added '/exclude:pattern' and '-x pattern' to preserve critical files.
+
+* Interactive REPL Tab-Completion ('cmdc_cedit.c')
+  - Mode 2b switch and flag autocompletion: typing '/' or '-' after 'xdir' or 'xdel'
+    interactively autocompletes and cycles through all available command switches.
+
+-------------------------------------------------------------------------------
+7. ADVANCED POSIX SH UPGRADES (CASE, [[ ]], ARRAYS, PIPED LOOPS, AWK, GETOPTS)
+-------------------------------------------------------------------------------
+
+* Advanced Control Flow & Compound Blocks
+  - 'case ... in ... esac': Multi-pattern '|' matching, wildcard globbing, and nested
+    'case' blocks in both multi-line scripts and single-line invocations.
+  - '[[ ... ]]': Extended conditional expressions supporting '&&', '||', pattern globbing
+    ('==', '!='), substring/regex matching ('=~'), lexicographical '<' / '>', and binary
+    file age/identity operators ('-nt', '-ot', '-ef').
+  - C-Style Arithmetic 'for (( init; cond; step )); do ... done' loops and standalone
+    '(( expr ))' / 'let' arithmetic statements with ternary 'cond ? a : b', compound
+    assignments ('+=', '-=', '*=', '/=', '%='), and '++' / '--'.
+  - Multi-level 'break [N]' and 'continue [N]', piped compound loops ('cmd | while read ...; done'),
+    and '{ cmd1; cmd2; }' brace command groups.
+
+* Indexed Shell Arrays & Variable Modifiers
+  - Support for 'arr=(v1 v2 ...)', 'arr[i]=val', '${arr[i]}', '${arr[@]}', '${arr[*]}',
+    and '${#arr[@]}' / '${#arr[*]}' length expansions.
+  - 'readonly [NAME[=val] ...]': Marks variables as immutable across 'set', 'unset',
+    'read', arithmetic assignments, and array assignments.
+  - 'set -u' ('nounset') and 'set -o pipefail' execution safety modes.
+  - Here-Strings ('cmd <<< "string"') and 'sh -c "cmd" $0 $1 ...' positional argument seeding.
+
+* New & Enhanced POSIX Built-ins
+  - 'command': POSIX command utility supporting '-v' (concise location / executable path),
+    '-V' (verbose type identification), and direct command execution bypassing user-defined
+    shell functions.
+  - 'awk': Built-in stream processor supporting '-F <sep>', '-v var=val', 'BEGIN' / 'END'
+    blocks, pattern/condition rules, '$0', '$1..$NF', 'NR', 'NF', 'print', 'printf', and
+    arithmetic accumulators.
+  - 'eval', 'getopts' (with 'OPTIND' and 'OPTARG'), and 'mktemp' ('-d', '-p', '-t', '-q',
+    and 'XXXXXX' template expansion).
+  - Enhanced 'read': Supports '-r' (raw mode), '-p "prompt"', '-n N', '-d delim', '-s',
+    multi-variable '$IFS' field splitting ('read a b c'), and inline prefix environment
+    assignments ('IFS=: read k v').
+
+* Advanced Parameter Expansion Operators
+  - Parameter Pattern Replacement: '${VAR/pattern/replacement}' (first match),
+    '${VAR//pattern/replacement}' (all matches), '${VAR/#pattern/replacement}' (prefix anchor),
+    '${VAR/%pattern/replacement}' (suffix anchor), and pattern deletion ('${VAR/pattern}').
+  - Parameter Case Modifiers: '${VAR^^}' (uppercase all), '${VAR^}' (uppercase first),
+    '${VAR,,}' (lowercase all), and '${VAR,}' (lowercase first).
+===============================================================================
