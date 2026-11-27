@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>PC/OpenSystems LLC Announces Official Release of CommandCore v2.6.5-2026</title>
+</head>
+<body>
+
+    <h1>Official Release Announcement: CommandCore (cmdc) Version 2.6.5-2026</h1>
+    <p>
+        <strong>Published by:</strong> PC/OpenSystems LLC<br>
+        <strong>Release Version:</strong> 2.6.5-2026<br>
+        <strong>License:</strong> BSD 3-Clause Open Source License<br>
+        <strong>Target Architecture:</strong> Windows x64 (10, 11, Server 2016/2019/2022/2025)
+    </p>
+
+    <hr>
+
+    <h2>Executive Overview</h2>
+    <p>
+        <strong>PC/OpenSystems LLC</strong> is pleased to announce the official general availability of <strong>CommandCore (<code>cmdc.exe</code>) Version 2.6.5-2026</strong>.
+    </p>
+    <p>
+        CommandCore is an enterprise-grade, high-performance command processor, core utility suite, and hybrid DOS Batch and POSIX <code>sh</code> shell environment engineered natively for 64-bit Microsoft Windows. Built as an original, clean-room C implementation against the native Win32 API, CommandCore compiles into a single, compact (~1.1 MB) standalone binary with <strong>zero external runtime dependencies</strong>. It requires no WSL, Cygwin, MSYS2, Python, or .NET runtime, linking exclusively against native Windows system libraries.
+    </p>
+
+    <hr>
+
+    <h2>Key Highlights in Version 2.6.5-2026</h2>
+
+    <h3>1. Hybrid Scripting Engine: Native POSIX <code>sh</code> and DOS Batch</h3>
+    <ul>
+        <li>
+            <strong>Native POSIX <code>sh</code> Runner:</strong> Execute shell scripts (<code>*.sh</code>) and <code>sh -c</code> one-liners natively on Windows. Includes compound flow control (<code>if/elif/else/fi</code>, <code>case/esac</code>, <code>while</code>, <code>until</code>, <code>for</code> loops, C-style arithmetic loops), function definitions, indexed arrays (<code>arr=(...)</code>), here-documents (<code>&lt;&lt; EOF</code>), and parameter expansions (<code>${VAR:-default}</code>, pattern trimming, substring slicing).
+        </li>
+        <li>
+            <strong>Native Process Substitution:</strong> Full support for <code>&lt;(command)</code> syntax using high-speed anonymous Win32 named pipes (<code>\\.\pipe\cmdc_procsub_*</code>), enabling pipeline diffing and streaming without temporary disk files.
+        </li>
+        <li>
+            <strong>Enhanced DOS Batch Engine:</strong> Full backward compatibility with classic batch scripts (<code>*.bat</code>, <code>*.cmd</code>), featuring <code>SETLOCAL</code>/<code>ENDLOCAL</code>, delayed expansion (<code>!VAR!</code>), structured subroutines (<code>GOSUB :label</code> and <code>RETURN</code>), and automated error trapping (<code>ON ERROR GOTO :label</code>).
+        </li>
+    </ul>
+
+    <h3>2. Over 220 Native Built-in Commands</h3>
+    <ul>
+        <li>
+            <strong>Modern Stream and Text Processing:</strong> Native implementations of <code>awk</code>, <code>sed</code> (with in-place editing), <code>json</code>/<code>jq</code>, <code>column</code> (table alignment), <code>ts</code> (real-time timestamping), <code>envsubst</code>, <code>grep</code>/<code>findstr</code>, <code>sort</code>, <code>uniq</code>, <code>cut</code>, <code>tr</code>, <code>tee</code>, <code>wc</code>, and <code>diff</code>/<code>fc</code>.
+        </li>
+        <li>
+            <strong>Built-In Compression and Archiving:</strong> RFC 1951 DEFLATE engine supporting <code>tar</code> (POSIX ustar, <code>-cf</code>, <code>-tf</code>, <code>-xf</code>, <code>-z</code>), <code>zip</code> (recursive <code>-r</code>), <code>unzip</code>, and <code>gzip</code>/<code>gunzip</code> without external tools.
+        </li>
+        <li>
+            <strong>Networking and System Diagnostics:</strong> Integrated <code>curl</code>/<code>wget</code>/<code>http</code>, <code>ping</code>, <code>netstat</code>, <code>ipconfig</code>, <code>dns</code>/<code>nslookup</code>, <code>testport</code>/<code>nc</code>, <code>ps</code>/<code>tasklist</code>, <code>kill</code>, <code>services</code>, <code>reg</code>, and <code>vinfo</code> (NTFS geometry and cluster telemetry).
+        </li>
+        <li>
+            <strong>Cryptographic Checksums:</strong> Hardware-accelerated <code>sha256</code>, <code>md5</code>, <code>crc32</code>, <code>base64</code> encoding/decoding, and <code>uuidgen</code>.
+        </li>
+        <li>
+            <strong>Interactive TUI Editor &amp; Debugger:</strong> Built-in full-screen console text editor (<code>cedit</code>) and a machine-level hex memory inspector and patcher (<code>debug</code>).
+        </li>
+        <li>
+            <strong>Privilege Escalation:</strong> Native <code>sudo</code> and <code>elevate</code> commands to trigger elevated Administrator processes via UAC and capture elevated exit codes.
+        </li>
+    </ul>
+
+    <h3>3. Enterprise Destructive-Operation Guards</h3>
+    <ul>
+        <li>
+            <strong>Root and System Directory Protection:</strong> Built-in barriers prevent accidental recursive deletion or truncation of drive roots (<code>C:\</code>, <code>C:\*.*</code>) and core operating system directories (<code>C:\Windows</code>, <code>C:\Program Files</code>).
+        </li>
+        <li>
+            <strong>NTFS Junction and Symlink Loop Protection:</strong> Traversal engines strictly enforce reparse point boundaries, preventing infinite loops and external drive escapes during recursive operations (<code>del /s</code>, <code>deltree</code>, <code>robocopy</code>, <code>tar</code>, <code>zip</code>).
+        </li>
+        <li>
+            <strong>Safety Switches:</strong> Standard support for dry-run simulation (<code>/dryrun</code>, <code>--dry-run</code>), soft deletion via the Windows Recycle Bin (<code>/recycle</code>), and structured audit logging via <code>CMDC_AUDIT_LOG</code>.
+        </li>
+    </ul>
+
+    <hr>
+
+    <h2>Quality Assurance &amp; Verification</h2>
+    <p>
+        CommandCore v2.6.5-2026 has undergone rigorous testing prior to release:
+    </p>
+    <table border="1" cellpadding="6" cellspacing="0">
+        <thead>
+            <tr>
+                <th>Test Suite</th>
+                <th>Scope</th>
+                <th>Result</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td>Regression Self-Test Suite</td>
+                <td>252 automated integration tests across all commands, parsers, and utilities</td>
+                <td><strong>Passed: 252 / Failed: 0</strong></td>
+            </tr>
+            <tr>
+                <td>Memory Leak &amp; Handle Verification</td>
+                <td>5,000 rapid command execution cycles</td>
+                <td><strong>0 byte heap growth, 0 handle leaks</strong></td>
+            </tr>
+            <tr>
+                <td>Parser Fuzzing</td>
+                <td>Continuous random mutation harness for <code>awk</code>, <code>sed</code>, and <code>json</code> parsers</td>
+                <td><strong>Clean completion (Exit Code 0)</strong></td>
+            </tr>
+            <tr>
+                <td>Resource Audit</td>
+                <td>Win32 handles, file descriptors, and memory tracking across all source modules</td>
+                <td><strong>Balanced</strong></td>
+            </tr>
+        </tbody>
+    </table>
+
+    <hr>
+
+    <h2>Package Contents &amp; Distribution</h2>
+    <p>
+        The official release archive is distributed as <code>CommandCore-v2.6.5-2026-windows-x64.zip</code> (and alias <code>CommandCore-Release.zip</code>) containing:
+    </p>
+    <ul>
+        <li><code>cmdc.exe</code> &mdash; Standalone executable binary (64-bit)</li>
+        <li><code>install.ps1</code> &amp; <code>install.bat</code> &mdash; Automated installers with Windows Terminal fragment registration</li>
+        <li><code>uninstall.bat</code> &mdash; Clean uninstallation script</li>
+        <li><code>command-reference.md</code> &mdash; Complete 220+ command syntax and parameter manual</li>
+        <li><code>user-guide.md</code> &mdash; Hybrid scripting and deployment guide</li>
+        <li><code>changelog.txt</code> &mdash; Comprehensive technical changelog</li>
+        <li><code>README.md</code> &amp; <code>LICENSE</code> &mdash; Project overview and BSD 3-Clause license text</li>
+        <li><code>commandcore.png</code> &mdash; Application and Windows Terminal profile icon</li>
+    </ul>
+
+    <hr>
+
+    <h2>Quick Installation</h2>
+    <p>
+        To install CommandCore system-wide or per-user, extract the distribution archive and run PowerShell:
+    </p>
+    <pre>powershell -ExecutionPolicy Bypass -File .\install.ps1</pre>
+    <p>
+        Or for a per-user installation without Administrator privileges:
+    </p>
+    <pre>powershell -ExecutionPolicy Bypass -File .\install.ps1 -User</pre>
+
+    <hr>
+
+    <h2>Licensing &amp; Support</h2>
+    <p>
+        CommandCore is released under the permissive <strong>BSD 3-Clause License</strong>, permitting free commercial, educational, and personal use.
+    </p>
+    <p>
+        For source code, bug reports, documentation, and enterprise support inquiries, visit:<br>
+        <a href="https://github.com/rjdohnert/CommandCore">https://github.com/rjdohnert/CommandCore</a>
+    </p>
+    <p>
+        <em>Copyright &copy; 2026 PC/OpenSystems LLC. All Rights Reserved.</em>
+    </p>
+
+</body>
+</html>
