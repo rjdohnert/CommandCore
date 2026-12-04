@@ -1083,7 +1083,13 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
             spRet = SearchPathW(NULL, firstTok, L".bat", _countof(resolvedPath), resolvedPath, NULL);
         }
         if (spRet > 0 && spRet < _countof(resolvedPath)) {
-            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti);
+            if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti) < 0) {
+                if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+                if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+                if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+                fwprintf(stderr, L"cmdc: command line too long\n");
+                return 1;
+            }
             pCmd = safeCmd;
         } else {
             for (size_t i = ti; p[i] != L'\0'; i++) {
@@ -1093,34 +1099,41 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
                         wcsncpy_s(candidate, _countof(candidate), p, i);
                         DWORD attr = GetFileAttributesW(candidate);
                         if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candidate, p + i);
-                            pCmd = safeCmd;
+                            if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candidate, p + i) >= 0) {
+                                pCmd = safeCmd;
+                            }
                             break;
                         }
                         wchar_t candExe[MAX_PATH_LEN] = {0};
-                        swprintf_s(candExe, _countof(candExe), L"%s.exe", candidate);
-                        attr = GetFileAttributesW(candExe);
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candExe, p + i);
-                            pCmd = safeCmd;
-                            break;
+                        if (swprintf_s(candExe, _countof(candExe), L"%s.exe", candidate) >= 0) {
+                            attr = GetFileAttributesW(candExe);
+                            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candExe, p + i) >= 0) {
+                                    pCmd = safeCmd;
+                                }
+                                break;
+                            }
                         }
                         /* Try .cmd and .bat for npm, pip, etc. */
                         wchar_t candCmd[MAX_PATH_LEN] = {0};
-                        swprintf_s(candCmd, _countof(candCmd), L"%s.cmd", candidate);
-                        attr = GetFileAttributesW(candCmd);
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candCmd, p + i);
-                            pCmd = safeCmd;
-                            break;
+                        if (swprintf_s(candCmd, _countof(candCmd), L"%s.cmd", candidate) >= 0) {
+                            attr = GetFileAttributesW(candCmd);
+                            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candCmd, p + i) >= 0) {
+                                    pCmd = safeCmd;
+                                }
+                                break;
+                            }
                         }
                         wchar_t candBat[MAX_PATH_LEN] = {0};
-                        swprintf_s(candBat, _countof(candBat), L"%s.bat", candidate);
-                        attr = GetFileAttributesW(candBat);
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candBat, p + i);
-                            pCmd = safeCmd;
-                            break;
+                        if (swprintf_s(candBat, _countof(candBat), L"%s.bat", candidate) >= 0) {
+                            attr = GetFileAttributesW(candBat);
+                            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candBat, p + i) >= 0) {
+                                    pCmd = safeCmd;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -1139,7 +1152,13 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
         wprintf(L"Memory allocation failed for process attributes.\n");
         return 1;
     }
-    InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+        free(attrList);
+        if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+        if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+        if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+        return 1;
+    }
 
     HANDLE inheritHandles[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
     /* Deduplicate: if any two handles are the same, only include unique ones */
@@ -1157,12 +1176,19 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
     if (inheritCount == 2 && inheritHandles[0] == inheritHandles[1]) {
         inheritCount = 1;
     }
-    UpdateProcThreadAttribute(
+    if (!UpdateProcThreadAttribute(
         attrList, 0,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         inheritHandles, (DWORD)(inheritCount * sizeof(HANDLE)),
         NULL, NULL
-    );
+    )) {
+        DeleteProcThreadAttributeList(attrList);
+        free(attrList);
+        if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+        if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+        if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+        return 1;
+    }
 
     STARTUPINFOEXW siEx = { 0 };
     siEx.StartupInfo = si;
@@ -1241,7 +1267,7 @@ int DispatchCommandInternal(wchar_t *cmdLine) {
 /* Dispatch recursion (chained definitions, env-prefix assignments, nested ExecuteCommand) goes through
    DispatchCommandInternalEx; capping it here keeps the stack well inside safe limits even under ASan instrumentation. */
 #define MAX_DISPATCH_DEPTH 16
-static int s_DispatchDepth = 0;
+static __declspec(thread) int s_DispatchDepth = 0;
 static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground);
 
 int DispatchCommandInternalEx(wchar_t *cmdLine, bool inBackground) {
@@ -1263,7 +1289,7 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
     while ((unsigned int)cmdLine[0] == 0xFEFF || (unsigned int)cmdLine[0] == 0xEFBB) {
         cmdLine = TrimWhitespace(cmdLine + 1);
     }
-    if ((unsigned char)cmdLine[0] == 0xEF && (unsigned char)cmdLine[1] == 0xBB && (unsigned char)cmdLine[2] == 0xBF) {
+    if ((unsigned int)cmdLine[0] == 0xEF && (unsigned int)cmdLine[1] == 0xBB && (unsigned int)cmdLine[2] == 0xBF) {
         cmdLine = TrimWhitespace(cmdLine + 3);
     }
 
@@ -1371,7 +1397,10 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
     for (size_t i = 0; i < _countof(g_Aliases); i++) {
         if (g_Aliases[i].used && _wcsicmp(g_Aliases[i].name, verb) == 0) {
             if (args && *args) {
-                swprintf_s(aliasExpanded, _countof(aliasExpanded), L"%s %s", g_Aliases[i].value, args);
+                if (swprintf_s(aliasExpanded, _countof(aliasExpanded), L"%s %s", g_Aliases[i].value, args) < 0) {
+                    fwprintf(stderr, L"cmdc: expanded alias too long\n");
+                    return 1;
+                }
             } else {
                 wcscpy_s(aliasExpanded, _countof(aliasExpanded), g_Aliases[i].value);
             }
@@ -1911,6 +1940,15 @@ static bool ReadRedirectionTarget(wchar_t **pCursor, wchar_t *outTok, size_t max
     return ti > 0;
 }
 
+static INIT_ONCE s_RedirLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION s_RedirLock;
+
+static BOOL CALLBACK InitRedirLock(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&s_RedirLock);
+    return TRUE;
+}
+
 int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     wchar_t *expanded = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
     wchar_t *cleanCmd = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
@@ -1964,6 +2002,8 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     } else {
         ExpandDualVariables(rawSegment, expanded, MAX_CMD_LEN);
         if (g_PosixNounsetError) {
+            free(expanded);
+            free(cleanCmd);
             return 1;
         }
     }
@@ -2066,6 +2106,7 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 wchar_t target[MAX_PATH_LEN] = {0};
                 if (!ReadRedirectionTarget(&p, target, _countof(target))) {
                     wprintf(L"The syntax of the command is incorrect.\n");
+                    if (tempHereStrFile[0]) _wremove(tempHereStrFile);
                     free(expanded);
                     free(cleanCmd);
                     return 1;
@@ -2090,6 +2131,7 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 wchar_t target[MAX_PATH_LEN] = {0};
                 if (!ReadRedirectionTarget(&p, target, _countof(target))) {
                     wprintf(L"The syntax of the command is incorrect.\n");
+                    if (tempHereStrFile[0]) _wremove(tempHereStrFile);
                     free(expanded);
                     free(cleanCmd);
                     return 1;
@@ -2112,23 +2154,33 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     int savedStdin = -1;
     int savedStdout = -1;
     int savedStderr = -1;
+    bool hasRedir = (inFile[0] || outFile[0] || errFile[0] || outToErr || errToOut);
+    if (hasRedir) {
+        InitOnceExecuteOnce(&s_RedirLockOnce, InitRedirLock, NULL, NULL);
+        EnterCriticalSection(&s_RedirLock);
+    }
 
     if (inFile[0]) {
         int inFd = -1;
         const wchar_t *inPath = (_wcsicmp(inFile, L"NUL") == 0) ? L"NUL" : inFile;
         if (_wsopen_s(&inFd, inPath, _O_RDONLY | _O_TEXT, _SH_DENYNO, 0) != 0 || inFd < 0) {
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
             wprintf(L"The system cannot find the file specified: %s\n", inFile);
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
             free(expanded);
             free(cleanCmd);
             return 1;
         }
         fflush(stdin);
         savedStdin = _dup(_fileno(stdin));
-        _dup2(inFd, _fileno(stdin));
+        if (savedStdin >= 0) {
+            _dup2(inFd, _fileno(stdin));
+            HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
+            SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetStdHandle(STD_INPUT_HANDLE, hIn);
+        }
         _close(inFd);
-        HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
-        SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetStdHandle(STD_INPUT_HANDLE, hIn);
     }
 
     if (outFile[0]) {
@@ -2147,44 +2199,80 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 }
                 SetStdHandle(STD_INPUT_HANDLE, hIn);
             }
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
             free(expanded);
             free(cleanCmd);
+            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
             return 1;
         }
         fflush(stdout);
         savedStdout = _dup(_fileno(stdout));
-        _dup2(outFd, _fileno(stdout));
+        if (savedStdout >= 0) {
+            _dup2(outFd, _fileno(stdout));
+            HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
+            SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetStdHandle(STD_OUTPUT_HANDLE, hOut);
+        }
         _close(outFd);
-        HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
-        SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetStdHandle(STD_OUTPUT_HANDLE, hOut);
     }
 
     if (errFile[0]) {
         int errFd = -1;
         const wchar_t *ePath = (_wcsicmp(errFile, L"NUL") == 0) ? L"NUL" : errFile;
         int flags = _O_WRONLY | _O_CREAT | (appendErr ? _O_APPEND : _O_TRUNC) | _O_TEXT;
-        if (_wsopen_s(&errFd, ePath, flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) == 0 && errFd >= 0) {
-            fflush(stderr);
-            savedStderr = _dup(_fileno(stderr));
+        if (_wsopen_s(&errFd, ePath, flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0 || errFd < 0) {
+            wprintf(L"Could not open error file: %s\n", errFile);
+            if (savedStdout != -1) {
+                _dup2(savedStdout, _fileno(stdout));
+                _close(savedStdout);
+                HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
+                if (hOut == INVALID_HANDLE_VALUE || hOut == NULL) {
+                    hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                }
+                SetStdHandle(STD_OUTPUT_HANDLE, hOut);
+            }
+            if (savedStdin != -1) {
+                _dup2(savedStdin, _fileno(stdin));
+                _close(savedStdin);
+                HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
+                if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
+                    hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                }
+                SetStdHandle(STD_INPUT_HANDLE, hIn);
+            }
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
+            free(expanded);
+            free(cleanCmd);
+            return 1;
+        }
+        fflush(stderr);
+        savedStderr = _dup(_fileno(stderr));
+        if (savedStderr >= 0) {
             _dup2(errFd, _fileno(stderr));
-            _close(errFd);
             HANDLE hErr = (HANDLE)_get_osfhandle(_fileno(stderr));
             SetHandleInformation(hErr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
             SetStdHandle(STD_ERROR_HANDLE, hErr);
         }
+        _close(errFd);
     }
 
     if (outToErr) {
         fflush(stdout);
         if (savedStdout == -1) savedStdout = _dup(_fileno(stdout));
-        _dup2(_fileno(stderr), _fileno(stdout));
-        SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+        if (savedStdout >= 0) {
+            _dup2(_fileno(stderr), _fileno(stdout));
+            SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+        }
     } else if (errToOut) {
         fflush(stderr);
         if (savedStderr == -1) savedStderr = _dup(_fileno(stderr));
-        _dup2(_fileno(stdout), _fileno(stderr));
-        SetStdHandle(STD_ERROR_HANDLE, GetStdHandle(STD_OUTPUT_HANDLE));
+        if (savedStderr >= 0) {
+            _dup2(_fileno(stdout), _fileno(stderr));
+            SetStdHandle(STD_ERROR_HANDLE, GetStdHandle(STD_OUTPUT_HANDLE));
+        }
     }
 
     bool wasGroup = false;
@@ -2283,6 +2371,9 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
         }
         SetStdHandle(STD_INPUT_HANDLE, hIn);
         clearerr(stdin);
+    }
+    if (hasRedir) {
+        LeaveCriticalSection(&s_RedirLock);
     }
 
     if (tempHereStrFile[0]) {
@@ -2485,7 +2576,16 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
         InitializeProcThreadAttributeList(NULL, 1, 0, &attrSize);
         PPROC_THREAD_ATTRIBUTE_LIST attrList = (PPROC_THREAD_ATTRIBUTE_LIST)malloc(attrSize);
         if (attrList) {
-            InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+                free(attrList);
+                spawnFailed = true;
+                if (openedIn) CloseHandle(hIn);
+                else SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, origInFlags);
+                if (openedOut) CloseHandle(hOut);
+                else SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, origOutFlags);
+                if (openedErr) CloseHandle(si.hStdError);
+                break;
+            }
             HANDLE inheritHandles[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
             /* Deduplicate: if any two handles are the same, only include unique ones */
             size_t inheritCount = 3;
@@ -2571,6 +2671,20 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
             if (pi[k].hThread) CloseHandle(pi[k].hThread);
         }
         lastRc = 1;
+    } else if (inBackground && stageCount > 0) {
+        size_t lastIdx = stageCount - 1;
+        for (size_t k = 0; k < lastIdx; k++) {
+            if (pi[k].hProcess) CloseHandle(pi[k].hProcess);
+            if (pi[k].hThread) CloseHandle(pi[k].hThread);
+        }
+        int jid = JobsAdd(pi[lastIdx].dwProcessId, pi[lastIdx].hProcess, pi[lastIdx].hThread, pipelineCmd, JOB_RUNNING);
+        if (jid > 0) {
+            wprintf(L"[%d] %lu\n", jid, pi[lastIdx].dwProcessId);
+        } else {
+            CloseHandle(pi[lastIdx].hProcess);
+            CloseHandle(pi[lastIdx].hThread);
+        }
+        lastRc = 0;
     } else {
         while (1) {
             DWORD waitRes = WaitForMultipleObjects((DWORD)procCount, hProcesses, TRUE, 50);
@@ -2622,7 +2736,7 @@ typedef enum ChainOp {
     CHAIN_BG
 } ChainOp;
 
-static int s_ExecDepth = 0;
+static __declspec(thread) int s_ExecDepth = 0;
 
 int ExecuteCommand(wchar_t *cmdLine) {
     cmdLine = TrimWhitespace(cmdLine);

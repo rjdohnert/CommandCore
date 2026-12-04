@@ -137,7 +137,8 @@ void EnsureExtendedPathPrefix(wchar_t *path, size_t maxLen) {
 }
 
 bool ParseSinglePath(const wchar_t *rawPath, wchar_t *outPath, size_t outCount) {
-    if (!rawPath) return false;
+    if (!rawPath || !outPath || outCount == 0) return false;
+    if (wcslen(rawPath) >= MAX_PATH_LEN) return false;
     wchar_t copy[MAX_PATH_LEN];
     wcscpy_s(copy, _countof(copy), rawPath);
     wchar_t *trimmed = TrimWhitespace(copy);
@@ -215,7 +216,7 @@ int ReadWideLine(FILE *stream, wchar_t **lineBuf, size_t *capacity) {
 }
 
 bool EnsureParentDirectories(const wchar_t *filePath) {
-    if (!filePath || !*filePath) return false;
+    if (!filePath || !*filePath || wcslen(filePath) >= MAX_PATH_LEN) return false;
     wchar_t temp[MAX_PATH_LEN];
     wcscpy_s(temp, _countof(temp), filePath);
     for (wchar_t *p = temp; *p; p++) {
@@ -242,6 +243,7 @@ void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
     size_t sLen = wcslen(src);
     wchar_t unquoted[MAX_PATH_LEN] = {0};
     if (sLen >= 2 && s[0] == L'"' && s[sLen - 1] == L'"') {
+        if (sLen - 2 >= _countof(unquoted)) return;
         wcsncpy_s(unquoted, _countof(unquoted), s + 1, sLen - 2);
         s = unquoted;
         sLen = wcslen(s);
@@ -289,7 +291,9 @@ void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
     }
 
     /* 4. Default: copy verbatim */
-    wcscpy_s(dst, dstSize, s);
+    if (wcslen(s) < dstSize) {
+        wcscpy_s(dst, dstSize, s);
+    }
 }
 
 /* ========================================================================= */

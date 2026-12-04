@@ -52,7 +52,7 @@ Run `.sh` scripts and `sh -c "..."` one-liners directly on Windows without exter
 ## Quick Start & Installation
 
 ### Prebuilt Release Package
-Download `CommandCore-v2.6.5-2026-windows-x64.zip` from the Releases page, extract it, and run either installer:
+Download `CommandCore-v2.6.6-2026-windows-x64.zip` from the Releases page, extract it, and run either installer:
 
 #### Option 1: System-Wide Installation (Recommended)
 Installs to `C:\Program Files\CommandCore`, registers `cmdc` in machine `PATH`, installs the `commandcore.png` application icon, and automatically registers a Windows Terminal profile fragment:

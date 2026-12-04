@@ -596,10 +596,6 @@ static bool CopyOneFile(const wchar_t *src, const wchar_t *dst, TransferProgress
         wprintf(L"copy: verification failed for %s\n", dst);
         return false;
     }
-    if (ok && g_CopyOpts.verify && !VerifyCopiedFile(src, dst)) {
-        wprintf(L"copy: verification failed for %s\n", dst);
-        return false;
-    }
     if (!ok) {
         wprintf(L"copy: cannot copy %s to %s (error %lu)\n", src, dst, (unsigned long)err);
     } else if (g_CopyOpts.verbose) {
@@ -1487,6 +1483,7 @@ int Builtin_Dir(wchar_t *target) {
                         if (*p == L'-') {
                             negate = true;
                             p++;
+                            if (!*p) break;
                         }
                         wchar_t attrChar = (wchar_t)towupper(*p);
                         if (attrChar == L'D') {
@@ -1515,6 +1512,7 @@ int Builtin_Dir(wchar_t *target) {
                     if (*p == L'-') {
                         opts.sortReverse = true;
                         p++;
+                        if (!*p) break;
                     }
                     wchar_t sk = (wchar_t)towupper(*p);
                     if (sk == L'G') {
@@ -4026,8 +4024,8 @@ static bool TouchParseIso(const wchar_t *s, SYSTEMTIME *st, ULONGLONG *subTicks,
     } else if (*p == L'+' || *p == L'-') {
         int sign = (*p == L'-') ? -1 : 1;
         p++;
-        int oh = TouchDigits(p, 2);
         if (!iswdigit(p[0]) || !iswdigit(p[1])) return false;
+        int oh = TouchDigits(p, 2);
         p += 2;
         if (*p == L':') p++;
         if (!iswdigit(p[0]) || !iswdigit(p[1])) return false;
@@ -4085,7 +4083,7 @@ int Builtin_Touch(wchar_t *args) {
                         for (size_t fi = 0; fi < fileCount; fi++) free(files[fi]);
                         return 1;
                     }
-                    GetFileTime(h, &refAtime, &refMtime, NULL);
+                    GetFileTime(h, NULL, &refAtime, &refMtime);
                     CloseHandle(h);
                     haveRef = true;
                 } else {
@@ -4777,9 +4775,10 @@ static void DuPrint(uint64_t size, const wchar_t *name, const DuOptions *o) {
 }
 
 static uint64_t DuDir(const wchar_t *path, int depth, const DuOptions *o) {
+    if (depth > 64 || g_Interrupted) return 0;
     uint64_t total = 0;
     wchar_t search[MAX_PATH_LEN];
-    swprintf_s(search, MAX_PATH_LEN, L"%s\\*", path);
+    if (swprintf_s(search, MAX_PATH_LEN, L"%s\\*", path) < 0) return 0;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(search, &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -4788,7 +4787,7 @@ static uint64_t DuDir(const wchar_t *path, int depth, const DuOptions *o) {
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             wchar_t sub[MAX_PATH_LEN];
-            swprintf_s(sub, MAX_PATH_LEN, L"%s\\%s", path, fd.cFileName);
+            if (swprintf_s(sub, MAX_PATH_LEN, L"%s\\%s", path, fd.cFileName) < 0) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 total += DuDir(sub, depth + 1, o);
             } else {
@@ -5331,8 +5330,13 @@ static void RobocopyRecursiveDepth(const wchar_t *src, const wchar_t *dst,
                                    RobocopyStats *stats, int depth) {
     if (g_Interrupted || depth > 64) return;
     stats->totalDirs++;
-    if (!listOnly) {
-        CreateDirectoryRecursiveW(dst);
+    bool dstEnsured = false;
+    if (!listOnly && (depth == 0 || copyEmptySubdirs)) {
+        if (GetFileAttributesW(dst) == INVALID_FILE_ATTRIBUTES) {
+            CreateDirectoryRecursiveW(dst);
+            stats->copiedDirs++;
+        }
+        dstEnsured = true;
     }
 
     /* Heap-allocate path buffers to reduce stack footprint in recursion */
@@ -5391,13 +5395,22 @@ static void RobocopyRecursiveDepth(const wchar_t *src, const wchar_t *dst,
                         stats->copiedFiles++;
                         stats->copiedBytes += fsz.QuadPart;
                         wprintf(L"\t[DRY-RUN] *Newer/Copy*\t%10llu\t%s\n", fsz.QuadPart, fd.cFileName);
-                    } else if (CopyFileW(sChild, dChild, FALSE)) {
-                        stats->copiedFiles++;
-                        stats->copiedBytes += fsz.QuadPart;
-                        wprintf(L"\t*Newer/Copy*\t%10llu\t%s\n", fsz.QuadPart, fd.cFileName);
                     } else {
-                        stats->failedFiles++;
-                        wprintf(L"\t*FAILED*    \t%s\n", fd.cFileName);
+                        if (!dstEnsured) {
+                            if (GetFileAttributesW(dst) == INVALID_FILE_ATTRIBUTES) {
+                                CreateDirectoryRecursiveW(dst);
+                                stats->copiedDirs++;
+                            }
+                            dstEnsured = true;
+                        }
+                        if (CopyFileW(sChild, dChild, FALSE)) {
+                            stats->copiedFiles++;
+                            stats->copiedBytes += fsz.QuadPart;
+                            wprintf(L"\t*Newer/Copy*\t%10llu\t%s\n", fsz.QuadPart, fd.cFileName);
+                        } else {
+                            stats->failedFiles++;
+                            wprintf(L"\t*FAILED*    \t%s\n", fd.cFileName);
+                        }
                     }
                 }
             }
@@ -7601,7 +7614,7 @@ static void XdirParseOptionToken(const wchar_t *token, XdirOptions *opts, wchar_
         if (*p == L':') p++;
         while (*p) {
             bool negate = false;
-            if (*p == L'-') { negate = true; p++; }
+            if (*p == L'-') { negate = true; p++; if (!*p) break; }
             wchar_t ac = (wchar_t)towupper(*p);
             if (ac == L'D') {
                 if (negate) opts->filterFilesOnly = true;
@@ -7620,6 +7633,7 @@ static void XdirParseOptionToken(const wchar_t *token, XdirOptions *opts, wchar_
             if (*p == L'-') {
                 opts->sortReverse = true;
                 p++;
+                if (!*p) break;
             }
             wchar_t sk = (wchar_t)towupper(*p);
             if (sk == L'G') {
@@ -7897,6 +7911,7 @@ static bool XdelSecureWipeFile(const wchar_t *filePath, int passes) {
             }
 
             uint64_t remaining = (uint64_t)sz.QuadPart;
+            bool wipeOk = true;
             while (remaining > 0 && !g_Interrupted) {
                 DWORD toWrite = (remaining > sizeof(buf)) ? (DWORD)sizeof(buf) : (DWORD)remaining;
                 if (fillType == 2) {
@@ -7906,14 +7921,21 @@ static bool XdelSecureWipeFile(const wchar_t *filePath, int passes) {
                     }
                 }
                 DWORD written = 0;
-                if (!WriteFile(hFile, buf, toWrite, &written, NULL) || written == 0) break;
+                if (!WriteFile(hFile, buf, toWrite, &written, NULL) || written == 0) {
+                    wipeOk = false;
+                    break;
+                }
                 remaining -= written;
             }
             FlushFileBuffers(hFile);
+            if (!wipeOk) {
+                CloseHandle(hFile);
+                return false;
+            }
         }
     }
     CloseHandle(hFile);
-    return true;
+    return !g_Interrupted;
 }
 
 static bool XdelIsDirectoryEmpty(const wchar_t *dirPath) {

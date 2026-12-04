@@ -18,6 +18,7 @@ bool IsPathSafeForExtraction(const wchar_t *baseDir, const wchar_t *relPath) {
     if (relPath[0] == L'/' || relPath[0] == L'\\') return false;
 
     /* Strip trailing slashes from relative path */
+    if (wcslen(relPath) >= MAX_PATH_LEN) return false;
     wchar_t cleanRel[MAX_PATH_LEN];
     wcscpy_s(cleanRel, _countof(cleanRel), relPath);
     size_t relLen = wcslen(cleanRel);
@@ -183,15 +184,46 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
     return true;
 }
 
-/* Writes an RFC 1952 gzip stream of `in` using stored (uncompressed) deflate blocks */
+/* Writes an RFC 1952 gzip stream of `in`, compressing with RFC 1951 deflate when <= 64MB */
 static bool GzipStoreStream(FILE *in, FILE *out) {
     /* RFC 1952 GZIP 10-byte header */
     uint8_t hdr[10] = { 0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x0b };
     fwrite(hdr, 1, sizeof(hdr), out);
 
+    uint32_t crc = 0, totalSize = 0;
+    long curPos = ftell(in);
+    if (curPos >= 0 && fseek(in, 0, SEEK_END) == 0) {
+        long endPos = ftell(in);
+        fseek(in, curPos, SEEK_SET);
+        if (endPos > curPos && (endPos - curPos) <= 64L * 1024L * 1024L) {
+            size_t rawLen = (size_t)(endPos - curPos);
+            uint8_t *rawBuf = (uint8_t *)malloc(rawLen);
+            if (rawBuf) {
+                if (fread(rawBuf, 1, rawLen, in) == rawLen) {
+                    crc = CmdcCrc32(rawBuf, rawLen, 0);
+                    totalSize = (uint32_t)rawLen;
+                    uint8_t *compBuf = NULL;
+                    size_t compLen = 0, compCap = rawLen + 64;
+                    if (CmdcDeflateCompress(rawBuf, rawLen, &compBuf, &compLen, &compCap) == CMDC_DEFLATE_OK && compBuf) {
+                        fwrite(compBuf, 1, compLen, out);
+                        free(compBuf);
+                        free(rawBuf);
+                        fwrite(&crc, 1, 4, out);
+                        fwrite(&totalSize, 1, 4, out);
+                        return true;
+                    }
+                    free(compBuf);
+                }
+                free(rawBuf);
+                fseek(in, curPos, SEEK_SET);
+            }
+        }
+    }
+
     bool compSuccess = false;
     uint8_t *buf = (uint8_t *)malloc(32768);
-    uint32_t crc = 0, totalSize = 0;
+    crc = 0;
+    totalSize = 0;
     if (buf) {
         while (1) {
             size_t n = fread(buf, 1, 32768, in);
@@ -313,8 +345,16 @@ int Builtin_Tar(wchar_t *args) {
             return 1;
         }
         wchar_t tarPath[MAX_PATH_LEN];
-        if (gzipped) swprintf_s(tarPath, _countof(tarPath), L"%s.tmp", archivePath);
-        else wcscpy_s(tarPath, _countof(tarPath), archivePath);
+        if (gzipped) {
+            if (swprintf_s(tarPath, _countof(tarPath), L"%s.tmp", archivePath) < 0) {
+                wprintf(L"tar: archive path too long\n");
+                if (inputs) {
+                    for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
+                    free(inputs);
+                }
+                return 1;
+            }
+        } else wcscpy_s(tarPath, _countof(tarPath), archivePath);
         FILE *arc = NULL;
         if (_wfopen_s(&arc, tarPath, L"wb") != 0 || !arc) {
             wprintf(L"tar: cannot open %s for writing.\n", archivePath);
@@ -361,7 +401,10 @@ int Builtin_Tar(wchar_t *args) {
 
     wchar_t readPath[MAX_PATH_LEN];
     if (gzipped) {
-        swprintf_s(readPath, _countof(readPath), L"%s.tmp", archivePath);
+        if (swprintf_s(readPath, _countof(readPath), L"%s.tmp", archivePath) < 0) {
+            wprintf(L"tar: archive path too long\n");
+            return 1;
+        }
         FILE *gzIn = NULL, *tarOut = NULL;
         bool ok = _wfopen_s(&gzIn, archivePath, L"rb") == 0 && gzIn != NULL;
         if (ok) {
@@ -466,15 +509,26 @@ int Builtin_Tar(wchar_t *args) {
                 FILE *out = NULL;
                 if (_wfopen_s(&out, fullOut, L"wb") == 0 && out) {
                     uint64_t rem = fileSize;
+                    uint64_t written = 0;
                     uint8_t buf[512];
+                    bool readOk = true;
                     while (rem > 0) {
                         size_t chunk = (rem > 512) ? 512 : (size_t)rem;
-                        if (fread(buf, 1, 512, arc) != 512) break;
+                        if (fread(buf, 1, 512, arc) != 512) {
+                            readOk = false;
+                            break;
+                        }
                         fwrite(buf, 1, chunk, out);
                         rem -= chunk;
+                        written += chunk;
                     }
                     fclose(out);
-                    extractedBytes += fileSize;
+                    extractedBytes += written;
+                    if (!readOk) {
+                        wprintf(L"tar: unexpected EOF while extracting %s\n", wName);
+                        DeleteFileW(fullOut);
+                        break;
+                    }
                 } else {
                     if (_fseeki64(arc, (long long)skip, SEEK_CUR) != 0) break;
                 }
@@ -540,7 +594,9 @@ typedef struct ZipEndCentral {
 typedef struct ZipEntryMeta {
     char name[256];
     uint32_t crc32;
+    uint32_t compSize;
     uint32_t size;
+    uint16_t method;
     uint32_t offset;
 } ZipEntryMeta;
 
@@ -598,12 +654,39 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     uint16_t nameLen = (uint16_t)strlen(utf8Name);
 
     uint32_t localOffset = (uint32_t)ftell(zipFile);
-    ZipLocalHeader lhdr = { 0x04034b50u, 20, 0, 0, 0, 0, crc, size, size, nameLen, 0 };
+    uint16_t method = 0;
+    uint32_t compSize = size;
+    uint8_t *compBuf = NULL;
+    if (size > 0 && size <= 64u * 1024u * 1024u) {
+        uint8_t *rawBuf = (uint8_t *)malloc(size);
+        if (rawBuf) {
+            if (fread(rawBuf, 1, size, in) == size) {
+                size_t cLen = 0, cCap = (size_t)size + 64;
+                if (CmdcDeflateCompress(rawBuf, size, &compBuf, &cLen, &cCap) == CMDC_DEFLATE_OK &&
+                    compBuf && cLen < (size_t)size) {
+                    method = 8;
+                    compSize = (uint32_t)cLen;
+                } else {
+                    free(compBuf);
+                    compBuf = NULL;
+                }
+            }
+            free(rawBuf);
+            fseek(in, 0, SEEK_SET);
+        }
+    }
+
+    ZipLocalHeader lhdr = { 0x04034b50u, 20, 0, method, 0, 0, crc, compSize, size, nameLen, 0 };
     fwrite(&lhdr, 1, sizeof(lhdr), zipFile);
     fwrite(utf8Name, 1, nameLen, zipFile);
 
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-        fwrite(buf, 1, n, zipFile);
+    if (compBuf && method == 8) {
+        fwrite(compBuf, 1, compSize, zipFile);
+        free(compBuf);
+    } else {
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+            fwrite(buf, 1, n, zipFile);
+        }
     }
     fclose(in);
 
@@ -618,9 +701,11 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     ZipEntryMeta *meta = &(*entries)[(*entryCount)++];
     strncpy_s(meta->name, sizeof(meta->name), utf8Name, _TRUNCATE);
     meta->crc32 = crc;
+    meta->compSize = compSize;
     meta->size = size;
+    meta->method = method;
     meta->offset = localOffset;
-    if (!quiet) wprintf(L"  adding: %S (%u bytes)\n", utf8Name, size);
+    if (!quiet) wprintf(L"  adding: %S (%u -> %u bytes, %s)\n", utf8Name, size, compSize, method == 8 ? L"deflated" : L"stored");
 }
 
 int Builtin_Zip(wchar_t *args) {
@@ -699,8 +784,8 @@ int Builtin_Zip(wchar_t *args) {
         for (size_t i = 0; i < entryCount; i++) {
             uint16_t nameLen = (uint16_t)strlen(entries[i].name);
             ZipCentralHeader chdr = {
-                0x02014b50u, 20, 20, 0, 0, 0, 0,
-                entries[i].crc32, entries[i].size, entries[i].size,
+                0x02014b50u, 20, 20, 0, entries[i].method, 0, 0,
+                entries[i].crc32, entries[i].compSize, entries[i].size,
                 nameLen, 0, 0, 0, 0, 0, entries[i].offset
             };
             fwrite(&chdr, 1, sizeof(chdr), zipFile);
@@ -735,6 +820,8 @@ int Builtin_Unzip(wchar_t *args) {
     bool quiet = false;
     bool junkPaths = false;
     bool badOpt = false;
+    unsigned long long maxExtractBytes = 1ULL << 30;
+    unsigned long long extractedBytes = 0;
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
         if (wcscmp(token, L"-l") == 0) listOnly = true;
@@ -856,6 +943,11 @@ int Builtin_Unzip(wchar_t *args) {
                         }
                     }
                 }
+                if (lhdr.uncompSize > maxExtractBytes - extractedBytes) {
+                    wprintf(L"unzip: extraction exceeds %llu byte limit at %s\n", maxExtractBytes, wName);
+                    fclose(zipFile);
+                    return 1;
+                }
                 EnsureParentDirectories(fullOut);
                 if (!quiet) wprintf(L"  extracting: %s\n", wName);
                 FILE *out = NULL;
@@ -869,6 +961,8 @@ int Builtin_Unzip(wchar_t *args) {
                     } else if (lhdr.crc32 != 0 && outCrc != lhdr.crc32) {
                         wprintf(L"  unzip: CRC-32 checksum mismatch on %s (expected %08x, got %08x)\n", wName, lhdr.crc32, outCrc);
                         DeleteFileW(fullOut);
+                    } else {
+                        extractedBytes += lhdr.uncompSize;
                     }
                 } else {
                     if (_fseeki64(zipFile, (long long)lhdr.compSize, SEEK_CUR) != 0) break;
@@ -985,7 +1079,10 @@ int Builtin_Gzip(wchar_t *args, bool forceDecompress) {
         if (toStdout) {
             out = stdout;
         } else {
-            swprintf_s(outPath, _countof(outPath), L"%s.gz", filePath);
+            if (swprintf_s(outPath, _countof(outPath), L"%s.gz", filePath) < 0) {
+                fclose(in);
+                return 1;
+            }
             if (_wfopen_s(&out, outPath, L"wb") != 0 || !out) {
                 fclose(in);
                 return 1;

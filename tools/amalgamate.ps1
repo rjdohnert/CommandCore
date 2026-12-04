@@ -41,6 +41,7 @@ $sources = @(
     "cmdc_fs_ops.c",
     "cmdc_text_filters.c",
     "cmdc_sys_net.c",
+    "cmdc_http.c",
     "cmdc_script_engine.c",
     "cmdc_cedit.c",
     "cmdc_dispatcher.c",

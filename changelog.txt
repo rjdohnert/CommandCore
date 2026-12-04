@@ -6,6 +6,20 @@ This changelog summarizes the enhancements, new built-in commands, bug fixes,
 and security and stability hardening implemented in this release.
 
 -------------------------------------------------------------------------------
+0. RELEASE 2.6.6-2026 (SECURITY HARDENING, DEFLATE & PARITY UPDATE)
+-------------------------------------------------------------------------------
+
+* Version Bump to 2.6.6-2026
+  - Updated 'CMDC_VERSION' in 'src/modules/cmdc_core.h' to '2.6.6-2026'.
+  - Extracted the HTTP / cURL client into 'src/modules/cmdc_http.c'.
+  - Implemented RFC 1951 fixed-Huffman + LZ77 deflate compression for 'zip' and 'gzip'.
+  - Hardened bounds checks, handle/memory cleanup, job-control locking, and CRT
+    redirection serialization across all modules.
+  - Added horizontal scrolling to 'cedit', regex support to 'findstr /R', lookahead
+    resynchronization to 'diff', and fixed trailing-backslash path handling in
+    interactive line input (e.g., 'cd E:\', 'cd E:\Github\').
+
+-------------------------------------------------------------------------------
 1. NEW BUILT-INS, PROCESS SUBSTITUTION & FUZZ TESTING TARGETS
 -------------------------------------------------------------------------------
 

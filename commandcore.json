@@ -1,5 +1,5 @@
 {
-    "version": "2.6.5-2026",
+    "version": "2.6.6-2026",
     "description": "Enterprise-grade high-performance hybrid Windows command processor and POSIX shell environment.",
     "homepage": "https://github.com/CommandCore/CommandCore",
     "license": "BSD-3-Clause",

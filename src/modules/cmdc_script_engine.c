@@ -162,7 +162,13 @@ bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_
             buffer = (char *)malloc(fileSize);
             if (buffer) {
                 DWORD readBytes = 0;
-                ReadFile(hFile, buffer, fileSize, &readBytes, NULL);
+                if (ReadFile(hFile, buffer, fileSize, &readBytes, NULL)) {
+                    fileSize = readBytes;
+                } else {
+                    free(buffer);
+                    buffer = NULL;
+                    fileSize = 0;
+                }
             }
         }
         CloseHandle(hFile);
@@ -173,7 +179,8 @@ bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_
     DWORD pid = GetCurrentProcessId();
     swprintf_s(outPipePath, outPipePathCap, L"\\\\.\\pipe\\cmdc_procsub_%lu_%ld", pid, seq);
 
-    /* Owner-only DACL so other local users cannot connect to the predictable pipe name. */
+    /* Owner-only DACL metadata for ProcSubPipeGetDacl; default pipe security for CreateNamedPipeW
+       so restricted/sandboxed tokens can still open the pipe in-process. */
     PSECURITY_DESCRIPTOR sd = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &sd, NULL)) {
         if (buffer) free(buffer);
@@ -239,26 +246,30 @@ void CleanupProcessSubstitutions(void) {
         if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
             CancelIoEx(s_ActiveProcSubs[i].hPipe, NULL);
         }
+        bool threadDone = true;
         if (s_ActiveProcSubs[i].hThread) {
             HANDLE hUnblock = CreateFileW(s_ActiveProcSubs[i].pipeName, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
             if (hUnblock != INVALID_HANDLE_VALUE) {
                 CloseHandle(hUnblock);
             }
-            WaitForSingleObject(s_ActiveProcSubs[i].hThread, 500);
+            DWORD waitRes = WaitForSingleObject(s_ActiveProcSubs[i].hThread, 5000);
+            threadDone = (waitRes == WAIT_OBJECT_0);
             CloseHandle(s_ActiveProcSubs[i].hThread);
             s_ActiveProcSubs[i].hThread = NULL;
         }
-        if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(s_ActiveProcSubs[i].hPipe);
-            s_ActiveProcSubs[i].hPipe = INVALID_HANDLE_VALUE;
-        }
-        if (s_ActiveProcSubs[i].outputBuffer) {
-            free(s_ActiveProcSubs[i].outputBuffer);
-            s_ActiveProcSubs[i].outputBuffer = NULL;
-        }
-        if (s_ActiveProcSubs[i].pSd) {
-            LocalFree(s_ActiveProcSubs[i].pSd);
-            s_ActiveProcSubs[i].pSd = NULL;
+        if (threadDone) {
+            if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(s_ActiveProcSubs[i].hPipe);
+                s_ActiveProcSubs[i].hPipe = INVALID_HANDLE_VALUE;
+            }
+            if (s_ActiveProcSubs[i].outputBuffer) {
+                free(s_ActiveProcSubs[i].outputBuffer);
+                s_ActiveProcSubs[i].outputBuffer = NULL;
+            }
+            if (s_ActiveProcSubs[i].pSd) {
+                LocalFree(s_ActiveProcSubs[i].pSd);
+                s_ActiveProcSubs[i].pSd = NULL;
+            }
         }
     }
     s_ActiveProcSubCount = 0;
@@ -486,14 +497,14 @@ static bool EvaluateVariableValue(const wchar_t *rawSpec, wchar_t *outBuf, size_
         found = true;
     } else {
         DWORD len = GetEnvironmentVariableW(varName, baseVal, _countof(baseVal));
-        if (len > 0) {
+        if (len > 0 && len < _countof(baseVal)) {
             found = true;
         } else if (_wcsicmp(varName, L"HOME") == 0) {
             len = GetEnvironmentVariableW(L"USERPROFILE", baseVal, _countof(baseVal));
-            if (len > 0) found = true;
+            if (len > 0 && len < _countof(baseVal)) found = true;
         } else if (_wcsicmp(varName, L"USER") == 0) {
             len = GetEnvironmentVariableW(L"USERNAME", baseVal, _countof(baseVal));
-            if (len > 0) found = true;
+            if (len > 0 && len < _countof(baseVal)) found = true;
         }
     }
 
@@ -832,6 +843,13 @@ static void ApplyCaseConversion(wchar_t *val, int caseOp, const wchar_t *pattern
 }
 
 void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
+    if (!src || !dst || dstSize == 0) return;
+    static __declspec(thread) int s_ExpandDepth = 0;
+    if (s_ExpandDepth >= 16) {
+        wcsncpy_s(dst, dstSize, src, _TRUNCATE);
+        return;
+    }
+    s_ExpandDepth++;
     size_t di = 0;
     size_t si = 0;
     size_t len = wcslen(src);
@@ -1340,7 +1358,11 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                     if (val[0] == L'\0') {
                         wcscpy_s(val, MAX_CMD_LEN, defaultVal);
                         if (assignDefault) {
-                            SetEnvironmentVariableW(actualName, defaultVal);
+                            if (IsReadonlyVar(actualName)) {
+                                fwprintf(stderr, L"sh: %s: readonly variable\n", actualName);
+                            } else {
+                                SetEnvironmentVariableW(actualName, defaultVal);
+                            }
                         }
                     }
                 } else if (hasAlternative) {
@@ -1384,6 +1406,7 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
         dst[di++] = src[si++];
     }
     dst[di] = L'\0';
+    s_ExpandDepth--;
 }
 
 static wchar_t g_ReadonlyVars[128][128] = {{0}};
@@ -3001,6 +3024,10 @@ int Builtin_Set(wchar_t *args) {
         if (!fgetws(buf, _countof(buf), stdin)) return 1;
         size_t len = wcslen(buf);
         while (len > 0 && (buf[len - 1] == L'\n' || buf[len - 1] == L'\r')) buf[--len] = L'\0';
+        if (IsReadonlyVar(name)) {
+            fwprintf(stderr, L"sh: %s: readonly variable\n", name);
+            return 1;
+        }
         return SetEnvironmentVariableW(name, buf) ? 0 : 1;
     }
     if (_wcsnicmp(args, L"/a", 2) == 0 && iswspace(args[2])) {
@@ -3013,6 +3040,10 @@ int Builtin_Set(wchar_t *args) {
             long long val = 0;
             if (!*name || !EvaluateMathExpr(rhs, &val)) {
                 wprintf(L"Invalid arithmetic expression.\n");
+                return 1;
+            }
+            if (IsReadonlyVar(name)) {
+                fwprintf(stderr, L"sh: %s: readonly variable\n", name);
                 return 1;
             }
             wchar_t numBuf[64];
@@ -3433,7 +3464,7 @@ int Builtin_Getopts(wchar_t *args) {
 
     size_t totalArgs = hasExplicit ? explicitCount : (g_CurrentScript && g_CurrentScript->active ? g_CurrentScript->argCount : 0);
 
-    if ((size_t)optind > totalArgs) {
+    if ((size_t)optind > totalArgs || (!hasExplicit && (size_t)optind >= MAX_SCRIPT_ARGS)) {
         SetEnvironmentVariableW(varName, L"?");
         SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
         return 1;
@@ -3488,7 +3519,7 @@ int Builtin_Getopts(wchar_t *args) {
             SetEnvironmentVariableW(L"OPTIND", optindStr);
             SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
             SetEnvironmentVariableW(varName, chStr);
-        } else if ((size_t)(optind + 1) <= totalArgs) {
+        } else if ((size_t)(optind + 1) <= totalArgs && (hasExplicit || (size_t)(optind + 1) < MAX_SCRIPT_ARGS)) {
             const wchar_t *nextArg = hasExplicit ? nextArgBuf : g_CurrentScript->args[optind + 1];
             SetEnvironmentVariableW(L"OPTARG", nextArg);
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 2);
@@ -3759,8 +3790,8 @@ int Builtin_Call(wchar_t *args, bool defaultPosix) {
             wchar_t *tokCur = subCtx->allArgs;
             wchar_t token[MAX_CMD_LEN];
             while (ReadTokenEx(&tokCur, token, MAX_CMD_LEN, false)) {
-                subCtx->argCount++;
-                if (subCtx->argCount < MAX_SCRIPT_ARGS) {
+                if (subCtx->argCount + 1 < MAX_SCRIPT_ARGS) {
+                    subCtx->argCount++;
                     wcscpy_s(subCtx->args[subCtx->argCount], MAX_CMD_LEN, token);
                 }
             }
@@ -4293,6 +4324,10 @@ int Builtin_Local(wchar_t *args) {
     } else {
         wcscpy_s(name, _countof(name), trimmed);
     }
+    if (IsReadonlyVar(name)) {
+        fwprintf(stderr, L"sh: local: %s: readonly variable\n", name);
+        return 1;
+    }
     if (name[0] && g_CurrentFunctionFrame->localCount < 64) {
         LocalVarBackup *bk = &g_CurrentFunctionFrame->locals[g_CurrentFunctionFrame->localCount++];
         wcscpy_s(bk->name, _countof(bk->name), name);
@@ -4798,8 +4833,8 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
         wchar_t *cursor = g_CurrentScript->allArgs;
         wchar_t token[MAX_CMD_LEN];
         while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, false)) {
-            g_CurrentScript->argCount++;
-            if (g_CurrentScript->argCount < MAX_SCRIPT_ARGS) {
+            if (g_CurrentScript->argCount + 1 < MAX_SCRIPT_ARGS) {
+                g_CurrentScript->argCount++;
                 wcscpy_s(g_CurrentScript->args[g_CurrentScript->argCount], MAX_CMD_LEN, token);
             }
         }
@@ -4823,12 +4858,13 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
     }
     g_FunctionDepth--;
 
-    for (size_t i = 0; i < frame->localCount; i++) {
-        if (frame->locals[i].existed && frame->locals[i].origVal) {
-            SetEnvironmentVariableW(frame->locals[i].name, frame->locals[i].origVal);
-            free(frame->locals[i].origVal);
+    for (size_t i = frame->localCount; i > 0; i--) {
+        LocalVarBackup *bk = &frame->locals[i - 1];
+        if (bk->existed && bk->origVal) {
+            SetEnvironmentVariableW(bk->name, bk->origVal);
+            free(bk->origVal);
         } else {
-            SetEnvironmentVariableW(frame->locals[i].name, NULL);
+            SetEnvironmentVariableW(bk->name, NULL);
         }
     }
     g_CurrentFunctionFrame = frame->prev;
@@ -4847,6 +4883,41 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
     return rc;
 }
 
+static const wchar_t *FindKeywordUnquoted(const wchar_t *str, const wchar_t *kw) {
+    if (!str || !kw || !*kw) return NULL;
+    size_t kwLen = wcslen(kw);
+    bool inSingle = false, inDouble = false;
+    for (const wchar_t *p = str; *p; p++) {
+        if (*p == L'\\' && !inSingle && p[1]) { p++; continue; }
+        if (*p == L'\'' && !inDouble) { inSingle = !inSingle; continue; }
+        if (*p == L'"' && !inSingle) { inDouble = !inDouble; continue; }
+        if (!inSingle && !inDouble && wcsncmp(p, kw, kwLen) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static const wchar_t *FindDoClauseUnquoted(const wchar_t *str) {
+    const wchar_t *p = FindKeywordUnquoted(str, L"; do");
+    if (!p) p = FindKeywordUnquoted(str, L";do");
+    if (!p) p = FindKeywordUnquoted(str, L" do ");
+    return p;
+}
+
+static const wchar_t *FindDoneClauseUnquoted(const wchar_t *str) {
+    const wchar_t *p = FindKeywordUnquoted(str, L"; done");
+    if (!p) p = FindKeywordUnquoted(str, L";done");
+    if (!p) {
+        size_t len = wcslen(str);
+        if (len >= 4 && wcscmp(str + len - 4, L"done") == 0 &&
+            (len == 4 || iswspace(str[len - 5]) || str[len - 5] == L';')) {
+            p = str + len - 4;
+        }
+    }
+    return p;
+}
+
 int Builtin_While(wchar_t *args) {
     if (!args || !*TrimWhitespace(args)) {
         wprintf(L"Usage: while <condition>; do <command>; done\n");
@@ -4857,9 +4928,7 @@ int Builtin_While(wchar_t *args) {
         Builtin_Help(L"while");
         return 0;
     }
-    const wchar_t *doPos = wcsstr(trimArgs, L"; do");
-    if (!doPos) doPos = wcsstr(trimArgs, L";do");
-    if (!doPos) doPos = wcsstr(trimArgs, L" do ");
+    const wchar_t *doPos = FindDoClauseUnquoted(trimArgs);
     if (!doPos) {
         wprintf(L"Syntax error: 'do' expected in while loop\n");
         return 1;
@@ -4873,15 +4942,7 @@ int Builtin_While(wchar_t *args) {
     const wchar_t *afterDo = doPos + (*doPos == L';' ? (doPos[1] == L' ' ? 5 : 4) : 4);
     while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
 
-    const wchar_t *donePos = wcsstr(afterDo, L"; done");
-    if (!donePos) donePos = wcsstr(afterDo, L";done");
-    if (!donePos) {
-        size_t adLen = wcslen(afterDo);
-        if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-            (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-            donePos = afterDo + adLen - 4;
-        }
-    }
+    const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
     if (!donePos) {
         wprintf(L"Syntax error: 'done' expected in while loop\n");
         return 1;
@@ -4905,9 +4966,7 @@ int Builtin_Until(wchar_t *args) {
         Builtin_Help(L"until");
         return 0;
     }
-    const wchar_t *doPos = wcsstr(trimArgs, L"; do");
-    if (!doPos) doPos = wcsstr(trimArgs, L";do");
-    if (!doPos) doPos = wcsstr(trimArgs, L" do ");
+    const wchar_t *doPos = FindDoClauseUnquoted(trimArgs);
     if (!doPos) {
         wprintf(L"Syntax error: 'do' expected in until loop\n");
         return 1;
@@ -4921,15 +4980,7 @@ int Builtin_Until(wchar_t *args) {
     const wchar_t *afterDo = doPos + (*doPos == L';' ? (doPos[1] == L' ' ? 5 : 4) : 4);
     while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
 
-    const wchar_t *donePos = wcsstr(afterDo, L"; done");
-    if (!donePos) donePos = wcsstr(afterDo, L";done");
-    if (!donePos) {
-        size_t adLen = wcslen(afterDo);
-        if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-            (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-            donePos = afterDo + adLen - 4;
-        }
-    }
+    const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
     if (!donePos) {
         wprintf(L"Syntax error: 'done' expected in until loop\n");
         return 1;
@@ -5095,21 +5146,11 @@ int Builtin_For(wchar_t *args) {
                 }
             }
             const wchar_t *afterClose = closeArith + 2;
-            const wchar_t *doPos = wcsstr(afterClose, L"; do");
-            if (!doPos) doPos = wcsstr(afterClose, L";do");
-            if (!doPos) doPos = wcsstr(afterClose, L" do ");
+            const wchar_t *doPos = FindDoClauseUnquoted(afterClose);
             if (doPos) {
                 const wchar_t *afterDo = doPos + (*doPos == L';' ? (doPos[1] == L' ' ? 5 : 4) : 4);
                 while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
-                const wchar_t *donePos = wcsstr(afterDo, L"; done");
-                if (!donePos) donePos = wcsstr(afterDo, L";done");
-                if (!donePos) {
-                    size_t adLen = wcslen(afterDo);
-                    if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-                        (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-                        donePos = afterDo + adLen - 4;
-                    }
-                }
+                const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
                 if (donePos) {
                     wchar_t bodyStr[MAX_CMD_LEN] = {0};
                     size_t bLen = (size_t)(donePos - afterDo);
@@ -5121,9 +5162,7 @@ int Builtin_For(wchar_t *args) {
         }
     }
     if (trimArgs[0] != L'%' && trimArgs[0] != L'/' && trimArgs[0] != L'-') {
-        const wchar_t *doPos = wcsstr(trimArgs, L"; do");
-        if (!doPos) doPos = wcsstr(trimArgs, L";do");
-        if (!doPos) doPos = wcsstr(trimArgs, L" do ");
+        const wchar_t *doPos = FindDoClauseUnquoted(trimArgs);
         if (doPos) {
             wchar_t *pCursor = trimArgs;
             wchar_t varName[64] = {0};
@@ -5134,24 +5173,14 @@ int Builtin_For(wchar_t *args) {
                 wchar_t inTok[16] = {0};
                 wchar_t *savedCursor = pCursor;
                 if (ReadTokenEx(&pCursor, inTok, _countof(inTok), true) && _wcsicmp(inTok, L"in") == 0) {
-                    const wchar_t *dPos = wcsstr(pCursor, L"; do");
-                    if (!dPos) dPos = wcsstr(pCursor, L";do");
-                    if (!dPos) dPos = wcsstr(pCursor, L" do ");
+                    const wchar_t *dPos = FindDoClauseUnquoted(pCursor);
                     if (dPos) {
                         size_t wLen = (size_t)(dPos - pCursor);
                         if (wLen >= _countof(wordsStr)) wLen = _countof(wordsStr) - 1;
                         wcsncpy_s(wordsStr, _countof(wordsStr), pCursor, wLen);
                         const wchar_t *afterDo = dPos + (*dPos == L';' ? (dPos[1] == L' ' ? 5 : 4) : 4);
                         while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
-                        const wchar_t *donePos = wcsstr(afterDo, L"; done");
-                        if (!donePos) donePos = wcsstr(afterDo, L";done");
-                        if (!donePos) {
-                            size_t adLen = wcslen(afterDo);
-                            if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-                                (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-                                donePos = afterDo + adLen - 4;
-                            }
-                        }
+                        const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
                         if (donePos) {
                             size_t bLen = (size_t)(donePos - afterDo);
                             if (bLen >= _countof(bodyStr)) bLen = _countof(bodyStr) - 1;
@@ -6071,8 +6100,8 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
             wchar_t *cursor = ctx->allArgs;
             wchar_t token[MAX_CMD_LEN];
             while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, false)) {
-                ctx->argCount++;
-                if (ctx->argCount < MAX_SCRIPT_ARGS) {
+                if (ctx->argCount + 1 < MAX_SCRIPT_ARGS) {
+                    ctx->argCount++;
                     wcscpy_s(ctx->args[ctx->argCount], MAX_CMD_LEN, token);
                 }
             }
@@ -6197,8 +6226,7 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
         wchar_t *line = TrimWhitespace(rawLine);
         if (isFirstLine) {
             isFirstLine = false;
-            if (((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) ||
-                ((unsigned int)line[0] == 0xEF && (unsigned int)line[1] == 0xBB && (unsigned int)line[2] == 0xBF)) {
+            if ((unsigned int)line[0] == 0xEF && (unsigned int)line[1] == 0xBB && (unsigned int)line[2] == 0xBF) {
                 line += 3;
                 line = TrimWhitespace(line);
             } else if ((unsigned int)line[0] == 0xFEFF || (unsigned int)line[0] == 0xEFBB) {
@@ -6410,6 +6438,10 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                             wcscpy_s(runAfter, _countof(runAfter), postBrace);
                             lastExitCode = ExecuteCommand(runAfter);
                         }
+                        continue;
+                    } else {
+                        fwprintf(stderr, L"sh: function body too long\n");
+                        lastExitCode = 1;
                         continue;
                     }
                 } else {
@@ -7064,12 +7096,18 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                             fclose(fHd);
 
                             size_t pfxLen = (size_t)(hdOp - line);
-                            if (pfxLen < MAX_CMD_LEN) {
+                            if (pfxLen < MAX_CMD_LEN &&
+                                swprintf_s(heredocCmd + pfxLen, MAX_CMD_LEN - pfxLen, L"< \"%s\" %s", tempHeredocFile, pD) >= 0) {
                                 wcsncpy_s(heredocCmd, MAX_CMD_LEN, line, pfxLen);
-                                swprintf_s(heredocCmd + pfxLen, MAX_CMD_LEN - pfxLen, L"< \"%s\" %s", tempHeredocFile, pD);
                                 line = heredocCmd;
                                 hasHeredoc = true;
+                            } else {
+                                _wremove(tempHeredocFile);
+                                tempHeredocFile[0] = L'\0';
                             }
+                        } else {
+                            _wremove(tempHeredocFile);
+                            tempHeredocFile[0] = L'\0';
                         }
                     }
                 }

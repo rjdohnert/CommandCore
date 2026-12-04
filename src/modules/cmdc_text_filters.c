@@ -53,8 +53,9 @@ int Builtin_Type(wchar_t *filename) {
                 do {
                     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
                     if (totalCount < 64) {
-                        swprintf_s(matchedFiles[totalCount], MAX_PATH_LEN, L"%s%s", dirPart, fd.cFileName);
-                        totalCount++;
+                        if (swprintf_s(matchedFiles[totalCount], MAX_PATH_LEN, L"%s%s", dirPart, fd.cFileName) >= 0) {
+                            totalCount++;
+                        }
                     }
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
@@ -205,6 +206,9 @@ static int HeadTailBytesFd(int fd, const HeadTailOpts *o) {
     }
 
     if (o->count == 0) return 0;
+    if (o->count > (unsigned long long)SIZE_MAX || o->count > (unsigned long long)(256 * 1024 * 1024)) {
+        return 1;
+    }
     unsigned char *ring = malloc((size_t)o->count);
     if (!ring) return 1;
     unsigned long long total = 0;
@@ -641,12 +645,10 @@ static void ScanFindstrDir(FindstrFileList *fl, const wchar_t *dir, const wchar_
                 }
                 if (match) {
                     wchar_t fullPath[MAX_PATH_LEN];
-                    if (wcscmp(dir, L".") == 0) {
-                        swprintf_s(fullPath, MAX_PATH_LEN, L"%s", fd.cFileName);
-                    } else {
-                        swprintf_s(fullPath, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
-                    }
-                    FindstrFileList_Add(fl, fullPath);
+                    int prc = (wcscmp(dir, L".") == 0)
+                        ? swprintf_s(fullPath, MAX_PATH_LEN, L"%s", fd.cFileName)
+                        : swprintf_s(fullPath, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
+                    if (prc >= 0) FindstrFileList_Add(fl, fullPath);
                 }
             }
         } while (FindNextFileW(hFind, &fd));
@@ -663,12 +665,10 @@ static void ScanFindstrDir(FindstrFileList *fl, const wchar_t *dir, const wchar_
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     wchar_t subDir[MAX_PATH_LEN];
-                    if (wcscmp(dir, L".") == 0) {
-                        swprintf_s(subDir, MAX_PATH_LEN, L"%s", fd.cFileName);
-                    } else {
-                        swprintf_s(subDir, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
-                    }
-                    ScanFindstrDir(fl, subDir, filePattern, recursive, depth + 1);
+                    int prc = (wcscmp(dir, L".") == 0)
+                        ? swprintf_s(subDir, MAX_PATH_LEN, L"%s", fd.cFileName)
+                        : swprintf_s(subDir, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
+                    if (prc >= 0) ScanFindstrDir(fl, subDir, filePattern, recursive, depth + 1);
                 }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
@@ -787,6 +787,7 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     FindstrFileList_Init(&files);
 
     bool ignoreCase = false;
+    bool useRegex = false;
     bool showLineNumbers = false;
     bool invertMatch = false;
     bool countOnly = false;
@@ -865,7 +866,9 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 else if (opt == L's' || (isGrep && opt == L'r')) recursive = true;
                 else if (isGrep && opt == L'o') onlyMatching = true;
                 else if (isGrep && opt == L'h') noFilename = true;
-                else if (opt == L'l' || opt == L'r' || opt == L'p' || opt == L'o') { /* accepted compatibility flags */ }
+                else if (opt == L'r') useRegex = true;
+                else if (opt == L'l') useRegex = false;
+                else if (opt == L'p' || opt == L'o') { /* accepted compatibility flags */ }
                 else if (isGrep && opt == L'c') countOnly = true;
                 else {
                     recognized = false;
@@ -920,6 +923,16 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     bool isStdin = (files.count == 0);
     bool prefixFile = (files.count > 1) || recursive || hadWildcardInArgs;
 
+    RegexProgram *compiledRe[64] = {0};
+    size_t compiledReCount = 0;
+    if (useRegex) {
+        size_t limit = patterns.count < 64 ? patterns.count : 64;
+        for (size_t pi = 0; pi < limit; pi++) {
+            compiledRe[pi] = RegexCompile(patterns.items[pi]);
+            if (compiledRe[pi]) compiledReCount++;
+        }
+    }
+
     for (size_t fi = 0; fi < totalTargets; fi++) {
         FILE *f = NULL;
         bool closeFile = false;
@@ -967,7 +980,17 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 line[--len] = L'\0';
             }
 
-            bool matched = MatchesAnyFindstrPattern(line, &patterns, ignoreCase, matchBeg, matchEnd, matchExact);
+            bool matched = false;
+            if (useRegex && compiledReCount > 0) {
+                for (size_t pi = 0; pi < patterns.count && pi < 64; pi++) {
+                    if (compiledRe[pi] && RegexSearch(compiledRe[pi], line) == 1) {
+                        matched = true;
+                        break;
+                    }
+                }
+            } else {
+                matched = MatchesAnyFindstrPattern(line, &patterns, ignoreCase, matchBeg, matchEnd, matchExact);
+            }
             if (invertMatch) matched = !matched;
 
             if (matched) {
@@ -1015,6 +1038,9 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     FindstrFileList_Free(&rawFiles);
     FindstrFileList_Free(&files);
     free(line);
+    for (size_t pi = 0; pi < 64; pi++) {
+        if (compiledRe[pi]) RegexFree(compiledRe[pi]);
+    }
 
     if (matchedAny) return 0;
     return 1;
@@ -1613,12 +1639,7 @@ int Builtin_Sort(wchar_t *args) {
 
     for (size_t i = 0; i < listCount && !g_Interrupted; i++) {
         if (unique && i > 0) {
-            int same;
-            if (g_SortKeyCount > 0) {
-                same = CompareSortKeys(lines[i - 1], lines[i], false);
-            } else {
-                same = (ignoreCase || !g_SortNumeric) ? _wcsicmp(lines[i - 1], lines[i]) : wcscmp(lines[i - 1], lines[i]);
-            }
+            int same = CompareWideLines(&lines[i - 1], &lines[i]);
             if (same == 0) continue;
         }
         fwprintf(fOut, L"%s\n", lines[i]);
@@ -1798,7 +1819,9 @@ static bool ParseCutArgs(wchar_t *args, CutOpts *o) {
                 fwprintf(stderr, L"cut: too many files\n");
                 return false;
             }
-            o->operands[o->operandCount++] = _wcsdup(token);
+            wchar_t *dup = _wcsdup(token);
+            if (!dup) return false;
+            o->operands[o->operandCount++] = dup;
             continue;
         }
         if (wcscmp(token, L"--") == 0) {
@@ -1974,7 +1997,7 @@ int Builtin_Tr(wchar_t *args) {
     bool hasSet1 = ReadTokenEx(&cursor, tok1, _countof(tok1), true);
     bool hasSet2 = hasSet1 && ReadTokenEx(&cursor, tok2, _countof(tok2), true);
     bool needSet2 = !deleteMode && !squeezeMode;
-    if (!hasSet1 || (needSet2 && !hasSet2) || (deleteMode && hasSet2)) {
+    if (!hasSet1 || (needSet2 && !hasSet2) || (deleteMode && !squeezeMode && hasSet2)) {
         wprintf(L"Usage: tr [-Ccdsu] <set1> [set2]\n");
         return 1;
     }
@@ -2006,8 +2029,8 @@ int Builtin_Tr(wchar_t *args) {
         }
 
         if (squeezeMode) {
-            const wchar_t *squeezeSet = len2 > 0 && !deleteMode ? set2 : set1;
-            bool squeezeComplement = len2 > 0 && !deleteMode ? false : complement;
+            const wchar_t *squeezeSet = (len2 > 0) ? set2 : set1;
+            bool squeezeComplement = (len2 > 0) ? false : complement;
             bool squeezable = TrSetHas(squeezeSet, out) != squeezeComplement;
             if (squeezable && lastSqueezed && out == lastOut) continue;
             lastSqueezed = squeezable;
@@ -2189,61 +2212,128 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
 
     wprintf(L"Comparing files %s and %s\n", file1, file2);
 
-    size_t lineNo = 0;
+    size_t lineNo1 = 0, lineNo2 = 0;
     int diffs = 0;
     size_t count1 = 0, count2 = 0;
 
-    while (1) {
-        if (g_Interrupted) break;
-        wchar_t *r1 = fgetws(l1, MAX_CMD_LEN, f1);
-        wchar_t *r2 = fgetws(l2, MAX_CMD_LEN, f2);
-        if (!r1 && !r2) {
+    enum { DIFF_WIN = 32 };
+    typedef struct { wchar_t text[MAX_CMD_LEN]; size_t lineNo; } DiffQueueItem;
+    DiffQueueItem *q1 = (DiffQueueItem *)calloc(DIFF_WIN, sizeof(DiffQueueItem));
+    DiffQueueItem *q2 = (DiffQueueItem *)calloc(DIFF_WIN, sizeof(DiffQueueItem));
+    size_t q1Len = 0, q2Len = 0;
+    bool eof1 = false, eof2 = false;
+
+    while (!g_Interrupted && q1 && q2) {
+        while (q1Len < DIFF_WIN && !eof1) {
+            if (fgetws(l1, MAX_CMD_LEN, f1)) {
+                size_t n = wcslen(l1);
+                while (n > 0 && (l1[n - 1] == L'\n' || l1[n - 1] == L'\r')) l1[--n] = L'\0';
+                q1[q1Len].lineNo = ++lineNo1;
+                wcscpy_s(q1[q1Len].text, MAX_CMD_LEN, l1);
+                q1Len++;
+            } else {
+                eof1 = true;
+            }
+        }
+        while (q2Len < DIFF_WIN && !eof2) {
+            if (fgetws(l2, MAX_CMD_LEN, f2)) {
+                size_t n = wcslen(l2);
+                while (n > 0 && (l2[n - 1] == L'\n' || l2[n - 1] == L'\r')) l2[--n] = L'\0';
+                q2[q2Len].lineNo = ++lineNo2;
+                wcscpy_s(q2[q2Len].text, MAX_CMD_LEN, l2);
+                q2Len++;
+            } else {
+                eof2 = true;
+            }
+        }
+
+        if (q1Len == 0 && q2Len == 0) {
             FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
             break;
         }
-        lineNo++;
-        if (r1) {
-            size_t n = wcslen(l1);
-            while (n > 0 && (l1[n - 1] == L'\n' || l1[n - 1] == L'\r')) l1[--n] = L'\0';
-        }
-        if (r2) {
-            size_t n = wcslen(l2);
-            while (n > 0 && (l2[n - 1] == L'\n' || l2[n - 1] == L'\r')) l2[--n] = L'\0';
-        }
 
-        bool linesMatch = false;
-        if (r1 && r2) {
+        bool headMatch = false;
+        if (q1Len > 0 && q2Len > 0) {
             if (compressWhitespace) {
                 wchar_t c1[MAX_CMD_LEN], c2[MAX_CMD_LEN];
-                DiffCompressWhitespace(l1, c1, _countof(c1));
-                DiffCompressWhitespace(l2, c2, _countof(c2));
-                linesMatch = ignoreCase ? (_wcsicmp(c1, c2) == 0) : (wcscmp(c1, c2) == 0);
+                DiffCompressWhitespace(q1[0].text, c1, _countof(c1));
+                DiffCompressWhitespace(q2[0].text, c2, _countof(c2));
+                headMatch = ignoreCase ? (_wcsicmp(c1, c2) == 0) : (wcscmp(c1, c2) == 0);
             } else {
-                linesMatch = ignoreCase ? (_wcsicmp(l1, l2) == 0) : (wcscmp(l1, l2) == 0);
+                headMatch = ignoreCase ? (_wcsicmp(q1[0].text, q2[0].text) == 0) : (wcscmp(q1[0].text, q2[0].text) == 0);
             }
         }
 
-        if (linesMatch) {
+        if (headMatch) {
             FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
-        } else {
-            diffs++;
-            if (count1 >= MAX_DIFF_LINES || count2 >= MAX_DIFF_LINES) {
-                FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
-                wprintf(L"Resync failed. Files are too different.\n");
-                break;
+            if (q1Len > 1) memmove(&q1[0], &q1[1], (q1Len - 1) * sizeof(DiffQueueItem));
+            q1Len--;
+            if (q2Len > 1) memmove(&q2[0], &q2[1], (q2Len - 1) * sizeof(DiffQueueItem));
+            q2Len--;
+            continue;
+        }
+
+        /* Look ahead for resynchronization point */
+        size_t bestI = 1, bestJ = 1;
+        bool foundSync = false;
+        size_t bestCost = (size_t)-1;
+        for (size_t i = 0; i < q1Len; i++) {
+            for (size_t j = 0; j < q2Len; j++) {
+                if (i == 0 && j == 0) continue;
+                if (i + j >= bestCost) break;
+                bool eq = false;
+                if (compressWhitespace) {
+                    wchar_t c1[MAX_CMD_LEN], c2[MAX_CMD_LEN];
+                    DiffCompressWhitespace(q1[i].text, c1, _countof(c1));
+                    DiffCompressWhitespace(q2[j].text, c2, _countof(c2));
+                    eq = ignoreCase ? (_wcsicmp(c1, c2) == 0) : (wcscmp(c1, c2) == 0);
+                } else {
+                    eq = ignoreCase ? (_wcsicmp(q1[i].text, q2[j].text) == 0) : (wcscmp(q1[i].text, q2[j].text) == 0);
+                }
+                if (eq) {
+                    bestI = i;
+                    bestJ = j;
+                    bestCost = i + j;
+                    foundSync = true;
+                    break;
+                }
             }
-            if (r1 && count1 < MAX_DIFF_LINES) {
-                block1[count1].lineNo = lineNo;
-                wcscpy_s(block1[count1].text, MAX_CMD_LEN, l1);
+        }
+
+        size_t take1 = foundSync ? bestI : (q1Len > 0 ? 1 : 0);
+        size_t take2 = foundSync ? bestJ : (q2Len > 0 ? 1 : 0);
+        diffs++;
+
+        for (size_t i = 0; i < take1; i++) {
+            if (count1 < MAX_DIFF_LINES) {
+                block1[count1].lineNo = q1[i].lineNo;
+                wcscpy_s(block1[count1].text, MAX_CMD_LEN, q1[i].text);
                 count1++;
             }
-            if (r2 && count2 < MAX_DIFF_LINES) {
-                block2[count2].lineNo = lineNo;
-                wcscpy_s(block2[count2].text, MAX_CMD_LEN, l2);
+        }
+        for (size_t j = 0; j < take2; j++) {
+            if (count2 < MAX_DIFF_LINES) {
+                block2[count2].lineNo = q2[j].lineNo;
+                wcscpy_s(block2[count2].text, MAX_CMD_LEN, q2[j].text);
                 count2++;
             }
         }
+        if (take1 > 0) {
+            if (q1Len > take1) memmove(&q1[0], &q1[take1], (q1Len - take1) * sizeof(DiffQueueItem));
+            q1Len -= take1;
+        }
+        if (take2 > 0) {
+            if (q2Len > take2) memmove(&q2[0], &q2[take2], (q2Len - take2) * sizeof(DiffQueueItem));
+            q2Len -= take2;
+        }
+        if (count1 >= MAX_DIFF_LINES || count2 >= MAX_DIFF_LINES) {
+            FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
+            wprintf(L"Resync failed. Files are too different.\n");
+            break;
+        }
     }
+    free(q1);
+    free(q2);
 
     free(block1);
     free(block2);
@@ -2335,16 +2425,16 @@ int Builtin_Diff(wchar_t *args) {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
 
             wchar_t path1[MAX_PATH_LEN], path2[MAX_PATH_LEN];
-            if (dir1[0]) swprintf_s(path1, _countof(path1), L"%s%s", dir1, fd.cFileName);
-            else wcscpy_s(path1, _countof(path1), fd.cFileName);
+            if (dir1[0]) {
+                if (swprintf_s(path1, _countof(path1), L"%s%s", dir1, fd.cFileName) < 0) continue;
+            } else wcscpy_s(path1, _countof(path1), fd.cFileName);
 
             if (f2IsDir) {
                 size_t l = wcslen(file2);
-                if (l > 0 && (file2[l - 1] == L'\\' || file2[l - 1] == L'/')) {
-                    swprintf_s(path2, _countof(path2), L"%s%s", file2, fd.cFileName);
-                } else {
-                    swprintf_s(path2, _countof(path2), L"%s\\%s", file2, fd.cFileName);
-                }
+                int prc = (l > 0 && (file2[l - 1] == L'\\' || file2[l - 1] == L'/'))
+                    ? swprintf_s(path2, _countof(path2), L"%s%s", file2, fd.cFileName)
+                    : swprintf_s(path2, _countof(path2), L"%s\\%s", file2, fd.cFileName);
+                if (prc < 0) continue;
             } else {
                 wcscpy_s(path2, _countof(path2), file2);
             }
@@ -2693,17 +2783,17 @@ int Builtin_Sed(wchar_t *args) {
             inPlace = true;
         } else if (wcsncmp(token, L"-i", 2) == 0 && token[2] != L'\0') {
             inPlace = true;
-            wcscpy_s(backupSuffix, _countof(backupSuffix), token + 2);
+            wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 2, _TRUNCATE);
         } else if (_wcsnicmp(token, L"--in-place=", 11) == 0) {
             inPlace = true;
-            wcscpy_s(backupSuffix, _countof(backupSuffix), token + 11);
+            wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 11, _TRUNCATE);
         } else if (_wcsicmp(token, L"/dryrun") == 0 || _wcsicmp(token, L"--dry-run") == 0 ||
                    _wcsicmp(token, L"/whatif") == 0 || _wcsicmp(token, L"--what-if") == 0) {
             dryRun = true;
         } else if (!expr[0]) {
-            wcscpy_s(expr, _countof(expr), token);
+            wcsncpy_s(expr, _countof(expr), token, _TRUNCATE);
         } else if (!filePath[0]) {
-            wcscpy_s(filePath, _countof(filePath), token);
+            wcsncpy_s(filePath, _countof(filePath), token, _TRUNCATE);
         }
     }
 
@@ -2716,9 +2806,13 @@ int Builtin_Sed(wchar_t *args) {
     wchar_t *p1 = expr + 2;
     wchar_t *p2 = NULL;
     for (wchar_t *scan = p1; *scan; scan++) {
-        if (*scan == delim && (scan == p1 || *(scan - 1) != L'\\')) {
-            p2 = scan;
-            break;
+        if (*scan == delim) {
+            size_t bs = 0;
+            for (const wchar_t *b = scan; b > p1 && *(b - 1) == L'\\'; b--) bs++;
+            if ((bs % 2) == 0) {
+                p2 = scan;
+                break;
+            }
         }
     }
     if (!p2) {
@@ -2728,9 +2822,13 @@ int Builtin_Sed(wchar_t *args) {
     *p2 = L'\0';
     wchar_t *p3 = NULL;
     for (wchar_t *scan = p2 + 1; *scan; scan++) {
-        if (*scan == delim && (scan == p2 + 1 || *(scan - 1) != L'\\')) {
-            p3 = scan;
-            break;
+        if (*scan == delim) {
+            size_t bs = 0;
+            for (const wchar_t *b = scan; b > (p2 + 1) && *(b - 1) == L'\\'; b--) bs++;
+            if ((bs % 2) == 0) {
+                p3 = scan;
+                break;
+            }
         }
     }
     const wchar_t *flags = L"";
@@ -2900,8 +2998,8 @@ static void FormatSeqValue(long long v, size_t width, wchar_t *out, size_t outCa
         len--;
         memmove(num, num + 1, (len + 1) * sizeof(wchar_t));
     }
-    for (size_t i = 0; i < pad && pos + 1 < outCap; i++) out[pos++] = L'0';
-    wcscpy_s(out + pos, outCap - pos, num);
+    for (size_t i = 0; i < pad && pos + len + 1 < outCap; i++) out[pos++] = L'0';
+    wcsncpy_s(out + pos, outCap - pos, num, _TRUNCATE);
 }
 
 static bool IsValidSeqFormat(const wchar_t *fmt) {
@@ -2915,7 +3013,21 @@ static bool IsValidSeqFormat(const wchar_t *fmt) {
         conversions++;
         p++;
         while (*p && wcschr(L"-+ #0", *p)) p++;
-        while (*p && (iswdigit(*p) || *p == L'.')) p++;
+        long w = 0;
+        while (*p && iswdigit(*p)) {
+            w = w * 10 + (*p - L'0');
+            if (w > 64) return false;
+            p++;
+        }
+        if (*p == L'.') {
+            p++;
+            long prec = 0;
+            while (*p && iswdigit(*p)) {
+                prec = prec * 10 + (*p - L'0');
+                if (prec > 64) return false;
+                p++;
+            }
+        }
         if (!*p || !wcschr(L"eEfFgGaA", *p)) return false;
         p++;
     }
@@ -3151,14 +3263,14 @@ int Builtin_Nl(wchar_t *args) {
             }
             wcscpy_s(format, _countof(format), val);
         } else if (opt == L's') {
-            wcscpy_s(separator, _countof(separator), val);
+            wcsncpy_s(separator, _countof(separator), val, _TRUNCATE);
         } else {
             long long n = 0;
             if (!ParseSignedInteger(val, &n) || ((opt == L'w' || opt == L'l') && n < 1)) {
                 wprintf(L"Usage: nl [-b a|t|n|pREGEX] [-h a|t|n] [-f a|t|n] [-d xx] [-l num] [-n ln|rn|rz] [-s sep] [-w width] [-v start] [-i incr] [-p] [file]\n");
                 return 1;
             }
-            if (opt == L'w') width = (size_t)n;
+            if (opt == L'w') width = (n > 64) ? 64 : (size_t)n;
             else if (opt == L'v') start = n;
             else if (opt == L'i') incr = n;
             else if (opt == L'l') blankLines = n;
@@ -3332,6 +3444,7 @@ int Builtin_LineEndings(wchar_t *args, bool toDos) {
     bool keepDate = false, quiet = false, toNewFile = false;
 
     wchar_t *cursor = args;
+    while (cursor && (*cursor == L' ' || *cursor == L'\t')) cursor++;
     if (cursor && *cursor == L'-') {
         while (cursor && *cursor == L'-' && ReadTokenEx(&cursor, token, _countof(token), true)) {
             if (wcscmp(token, L"-k") == 0) {
@@ -3374,7 +3487,11 @@ int Builtin_LineEndings(wchar_t *args, bool toDos) {
 
     const wchar_t *target = toNewFile ? outPath : filePath;
     wchar_t tmpPath[MAX_PATH_LEN];
-    swprintf_s(tmpPath, _countof(tmpPath), L"%s.eol.tmp", target);
+    if (swprintf_s(tmpPath, _countof(tmpPath), L"%s.eol.tmp", target) < 0) {
+        fclose(in);
+        if (!quiet) wprintf(L"Path too long: %s\n", target);
+        return 1;
+    }
     FILE *out = NULL;
     if (_wfopen_s(&out, tmpPath, L"wb") != 0 || !out) {
         fclose(in);
@@ -3467,8 +3584,7 @@ static bool SplitPartName(wchar_t *dst, size_t dstCount, const wchar_t *prefix,
     }
     if (idx != 0) return false;
     suffix[suffixLen] = L'\0';
-    swprintf_s(dst, dstCount, L"%s%s", prefix, suffix);
-    return true;
+    return swprintf_s(dst, dstCount, L"%s%s", prefix, suffix) >= 0;
 }
 
 static int SplitByBytes(FILE *in, const wchar_t *prefix, size_t suffixLen,
@@ -3628,6 +3744,7 @@ int Builtin_Split(wchar_t *args) {
 int Builtin_Strip(wchar_t *args) {
     bool stripTrailingSpaces = true;
     bool stripTrailingBlankLines = true;
+    bool sawStripFlag = false;
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
     wchar_t files[64][MAX_PATH_LEN];
@@ -3642,8 +3759,18 @@ int Builtin_Strip(wchar_t *args) {
                     L"   <file>    One or more files to sanitize in-place.\n");
             return 0;
         } else if (_wcsicmp(token, L"/t") == 0 || _wcsicmp(token, L"-t") == 0) {
+            if (!sawStripFlag) {
+                stripTrailingSpaces = false;
+                stripTrailingBlankLines = false;
+                sawStripFlag = true;
+            }
             stripTrailingSpaces = true;
         } else if (_wcsicmp(token, L"/b") == 0 || _wcsicmp(token, L"-b") == 0) {
+            if (!sawStripFlag) {
+                stripTrailingSpaces = false;
+                stripTrailingBlankLines = false;
+                sawStripFlag = true;
+            }
             stripTrailingBlankLines = true;
         } else if (token[0] != L'-' && token[0] != L'/') {
             if (fileCount < _countof(files)) {
@@ -3676,7 +3803,12 @@ int Builtin_Strip(wchar_t *args) {
         }
 
         wchar_t tempPath[MAX_PATH_LEN];
-        swprintf_s(tempPath, _countof(tempPath), L"%s.strip.tmp", filePath);
+        if (swprintf_s(tempPath, _countof(tempPath), L"%s.strip.tmp", filePath) < 0) {
+            fclose(in);
+            wprintf(L"strip: path too long '%s'.\n", filePath);
+            overallStatus = 1;
+            continue;
+        }
         FILE *out = NULL;
         if (_wfopen_s(&out, tempPath, L"wt, ccs=UTF-8") != 0 || !out) {
             fclose(in);
@@ -3776,7 +3908,7 @@ static AwkVar *AwkGetOrCreateVar(AwkState *st, const wchar_t *name, bool create)
     for (int i = 0; i < 64; i++) {
         if (!st->vars[i].used) {
             st->vars[i].used = true;
-            wcscpy_s(st->vars[i].name, _countof(st->vars[i].name), name);
+            wcsncpy_s(st->vars[i].name, _countof(st->vars[i].name), name, _TRUNCATE);
             st->vars[i].strVal[0] = L'\0';
             st->vars[i].numVal = 0.0;
             st->vars[i].isNum = true;
@@ -3788,11 +3920,11 @@ static AwkVar *AwkGetOrCreateVar(AwkState *st, const wchar_t *name, bool create)
 
 static void AwkSetVarStr(AwkState *st, const wchar_t *name, const wchar_t *val) {
     if (wcscmp(name, L"FS") == 0) {
-        wcscpy_s(st->fs, _countof(st->fs), val);
+        wcsncpy_s(st->fs, _countof(st->fs), val, _TRUNCATE);
         return;
     }
     if (wcscmp(name, L"OFS") == 0) {
-        wcscpy_s(st->ofs, _countof(st->ofs), val);
+        wcsncpy_s(st->ofs, _countof(st->ofs), val, _TRUNCATE);
         return;
     }
     AwkVar *v = AwkGetOrCreateVar(st, name, true);
@@ -3827,7 +3959,7 @@ static void AwkEvalAtom(AwkState *st, const wchar_t *expr, wchar_t *outStr, size
     if (outIsNum) *outIsNum = false;
 
     wchar_t buf[512];
-    wcscpy_s(buf, _countof(buf), expr);
+    wcsncpy_s(buf, _countof(buf), expr, _TRUNCATE);
     wchar_t *s = TrimWhitespace(buf);
     size_t len = wcslen(s);
     if (len == 0) return;
@@ -3865,9 +3997,9 @@ static void AwkEvalAtom(AwkState *st, const wchar_t *expr, wchar_t *outStr, size
             if (v) fIdx = (int)v->numVal;
         }
         if (fIdx == 0) {
-            wcscpy_s(outStr, outCap, st->line0);
+            wcsncpy_s(outStr, outCap, st->line0, _TRUNCATE);
         } else if (fIdx >= 1 && fIdx <= st->nf && fIdx < 64) {
-            wcscpy_s(outStr, outCap, st->fields[fIdx]);
+            wcsncpy_s(outStr, outCap, st->fields[fIdx], _TRUNCATE);
         }
         wchar_t *end = NULL;
         double d = wcstod(outStr, &end);
@@ -3915,9 +4047,10 @@ static void AwkEvalAtom(AwkState *st, const wchar_t *expr, wchar_t *outStr, size
     for (wchar_t *p = s; *p; p++) {
         if (*p == L'"' || *p == L'\'') inQ = !inQ;
         else if (!inQ && p > s && (*p == L'+' || *p == L'-' || *p == L'*' || *p == L'/')) {
-            opPos = p;
-            opCh = *p;
-            if (*p == L'+' || *p == L'-') break;
+            if (*p == L'+' || *p == L'-' || (opCh != L'+' && opCh != L'-')) {
+                opPos = p;
+                opCh = *p;
+            }
         }
     }
     if (opPos) {
@@ -4170,14 +4303,17 @@ static void AwkExecAction(AwkState *st, const wchar_t *actionBody) {
                         continue;
                     }
                     const wchar_t *look = fp + 1;
-                    while (*look && (iswdigit(*look) || *look == L'.' || *look == L'-' || *look == L'+')) {
+                    while (*look == L'-' || *look == L'+' || *look == L'0' || *look == L' ') look++;
+                    while (iswdigit(*look)) look++;
+                    if (*look == L'.') {
                         look++;
+                        while (iswdigit(*look)) look++;
                     }
-                    if (*look && wcschr(L"csdiuoxXfeEgG", *look) != NULL) {
+                    if (*look && wcschr(L"csdiuoxXfeEgG", *look) != NULL && (size_t)(look - fp) < 24) {
                         wchar_t spec[32] = L"%";
                         size_t si = 1;
                         fp++;
-                        while (*fp && (iswdigit(*fp) || *fp == L'.' || *fp == L'-' || *fp == L'+') && si + 2 < _countof(spec)) {
+                        while (fp < look && si + 2 < _countof(spec)) {
                             spec[si++] = *fp++;
                         }
                         wchar_t conv = *fp;
@@ -4185,14 +4321,16 @@ static void AwkExecAction(AwkState *st, const wchar_t *actionBody) {
                         spec[si] = L'\0';
                         if (ai < argCount) {
                             if (conv == L's') wprintf(spec, argsEval[ai]);
+                            else if (conv == L'c') wprintf(spec, (wint_t)(argsEval[ai][0] ? argsEval[ai][0] : (wchar_t)argsNum[ai]));
                             else if (conv == L'd' || conv == L'i') wprintf(spec, (int)argsNum[ai]);
-                            else if (conv == L'u' || conv == L'x' || conv == L'X') wprintf(spec, (unsigned int)argsNum[ai]);
+                            else if (conv == L'u' || conv == L'o' || conv == L'x' || conv == L'X') wprintf(spec, (unsigned int)argsNum[ai]);
                             else if (conv == L'f' || conv == L'g' || conv == L'e' || conv == L'E' || conv == L'G') wprintf(spec, argsNum[ai]);
                             else wprintf(L"%s", argsEval[ai]);
                             ai++;
                         } else {
                             if (conv == L's') wprintf(spec, L"");
-                            else if (conv == L'd' || conv == L'i' || conv == L'u' || conv == L'x' || conv == L'X') wprintf(spec, 0);
+                            else if (conv == L'c') wprintf(spec, (wint_t)L' ');
+                            else if (conv == L'd' || conv == L'i' || conv == L'u' || conv == L'o' || conv == L'x' || conv == L'X') wprintf(spec, 0);
                             else if (conv == L'f' || conv == L'g' || conv == L'e' || conv == L'E' || conv == L'G') wprintf(spec, 0.0);
                             else wprintf(L"%s", L"");
                         }
@@ -4362,7 +4500,7 @@ int Builtin_Awk(wchar_t *args) {
         } else if (!gotProg && wcscmp(token, L"-F") == 0) {
             AwkReadArg(&cursor, st->fs, _countof(st->fs));
         } else if (!gotProg && wcsncmp(token, L"-F", 2) == 0 && token[2] != L'\0') {
-            wcscpy_s(st->fs, _countof(st->fs), token + 2);
+            wcsncpy_s(st->fs, _countof(st->fs), token + 2, _TRUNCATE);
         } else if (!gotProg && wcscmp(token, L"-v") == 0) {
             wchar_t vSpec[512] = {0};
             if (AwkReadArg(&cursor, vSpec, _countof(vSpec))) {
@@ -4552,7 +4690,7 @@ int Builtin_Column(wchar_t *args) {
                 /* Table format flag */
             } else if (_wcsnicmp(token, L"-s", 2) == 0) {
                 if (token[2]) {
-                    wcscpy_s(sep, _countof(sep), token + 2);
+                    wcsncpy_s(sep, _countof(sep), token + 2, _TRUNCATE);
                 } else {
                     ReadTokenEx(&cursor, sep, _countof(sep), true);
                 }
@@ -4705,9 +4843,9 @@ int Builtin_Ts(wchar_t *args) {
                         L"            build.bat | ts \"[%%H:%%M:%%S]\"\n");
                 return 0;
             } else if (token[0] == L'[' || wcschr(token, L'%') != NULL) {
-                wcscpy_s(fmt, _countof(fmt), token);
+                wcsncpy_s(fmt, _countof(fmt), token, _TRUNCATE);
             } else if (token[0] != L'-') {
-                wcscpy_s(filePath, _countof(filePath), token);
+                wcsncpy_s(filePath, _countof(filePath), token, _TRUNCATE);
             }
         }
     }
@@ -4738,8 +4876,11 @@ int Builtin_Ts(wchar_t *args) {
             time(&rawtime);
             struct tm t;
             localtime_s(&t, &rawtime);
-            wcsftime(timeBuf, _countof(timeBuf), fmt, &t);
-            wcscat_s(timeBuf, _countof(timeBuf), L" ");
+            if (wcsftime(timeBuf, _countof(timeBuf) - 2, fmt, &t) > 0) {
+                wcscat_s(timeBuf, _countof(timeBuf), L" ");
+            } else {
+                wcscpy_s(timeBuf, _countof(timeBuf), L"[invalid-fmt] ");
+            }
         }
 
         wprintf(L"%s%s", timeBuf, line);

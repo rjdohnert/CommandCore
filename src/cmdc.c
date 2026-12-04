@@ -53,7 +53,7 @@
 
 
 
-#define CMDC_VERSION     L"2.6.5-2026"
+#define CMDC_VERSION     L"2.6.6-2026"
 #define MAX_CMD_LEN      8192
 #define MAX_PATH_LEN     4096
 #define MAX_PIPE_STAGES  32
@@ -258,6 +258,10 @@ int Builtin_Cursor(wchar_t *args);
 #define CMDC_DEFLATE_OK          0
 #define CMDC_DEFLATE_ERR_DATA   -1
 #define CMDC_DEFLATE_ERR_MEM    -2
+
+/* Compresses raw byte buffer using RFC 1951 fixed-Huffman + LZ77 deflate */
+int CmdcDeflateCompress(const uint8_t *in, size_t inLen,
+                        uint8_t **outBuf, size_t *outLen, size_t *outCap);
 
 /* Decompresses raw RFC 1951 deflate byte buffer (stored, fixed, and dynamic Huffman blocks) */
 int CmdcDeflateDecompress(const uint8_t *in, size_t inLen,
@@ -705,7 +709,8 @@ void EnsureExtendedPathPrefix(wchar_t *path, size_t maxLen) {
 }
 
 bool ParseSinglePath(const wchar_t *rawPath, wchar_t *outPath, size_t outCount) {
-    if (!rawPath) return false;
+    if (!rawPath || !outPath || outCount == 0) return false;
+    if (wcslen(rawPath) >= MAX_PATH_LEN) return false;
     wchar_t copy[MAX_PATH_LEN];
     wcscpy_s(copy, _countof(copy), rawPath);
     wchar_t *trimmed = TrimWhitespace(copy);
@@ -783,7 +788,7 @@ int ReadWideLine(FILE *stream, wchar_t **lineBuf, size_t *capacity) {
 }
 
 bool EnsureParentDirectories(const wchar_t *filePath) {
-    if (!filePath || !*filePath) return false;
+    if (!filePath || !*filePath || wcslen(filePath) >= MAX_PATH_LEN) return false;
     wchar_t temp[MAX_PATH_LEN];
     wcscpy_s(temp, _countof(temp), filePath);
     for (wchar_t *p = temp; *p; p++) {
@@ -810,6 +815,7 @@ void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
     size_t sLen = wcslen(src);
     wchar_t unquoted[MAX_PATH_LEN] = {0};
     if (sLen >= 2 && s[0] == L'"' && s[sLen - 1] == L'"') {
+        if (sLen - 2 >= _countof(unquoted)) return;
         wcsncpy_s(unquoted, _countof(unquoted), s + 1, sLen - 2);
         s = unquoted;
         sLen = wcslen(s);
@@ -857,7 +863,9 @@ void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
     }
 
     /* 4. Default: copy verbatim */
-    wcscpy_s(dst, dstSize, s);
+    if (wcslen(s) < dstSize) {
+        wcscpy_s(dst, dstSize, s);
+    }
 }
 
 /* ========================================================================= */
@@ -1409,6 +1417,8 @@ static bool AppendOutByte(uint8_t **outBuf, size_t *outLen, size_t *outCap, uint
     if (*outLen >= *outCap) {
         if (*outLen >= CMDC_DEFLATE_MAX_OUTPUT) return false;
         size_t newCap = (*outCap == 0) ? 65536 : (*outCap * 2);
+        if (newCap > CMDC_DEFLATE_MAX_OUTPUT) newCap = CMDC_DEFLATE_MAX_OUTPUT;
+        if (newCap <= *outLen) return false;
         uint8_t *newBuf = (uint8_t *)realloc(*outBuf, newCap);
         if (!newBuf) return false;
         *outBuf = newBuf;
@@ -1655,6 +1665,7 @@ int CmdcZipDecompressStream(FILE *in, uint32_t compSize, uint16_t method, FILE *
 
         uint8_t *decBuf = NULL;
         size_t decLen = 0, decCap = (size_t)compSize * 2 + 1024;
+        if (decCap > CMDC_DEFLATE_MAX_OUTPUT) decCap = CMDC_DEFLATE_MAX_OUTPUT;
         int rc = CmdcDeflateDecompress(compBuf, compSize, &decBuf, &decLen, &decCap);
         free(compBuf);
         if (rc != CMDC_DEFLATE_OK || !decBuf) {
@@ -1673,6 +1684,160 @@ int CmdcZipDecompressStream(FILE *in, uint32_t compSize, uint16_t method, FILE *
     }
 
     return CMDC_DEFLATE_ERR_DATA;
+}
+
+/* ========================================================================= */
+/* RFC 1951 FIXED-HUFFMAN + LZ77 DEFLATE COMPRESSOR                          */
+/* ========================================================================= */
+
+typedef struct {
+    uint8_t **outBuf;
+    size_t *outLen;
+    size_t *outCap;
+    uint32_t bitBuf;
+    int bitCount;
+    bool oom;
+} BitWriter;
+
+static void BwWriteBits(BitWriter *bw, uint32_t val, int n) {
+    if (bw->oom || n <= 0) return;
+    bw->bitBuf |= (val & ((1u << n) - 1u)) << bw->bitCount;
+    bw->bitCount += n;
+    while (bw->bitCount >= 8) {
+        if (!AppendOutByte(bw->outBuf, bw->outLen, bw->outCap, (uint8_t)(bw->bitBuf & 0xFFu))) {
+            bw->oom = true;
+            return;
+        }
+        bw->bitBuf >>= 8;
+        bw->bitCount -= 8;
+    }
+}
+
+static void BwWriteHuffmanRev(BitWriter *bw, uint32_t code, int len) {
+    uint32_t rev = 0;
+    for (int i = 0; i < len; i++) {
+        rev = (rev << 1) | (code & 1u);
+        code >>= 1;
+    }
+    BwWriteBits(bw, rev, len);
+}
+
+static void BwWriteLitLenSym(BitWriter *bw, int sym) {
+    if (sym <= 143) {
+        BwWriteHuffmanRev(bw, (uint32_t)(0x30 + sym), 8);
+    } else if (sym <= 255) {
+        BwWriteHuffmanRev(bw, (uint32_t)(0x190 + (sym - 144)), 9);
+    } else if (sym <= 279) {
+        BwWriteHuffmanRev(bw, (uint32_t)(sym - 256), 7);
+    } else {
+        BwWriteHuffmanRev(bw, (uint32_t)(0xC0 + (sym - 280)), 8);
+    }
+}
+
+static void BwFlush(BitWriter *bw) {
+    if (!bw->oom && bw->bitCount > 0) {
+        if (!AppendOutByte(bw->outBuf, bw->outLen, bw->outCap, (uint8_t)(bw->bitBuf & 0xFFu))) {
+            bw->oom = true;
+        }
+        bw->bitBuf = 0;
+        bw->bitCount = 0;
+    }
+}
+
+int CmdcDeflateCompress(const uint8_t *in, size_t inLen,
+                        uint8_t **outBuf, size_t *outLen, size_t *outCap) {
+    if (!outBuf || !outLen || !outCap) return CMDC_DEFLATE_ERR_DATA;
+    *outLen = 0;
+    if (!*outBuf && *outCap > 0) {
+        *outBuf = (uint8_t *)malloc(*outCap);
+        if (!*outBuf) return CMDC_DEFLATE_ERR_MEM;
+    }
+
+    BitWriter bw = { outBuf, outLen, outCap, 0, 0, false };
+    /* BFINAL = 1, BTYPE = 01 (Fixed Huffman) */
+    BwWriteBits(&bw, 1, 1);
+    BwWriteBits(&bw, 1, 2);
+
+    if (in && inLen > 0) {
+        enum { HASH_SIZE = 32768, WIN_SIZE = 32768, WIN_MASK = 32767, MAX_CHAIN = 32 };
+        int32_t *head = (int32_t *)malloc(HASH_SIZE * sizeof(int32_t));
+        int32_t *prev = (int32_t *)malloc(WIN_SIZE * sizeof(int32_t));
+        if (!head || !prev) {
+            free(head);
+            free(prev);
+            return CMDC_DEFLATE_ERR_MEM;
+        }
+        for (size_t i = 0; i < HASH_SIZE; i++) head[i] = -1;
+        for (size_t i = 0; i < WIN_SIZE; i++) prev[i] = -1;
+
+        size_t pos = 0;
+        while (pos < inLen && !bw.oom) {
+            size_t bestLen = 0;
+            size_t bestDist = 0;
+
+            if (pos + 3 <= inLen) {
+                uint32_t h = (((uint32_t)in[pos] << 10) ^ ((uint32_t)in[pos + 1] << 5) ^ (uint32_t)in[pos + 2]) & (HASH_SIZE - 1);
+                int32_t cand = head[h];
+                int chain = 0;
+                size_t maxMatch = inLen - pos;
+                if (maxMatch > 258) maxMatch = 258;
+
+                while (cand >= 0 && chain < MAX_CHAIN) {
+                    size_t cpos = (size_t)cand;
+                    if (pos <= cpos || pos - cpos > WIN_SIZE) break;
+                    size_t dist = pos - cpos;
+                    if (in[cpos] == in[pos] && in[cpos + bestLen] == in[pos + bestLen]) {
+                        size_t m = 0;
+                        while (m < maxMatch && in[cpos + m] == in[pos + m]) m++;
+                        if (m >= 3 && m > bestLen) {
+                            bestLen = m;
+                            bestDist = dist;
+                            if (bestLen == maxMatch) break;
+                        }
+                    }
+                    cand = prev[cpos & WIN_MASK];
+                    chain++;
+                }
+
+                prev[pos & WIN_MASK] = head[h];
+                head[h] = (int32_t)pos;
+            }
+
+            if (bestLen >= 3) {
+                int lenIdx = 28;
+                while (lenIdx > 0 && kLenBase[lenIdx] > bestLen) lenIdx--;
+                BwWriteLitLenSym(&bw, 257 + lenIdx);
+                if (kLenExtra[lenIdx] > 0) {
+                    BwWriteBits(&bw, (uint32_t)(bestLen - kLenBase[lenIdx]), kLenExtra[lenIdx]);
+                }
+
+                int distIdx = 29;
+                while (distIdx > 0 && kDistBase[distIdx] > bestDist) distIdx--;
+                BwWriteHuffmanRev(&bw, (uint32_t)distIdx, 5);
+                if (kDistExtra[distIdx] > 0) {
+                    BwWriteBits(&bw, (uint32_t)(bestDist - kDistBase[distIdx]), kDistExtra[distIdx]);
+                }
+
+                for (size_t k = 1; k < bestLen; k++) {
+                    if (pos + k + 3 <= inLen) {
+                        uint32_t h = (((uint32_t)in[pos + k] << 10) ^ ((uint32_t)in[pos + k + 1] << 5) ^ (uint32_t)in[pos + k + 2]) & (HASH_SIZE - 1);
+                        prev[(pos + k) & WIN_MASK] = head[h];
+                        head[h] = (int32_t)(pos + k);
+                    }
+                }
+                pos += bestLen;
+            } else {
+                BwWriteLitLenSym(&bw, in[pos]);
+                pos++;
+            }
+        }
+        free(head);
+        free(prev);
+    }
+
+    BwWriteLitLenSym(&bw, 256); /* End of block */
+    BwFlush(&bw);
+    return bw.oom ? CMDC_DEFLATE_ERR_MEM : CMDC_DEFLATE_OK;
 }
 
 /* --- cmdc_crypto.c --- */
@@ -1925,6 +2090,7 @@ int Builtin_Base64(wchar_t *args) {
     }
 
     if (!decode) {
+        int oldInMode = (f == stdin) ? _setmode(_fileno(stdin), _O_BINARY) : -1;
         uint8_t in[3];
         size_t n;
         while ((n = fread(in, 1, 3, f)) > 0) {
@@ -1938,6 +2104,7 @@ int Builtin_Base64(wchar_t *args) {
                     n > 2 ? (wchar_t)kBase64Alphabet[v & 0x3F] : L'=');
         }
         wprintf(L"\n");
+        if (oldInMode != -1) _setmode(_fileno(stdin), oldInMode);
     } else {
         fflush(stdout);
         int oldMode = _setmode(_fileno(stdout), _O_BINARY);
@@ -2069,6 +2236,7 @@ bool IsPathSafeForExtraction(const wchar_t *baseDir, const wchar_t *relPath) {
     if (relPath[0] == L'/' || relPath[0] == L'\\') return false;
 
     /* Strip trailing slashes from relative path */
+    if (wcslen(relPath) >= MAX_PATH_LEN) return false;
     wchar_t cleanRel[MAX_PATH_LEN];
     wcscpy_s(cleanRel, _countof(cleanRel), relPath);
     size_t relLen = wcslen(cleanRel);
@@ -2234,15 +2402,46 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
     return true;
 }
 
-/* Writes an RFC 1952 gzip stream of `in` using stored (uncompressed) deflate blocks */
+/* Writes an RFC 1952 gzip stream of `in`, compressing with RFC 1951 deflate when <= 64MB */
 static bool GzipStoreStream(FILE *in, FILE *out) {
     /* RFC 1952 GZIP 10-byte header */
     uint8_t hdr[10] = { 0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x0b };
     fwrite(hdr, 1, sizeof(hdr), out);
 
+    uint32_t crc = 0, totalSize = 0;
+    long curPos = ftell(in);
+    if (curPos >= 0 && fseek(in, 0, SEEK_END) == 0) {
+        long endPos = ftell(in);
+        fseek(in, curPos, SEEK_SET);
+        if (endPos > curPos && (endPos - curPos) <= 64L * 1024L * 1024L) {
+            size_t rawLen = (size_t)(endPos - curPos);
+            uint8_t *rawBuf = (uint8_t *)malloc(rawLen);
+            if (rawBuf) {
+                if (fread(rawBuf, 1, rawLen, in) == rawLen) {
+                    crc = CmdcCrc32(rawBuf, rawLen, 0);
+                    totalSize = (uint32_t)rawLen;
+                    uint8_t *compBuf = NULL;
+                    size_t compLen = 0, compCap = rawLen + 64;
+                    if (CmdcDeflateCompress(rawBuf, rawLen, &compBuf, &compLen, &compCap) == CMDC_DEFLATE_OK && compBuf) {
+                        fwrite(compBuf, 1, compLen, out);
+                        free(compBuf);
+                        free(rawBuf);
+                        fwrite(&crc, 1, 4, out);
+                        fwrite(&totalSize, 1, 4, out);
+                        return true;
+                    }
+                    free(compBuf);
+                }
+                free(rawBuf);
+                fseek(in, curPos, SEEK_SET);
+            }
+        }
+    }
+
     bool compSuccess = false;
     uint8_t *buf = (uint8_t *)malloc(32768);
-    uint32_t crc = 0, totalSize = 0;
+    crc = 0;
+    totalSize = 0;
     if (buf) {
         while (1) {
             size_t n = fread(buf, 1, 32768, in);
@@ -2364,8 +2563,16 @@ int Builtin_Tar(wchar_t *args) {
             return 1;
         }
         wchar_t tarPath[MAX_PATH_LEN];
-        if (gzipped) swprintf_s(tarPath, _countof(tarPath), L"%s.tmp", archivePath);
-        else wcscpy_s(tarPath, _countof(tarPath), archivePath);
+        if (gzipped) {
+            if (swprintf_s(tarPath, _countof(tarPath), L"%s.tmp", archivePath) < 0) {
+                wprintf(L"tar: archive path too long\n");
+                if (inputs) {
+                    for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
+                    free(inputs);
+                }
+                return 1;
+            }
+        } else wcscpy_s(tarPath, _countof(tarPath), archivePath);
         FILE *arc = NULL;
         if (_wfopen_s(&arc, tarPath, L"wb") != 0 || !arc) {
             wprintf(L"tar: cannot open %s for writing.\n", archivePath);
@@ -2412,7 +2619,10 @@ int Builtin_Tar(wchar_t *args) {
 
     wchar_t readPath[MAX_PATH_LEN];
     if (gzipped) {
-        swprintf_s(readPath, _countof(readPath), L"%s.tmp", archivePath);
+        if (swprintf_s(readPath, _countof(readPath), L"%s.tmp", archivePath) < 0) {
+            wprintf(L"tar: archive path too long\n");
+            return 1;
+        }
         FILE *gzIn = NULL, *tarOut = NULL;
         bool ok = _wfopen_s(&gzIn, archivePath, L"rb") == 0 && gzIn != NULL;
         if (ok) {
@@ -2517,15 +2727,26 @@ int Builtin_Tar(wchar_t *args) {
                 FILE *out = NULL;
                 if (_wfopen_s(&out, fullOut, L"wb") == 0 && out) {
                     uint64_t rem = fileSize;
+                    uint64_t written = 0;
                     uint8_t buf[512];
+                    bool readOk = true;
                     while (rem > 0) {
                         size_t chunk = (rem > 512) ? 512 : (size_t)rem;
-                        if (fread(buf, 1, 512, arc) != 512) break;
+                        if (fread(buf, 1, 512, arc) != 512) {
+                            readOk = false;
+                            break;
+                        }
                         fwrite(buf, 1, chunk, out);
                         rem -= chunk;
+                        written += chunk;
                     }
                     fclose(out);
-                    extractedBytes += fileSize;
+                    extractedBytes += written;
+                    if (!readOk) {
+                        wprintf(L"tar: unexpected EOF while extracting %s\n", wName);
+                        DeleteFileW(fullOut);
+                        break;
+                    }
                 } else {
                     if (_fseeki64(arc, (long long)skip, SEEK_CUR) != 0) break;
                 }
@@ -2591,7 +2812,9 @@ typedef struct ZipEndCentral {
 typedef struct ZipEntryMeta {
     char name[256];
     uint32_t crc32;
+    uint32_t compSize;
     uint32_t size;
+    uint16_t method;
     uint32_t offset;
 } ZipEntryMeta;
 
@@ -2649,12 +2872,39 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     uint16_t nameLen = (uint16_t)strlen(utf8Name);
 
     uint32_t localOffset = (uint32_t)ftell(zipFile);
-    ZipLocalHeader lhdr = { 0x04034b50u, 20, 0, 0, 0, 0, crc, size, size, nameLen, 0 };
+    uint16_t method = 0;
+    uint32_t compSize = size;
+    uint8_t *compBuf = NULL;
+    if (size > 0 && size <= 64u * 1024u * 1024u) {
+        uint8_t *rawBuf = (uint8_t *)malloc(size);
+        if (rawBuf) {
+            if (fread(rawBuf, 1, size, in) == size) {
+                size_t cLen = 0, cCap = (size_t)size + 64;
+                if (CmdcDeflateCompress(rawBuf, size, &compBuf, &cLen, &cCap) == CMDC_DEFLATE_OK &&
+                    compBuf && cLen < (size_t)size) {
+                    method = 8;
+                    compSize = (uint32_t)cLen;
+                } else {
+                    free(compBuf);
+                    compBuf = NULL;
+                }
+            }
+            free(rawBuf);
+            fseek(in, 0, SEEK_SET);
+        }
+    }
+
+    ZipLocalHeader lhdr = { 0x04034b50u, 20, 0, method, 0, 0, crc, compSize, size, nameLen, 0 };
     fwrite(&lhdr, 1, sizeof(lhdr), zipFile);
     fwrite(utf8Name, 1, nameLen, zipFile);
 
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-        fwrite(buf, 1, n, zipFile);
+    if (compBuf && method == 8) {
+        fwrite(compBuf, 1, compSize, zipFile);
+        free(compBuf);
+    } else {
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+            fwrite(buf, 1, n, zipFile);
+        }
     }
     fclose(in);
 
@@ -2669,9 +2919,11 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     ZipEntryMeta *meta = &(*entries)[(*entryCount)++];
     strncpy_s(meta->name, sizeof(meta->name), utf8Name, _TRUNCATE);
     meta->crc32 = crc;
+    meta->compSize = compSize;
     meta->size = size;
+    meta->method = method;
     meta->offset = localOffset;
-    if (!quiet) wprintf(L"  adding: %S (%u bytes)\n", utf8Name, size);
+    if (!quiet) wprintf(L"  adding: %S (%u -> %u bytes, %s)\n", utf8Name, size, compSize, method == 8 ? L"deflated" : L"stored");
 }
 
 int Builtin_Zip(wchar_t *args) {
@@ -2750,8 +3002,8 @@ int Builtin_Zip(wchar_t *args) {
         for (size_t i = 0; i < entryCount; i++) {
             uint16_t nameLen = (uint16_t)strlen(entries[i].name);
             ZipCentralHeader chdr = {
-                0x02014b50u, 20, 20, 0, 0, 0, 0,
-                entries[i].crc32, entries[i].size, entries[i].size,
+                0x02014b50u, 20, 20, 0, entries[i].method, 0, 0,
+                entries[i].crc32, entries[i].compSize, entries[i].size,
                 nameLen, 0, 0, 0, 0, 0, entries[i].offset
             };
             fwrite(&chdr, 1, sizeof(chdr), zipFile);
@@ -2786,6 +3038,8 @@ int Builtin_Unzip(wchar_t *args) {
     bool quiet = false;
     bool junkPaths = false;
     bool badOpt = false;
+    unsigned long long maxExtractBytes = 1ULL << 30;
+    unsigned long long extractedBytes = 0;
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
         if (wcscmp(token, L"-l") == 0) listOnly = true;
@@ -2907,6 +3161,11 @@ int Builtin_Unzip(wchar_t *args) {
                         }
                     }
                 }
+                if (lhdr.uncompSize > maxExtractBytes - extractedBytes) {
+                    wprintf(L"unzip: extraction exceeds %llu byte limit at %s\n", maxExtractBytes, wName);
+                    fclose(zipFile);
+                    return 1;
+                }
                 EnsureParentDirectories(fullOut);
                 if (!quiet) wprintf(L"  extracting: %s\n", wName);
                 FILE *out = NULL;
@@ -2920,6 +3179,8 @@ int Builtin_Unzip(wchar_t *args) {
                     } else if (lhdr.crc32 != 0 && outCrc != lhdr.crc32) {
                         wprintf(L"  unzip: CRC-32 checksum mismatch on %s (expected %08x, got %08x)\n", wName, lhdr.crc32, outCrc);
                         DeleteFileW(fullOut);
+                    } else {
+                        extractedBytes += lhdr.uncompSize;
                     }
                 } else {
                     if (_fseeki64(zipFile, (long long)lhdr.compSize, SEEK_CUR) != 0) break;
@@ -3036,7 +3297,10 @@ int Builtin_Gzip(wchar_t *args, bool forceDecompress) {
         if (toStdout) {
             out = stdout;
         } else {
-            swprintf_s(outPath, _countof(outPath), L"%s.gz", filePath);
+            if (swprintf_s(outPath, _countof(outPath), L"%s.gz", filePath) < 0) {
+                fclose(in);
+                return 1;
+            }
             if (_wfopen_s(&out, outPath, L"wb") != 0 || !out) {
                 fclose(in);
                 return 1;
@@ -3692,10 +3956,6 @@ static bool CopyOneFile(const wchar_t *src, const wchar_t *dst, TransferProgress
             ok = CopyFileExW(src, dst, Win32TransferProgressRoutine, progCtx, &cancelFlag, 0) != FALSE;
             if (!ok) err = GetLastError();
         }
-    }
-    if (ok && g_CopyOpts.verify && !VerifyCopiedFile(src, dst)) {
-        wprintf(L"copy: verification failed for %s\n", dst);
-        return false;
     }
     if (ok && g_CopyOpts.verify && !VerifyCopiedFile(src, dst)) {
         wprintf(L"copy: verification failed for %s\n", dst);
@@ -4588,6 +4848,7 @@ int Builtin_Dir(wchar_t *target) {
                         if (*p == L'-') {
                             negate = true;
                             p++;
+                            if (!*p) break;
                         }
                         wchar_t attrChar = (wchar_t)towupper(*p);
                         if (attrChar == L'D') {
@@ -4616,6 +4877,7 @@ int Builtin_Dir(wchar_t *target) {
                     if (*p == L'-') {
                         opts.sortReverse = true;
                         p++;
+                        if (!*p) break;
                     }
                     wchar_t sk = (wchar_t)towupper(*p);
                     if (sk == L'G') {
@@ -7127,8 +7389,8 @@ static bool TouchParseIso(const wchar_t *s, SYSTEMTIME *st, ULONGLONG *subTicks,
     } else if (*p == L'+' || *p == L'-') {
         int sign = (*p == L'-') ? -1 : 1;
         p++;
-        int oh = TouchDigits(p, 2);
         if (!iswdigit(p[0]) || !iswdigit(p[1])) return false;
+        int oh = TouchDigits(p, 2);
         p += 2;
         if (*p == L':') p++;
         if (!iswdigit(p[0]) || !iswdigit(p[1])) return false;
@@ -7186,7 +7448,7 @@ int Builtin_Touch(wchar_t *args) {
                         for (size_t fi = 0; fi < fileCount; fi++) free(files[fi]);
                         return 1;
                     }
-                    GetFileTime(h, &refAtime, &refMtime, NULL);
+                    GetFileTime(h, NULL, &refAtime, &refMtime);
                     CloseHandle(h);
                     haveRef = true;
                 } else {
@@ -7878,9 +8140,10 @@ static void DuPrint(uint64_t size, const wchar_t *name, const DuOptions *o) {
 }
 
 static uint64_t DuDir(const wchar_t *path, int depth, const DuOptions *o) {
+    if (depth > 64 || g_Interrupted) return 0;
     uint64_t total = 0;
     wchar_t search[MAX_PATH_LEN];
-    swprintf_s(search, MAX_PATH_LEN, L"%s\\*", path);
+    if (swprintf_s(search, MAX_PATH_LEN, L"%s\\*", path) < 0) return 0;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(search, &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -7889,7 +8152,7 @@ static uint64_t DuDir(const wchar_t *path, int depth, const DuOptions *o) {
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             wchar_t sub[MAX_PATH_LEN];
-            swprintf_s(sub, MAX_PATH_LEN, L"%s\\%s", path, fd.cFileName);
+            if (swprintf_s(sub, MAX_PATH_LEN, L"%s\\%s", path, fd.cFileName) < 0) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 total += DuDir(sub, depth + 1, o);
             } else {
@@ -8432,8 +8695,13 @@ static void RobocopyRecursiveDepth(const wchar_t *src, const wchar_t *dst,
                                    RobocopyStats *stats, int depth) {
     if (g_Interrupted || depth > 64) return;
     stats->totalDirs++;
-    if (!listOnly) {
-        CreateDirectoryRecursiveW(dst);
+    bool dstEnsured = false;
+    if (!listOnly && (depth == 0 || copyEmptySubdirs)) {
+        if (GetFileAttributesW(dst) == INVALID_FILE_ATTRIBUTES) {
+            CreateDirectoryRecursiveW(dst);
+            stats->copiedDirs++;
+        }
+        dstEnsured = true;
     }
 
     /* Heap-allocate path buffers to reduce stack footprint in recursion */
@@ -8492,13 +8760,22 @@ static void RobocopyRecursiveDepth(const wchar_t *src, const wchar_t *dst,
                         stats->copiedFiles++;
                         stats->copiedBytes += fsz.QuadPart;
                         wprintf(L"\t[DRY-RUN] *Newer/Copy*\t%10llu\t%s\n", fsz.QuadPart, fd.cFileName);
-                    } else if (CopyFileW(sChild, dChild, FALSE)) {
-                        stats->copiedFiles++;
-                        stats->copiedBytes += fsz.QuadPart;
-                        wprintf(L"\t*Newer/Copy*\t%10llu\t%s\n", fsz.QuadPart, fd.cFileName);
                     } else {
-                        stats->failedFiles++;
-                        wprintf(L"\t*FAILED*    \t%s\n", fd.cFileName);
+                        if (!dstEnsured) {
+                            if (GetFileAttributesW(dst) == INVALID_FILE_ATTRIBUTES) {
+                                CreateDirectoryRecursiveW(dst);
+                                stats->copiedDirs++;
+                            }
+                            dstEnsured = true;
+                        }
+                        if (CopyFileW(sChild, dChild, FALSE)) {
+                            stats->copiedFiles++;
+                            stats->copiedBytes += fsz.QuadPart;
+                            wprintf(L"\t*Newer/Copy*\t%10llu\t%s\n", fsz.QuadPart, fd.cFileName);
+                        } else {
+                            stats->failedFiles++;
+                            wprintf(L"\t*FAILED*    \t%s\n", fd.cFileName);
+                        }
                     }
                 }
             }
@@ -10702,7 +10979,7 @@ static void XdirParseOptionToken(const wchar_t *token, XdirOptions *opts, wchar_
         if (*p == L':') p++;
         while (*p) {
             bool negate = false;
-            if (*p == L'-') { negate = true; p++; }
+            if (*p == L'-') { negate = true; p++; if (!*p) break; }
             wchar_t ac = (wchar_t)towupper(*p);
             if (ac == L'D') {
                 if (negate) opts->filterFilesOnly = true;
@@ -10721,6 +10998,7 @@ static void XdirParseOptionToken(const wchar_t *token, XdirOptions *opts, wchar_
             if (*p == L'-') {
                 opts->sortReverse = true;
                 p++;
+                if (!*p) break;
             }
             wchar_t sk = (wchar_t)towupper(*p);
             if (sk == L'G') {
@@ -10998,6 +11276,7 @@ static bool XdelSecureWipeFile(const wchar_t *filePath, int passes) {
             }
 
             uint64_t remaining = (uint64_t)sz.QuadPart;
+            bool wipeOk = true;
             while (remaining > 0 && !g_Interrupted) {
                 DWORD toWrite = (remaining > sizeof(buf)) ? (DWORD)sizeof(buf) : (DWORD)remaining;
                 if (fillType == 2) {
@@ -11007,14 +11286,21 @@ static bool XdelSecureWipeFile(const wchar_t *filePath, int passes) {
                     }
                 }
                 DWORD written = 0;
-                if (!WriteFile(hFile, buf, toWrite, &written, NULL) || written == 0) break;
+                if (!WriteFile(hFile, buf, toWrite, &written, NULL) || written == 0) {
+                    wipeOk = false;
+                    break;
+                }
                 remaining -= written;
             }
             FlushFileBuffers(hFile);
+            if (!wipeOk) {
+                CloseHandle(hFile);
+                return false;
+            }
         }
     }
     CloseHandle(hFile);
-    return true;
+    return !g_Interrupted;
 }
 
 static bool XdelIsDirectoryEmpty(const wchar_t *dirPath) {
@@ -12009,8 +12295,9 @@ int Builtin_Type(wchar_t *filename) {
                 do {
                     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
                     if (totalCount < 64) {
-                        swprintf_s(matchedFiles[totalCount], MAX_PATH_LEN, L"%s%s", dirPart, fd.cFileName);
-                        totalCount++;
+                        if (swprintf_s(matchedFiles[totalCount], MAX_PATH_LEN, L"%s%s", dirPart, fd.cFileName) >= 0) {
+                            totalCount++;
+                        }
                     }
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
@@ -12161,6 +12448,9 @@ static int HeadTailBytesFd(int fd, const HeadTailOpts *o) {
     }
 
     if (o->count == 0) return 0;
+    if (o->count > (unsigned long long)SIZE_MAX || o->count > (unsigned long long)(256 * 1024 * 1024)) {
+        return 1;
+    }
     unsigned char *ring = malloc((size_t)o->count);
     if (!ring) return 1;
     unsigned long long total = 0;
@@ -12597,12 +12887,10 @@ static void ScanFindstrDir(FindstrFileList *fl, const wchar_t *dir, const wchar_
                 }
                 if (match) {
                     wchar_t fullPath[MAX_PATH_LEN];
-                    if (wcscmp(dir, L".") == 0) {
-                        swprintf_s(fullPath, MAX_PATH_LEN, L"%s", fd.cFileName);
-                    } else {
-                        swprintf_s(fullPath, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
-                    }
-                    FindstrFileList_Add(fl, fullPath);
+                    int prc = (wcscmp(dir, L".") == 0)
+                        ? swprintf_s(fullPath, MAX_PATH_LEN, L"%s", fd.cFileName)
+                        : swprintf_s(fullPath, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
+                    if (prc >= 0) FindstrFileList_Add(fl, fullPath);
                 }
             }
         } while (FindNextFileW(hFind, &fd));
@@ -12619,12 +12907,10 @@ static void ScanFindstrDir(FindstrFileList *fl, const wchar_t *dir, const wchar_
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     wchar_t subDir[MAX_PATH_LEN];
-                    if (wcscmp(dir, L".") == 0) {
-                        swprintf_s(subDir, MAX_PATH_LEN, L"%s", fd.cFileName);
-                    } else {
-                        swprintf_s(subDir, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
-                    }
-                    ScanFindstrDir(fl, subDir, filePattern, recursive, depth + 1);
+                    int prc = (wcscmp(dir, L".") == 0)
+                        ? swprintf_s(subDir, MAX_PATH_LEN, L"%s", fd.cFileName)
+                        : swprintf_s(subDir, MAX_PATH_LEN, L"%s\\%s", dir, fd.cFileName);
+                    if (prc >= 0) ScanFindstrDir(fl, subDir, filePattern, recursive, depth + 1);
                 }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
@@ -12743,6 +13029,7 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     FindstrFileList_Init(&files);
 
     bool ignoreCase = false;
+    bool useRegex = false;
     bool showLineNumbers = false;
     bool invertMatch = false;
     bool countOnly = false;
@@ -12821,7 +13108,9 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 else if (opt == L's' || (isGrep && opt == L'r')) recursive = true;
                 else if (isGrep && opt == L'o') onlyMatching = true;
                 else if (isGrep && opt == L'h') noFilename = true;
-                else if (opt == L'l' || opt == L'r' || opt == L'p' || opt == L'o') { /* accepted compatibility flags */ }
+                else if (opt == L'r') useRegex = true;
+                else if (opt == L'l') useRegex = false;
+                else if (opt == L'p' || opt == L'o') { /* accepted compatibility flags */ }
                 else if (isGrep && opt == L'c') countOnly = true;
                 else {
                     recognized = false;
@@ -12876,6 +13165,16 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     bool isStdin = (files.count == 0);
     bool prefixFile = (files.count > 1) || recursive || hadWildcardInArgs;
 
+    RegexProgram *compiledRe[64] = {0};
+    size_t compiledReCount = 0;
+    if (useRegex) {
+        size_t limit = patterns.count < 64 ? patterns.count : 64;
+        for (size_t pi = 0; pi < limit; pi++) {
+            compiledRe[pi] = RegexCompile(patterns.items[pi]);
+            if (compiledRe[pi]) compiledReCount++;
+        }
+    }
+
     for (size_t fi = 0; fi < totalTargets; fi++) {
         FILE *f = NULL;
         bool closeFile = false;
@@ -12923,7 +13222,17 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 line[--len] = L'\0';
             }
 
-            bool matched = MatchesAnyFindstrPattern(line, &patterns, ignoreCase, matchBeg, matchEnd, matchExact);
+            bool matched = false;
+            if (useRegex && compiledReCount > 0) {
+                for (size_t pi = 0; pi < patterns.count && pi < 64; pi++) {
+                    if (compiledRe[pi] && RegexSearch(compiledRe[pi], line) == 1) {
+                        matched = true;
+                        break;
+                    }
+                }
+            } else {
+                matched = MatchesAnyFindstrPattern(line, &patterns, ignoreCase, matchBeg, matchEnd, matchExact);
+            }
             if (invertMatch) matched = !matched;
 
             if (matched) {
@@ -12971,6 +13280,9 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     FindstrFileList_Free(&rawFiles);
     FindstrFileList_Free(&files);
     free(line);
+    for (size_t pi = 0; pi < 64; pi++) {
+        if (compiledRe[pi]) RegexFree(compiledRe[pi]);
+    }
 
     if (matchedAny) return 0;
     return 1;
@@ -13569,12 +13881,7 @@ int Builtin_Sort(wchar_t *args) {
 
     for (size_t i = 0; i < listCount && !g_Interrupted; i++) {
         if (unique && i > 0) {
-            int same;
-            if (g_SortKeyCount > 0) {
-                same = CompareSortKeys(lines[i - 1], lines[i], false);
-            } else {
-                same = (ignoreCase || !g_SortNumeric) ? _wcsicmp(lines[i - 1], lines[i]) : wcscmp(lines[i - 1], lines[i]);
-            }
+            int same = CompareWideLines(&lines[i - 1], &lines[i]);
             if (same == 0) continue;
         }
         fwprintf(fOut, L"%s\n", lines[i]);
@@ -13754,7 +14061,9 @@ static bool ParseCutArgs(wchar_t *args, CutOpts *o) {
                 fwprintf(stderr, L"cut: too many files\n");
                 return false;
             }
-            o->operands[o->operandCount++] = _wcsdup(token);
+            wchar_t *dup = _wcsdup(token);
+            if (!dup) return false;
+            o->operands[o->operandCount++] = dup;
             continue;
         }
         if (wcscmp(token, L"--") == 0) {
@@ -13930,7 +14239,7 @@ int Builtin_Tr(wchar_t *args) {
     bool hasSet1 = ReadTokenEx(&cursor, tok1, _countof(tok1), true);
     bool hasSet2 = hasSet1 && ReadTokenEx(&cursor, tok2, _countof(tok2), true);
     bool needSet2 = !deleteMode && !squeezeMode;
-    if (!hasSet1 || (needSet2 && !hasSet2) || (deleteMode && hasSet2)) {
+    if (!hasSet1 || (needSet2 && !hasSet2) || (deleteMode && !squeezeMode && hasSet2)) {
         wprintf(L"Usage: tr [-Ccdsu] <set1> [set2]\n");
         return 1;
     }
@@ -13962,8 +14271,8 @@ int Builtin_Tr(wchar_t *args) {
         }
 
         if (squeezeMode) {
-            const wchar_t *squeezeSet = len2 > 0 && !deleteMode ? set2 : set1;
-            bool squeezeComplement = len2 > 0 && !deleteMode ? false : complement;
+            const wchar_t *squeezeSet = (len2 > 0) ? set2 : set1;
+            bool squeezeComplement = (len2 > 0) ? false : complement;
             bool squeezable = TrSetHas(squeezeSet, out) != squeezeComplement;
             if (squeezable && lastSqueezed && out == lastOut) continue;
             lastSqueezed = squeezable;
@@ -14145,61 +14454,128 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
 
     wprintf(L"Comparing files %s and %s\n", file1, file2);
 
-    size_t lineNo = 0;
+    size_t lineNo1 = 0, lineNo2 = 0;
     int diffs = 0;
     size_t count1 = 0, count2 = 0;
 
-    while (1) {
-        if (g_Interrupted) break;
-        wchar_t *r1 = fgetws(l1, MAX_CMD_LEN, f1);
-        wchar_t *r2 = fgetws(l2, MAX_CMD_LEN, f2);
-        if (!r1 && !r2) {
+    enum { DIFF_WIN = 32 };
+    typedef struct { wchar_t text[MAX_CMD_LEN]; size_t lineNo; } DiffQueueItem;
+    DiffQueueItem *q1 = (DiffQueueItem *)calloc(DIFF_WIN, sizeof(DiffQueueItem));
+    DiffQueueItem *q2 = (DiffQueueItem *)calloc(DIFF_WIN, sizeof(DiffQueueItem));
+    size_t q1Len = 0, q2Len = 0;
+    bool eof1 = false, eof2 = false;
+
+    while (!g_Interrupted && q1 && q2) {
+        while (q1Len < DIFF_WIN && !eof1) {
+            if (fgetws(l1, MAX_CMD_LEN, f1)) {
+                size_t n = wcslen(l1);
+                while (n > 0 && (l1[n - 1] == L'\n' || l1[n - 1] == L'\r')) l1[--n] = L'\0';
+                q1[q1Len].lineNo = ++lineNo1;
+                wcscpy_s(q1[q1Len].text, MAX_CMD_LEN, l1);
+                q1Len++;
+            } else {
+                eof1 = true;
+            }
+        }
+        while (q2Len < DIFF_WIN && !eof2) {
+            if (fgetws(l2, MAX_CMD_LEN, f2)) {
+                size_t n = wcslen(l2);
+                while (n > 0 && (l2[n - 1] == L'\n' || l2[n - 1] == L'\r')) l2[--n] = L'\0';
+                q2[q2Len].lineNo = ++lineNo2;
+                wcscpy_s(q2[q2Len].text, MAX_CMD_LEN, l2);
+                q2Len++;
+            } else {
+                eof2 = true;
+            }
+        }
+
+        if (q1Len == 0 && q2Len == 0) {
             FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
             break;
         }
-        lineNo++;
-        if (r1) {
-            size_t n = wcslen(l1);
-            while (n > 0 && (l1[n - 1] == L'\n' || l1[n - 1] == L'\r')) l1[--n] = L'\0';
-        }
-        if (r2) {
-            size_t n = wcslen(l2);
-            while (n > 0 && (l2[n - 1] == L'\n' || l2[n - 1] == L'\r')) l2[--n] = L'\0';
-        }
 
-        bool linesMatch = false;
-        if (r1 && r2) {
+        bool headMatch = false;
+        if (q1Len > 0 && q2Len > 0) {
             if (compressWhitespace) {
                 wchar_t c1[MAX_CMD_LEN], c2[MAX_CMD_LEN];
-                DiffCompressWhitespace(l1, c1, _countof(c1));
-                DiffCompressWhitespace(l2, c2, _countof(c2));
-                linesMatch = ignoreCase ? (_wcsicmp(c1, c2) == 0) : (wcscmp(c1, c2) == 0);
+                DiffCompressWhitespace(q1[0].text, c1, _countof(c1));
+                DiffCompressWhitespace(q2[0].text, c2, _countof(c2));
+                headMatch = ignoreCase ? (_wcsicmp(c1, c2) == 0) : (wcscmp(c1, c2) == 0);
             } else {
-                linesMatch = ignoreCase ? (_wcsicmp(l1, l2) == 0) : (wcscmp(l1, l2) == 0);
+                headMatch = ignoreCase ? (_wcsicmp(q1[0].text, q2[0].text) == 0) : (wcscmp(q1[0].text, q2[0].text) == 0);
             }
         }
 
-        if (linesMatch) {
+        if (headMatch) {
             FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
-        } else {
-            diffs++;
-            if (count1 >= MAX_DIFF_LINES || count2 >= MAX_DIFF_LINES) {
-                FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
-                wprintf(L"Resync failed. Files are too different.\n");
-                break;
+            if (q1Len > 1) memmove(&q1[0], &q1[1], (q1Len - 1) * sizeof(DiffQueueItem));
+            q1Len--;
+            if (q2Len > 1) memmove(&q2[0], &q2[1], (q2Len - 1) * sizeof(DiffQueueItem));
+            q2Len--;
+            continue;
+        }
+
+        /* Look ahead for resynchronization point */
+        size_t bestI = 1, bestJ = 1;
+        bool foundSync = false;
+        size_t bestCost = (size_t)-1;
+        for (size_t i = 0; i < q1Len; i++) {
+            for (size_t j = 0; j < q2Len; j++) {
+                if (i == 0 && j == 0) continue;
+                if (i + j >= bestCost) break;
+                bool eq = false;
+                if (compressWhitespace) {
+                    wchar_t c1[MAX_CMD_LEN], c2[MAX_CMD_LEN];
+                    DiffCompressWhitespace(q1[i].text, c1, _countof(c1));
+                    DiffCompressWhitespace(q2[j].text, c2, _countof(c2));
+                    eq = ignoreCase ? (_wcsicmp(c1, c2) == 0) : (wcscmp(c1, c2) == 0);
+                } else {
+                    eq = ignoreCase ? (_wcsicmp(q1[i].text, q2[j].text) == 0) : (wcscmp(q1[i].text, q2[j].text) == 0);
+                }
+                if (eq) {
+                    bestI = i;
+                    bestJ = j;
+                    bestCost = i + j;
+                    foundSync = true;
+                    break;
+                }
             }
-            if (r1 && count1 < MAX_DIFF_LINES) {
-                block1[count1].lineNo = lineNo;
-                wcscpy_s(block1[count1].text, MAX_CMD_LEN, l1);
+        }
+
+        size_t take1 = foundSync ? bestI : (q1Len > 0 ? 1 : 0);
+        size_t take2 = foundSync ? bestJ : (q2Len > 0 ? 1 : 0);
+        diffs++;
+
+        for (size_t i = 0; i < take1; i++) {
+            if (count1 < MAX_DIFF_LINES) {
+                block1[count1].lineNo = q1[i].lineNo;
+                wcscpy_s(block1[count1].text, MAX_CMD_LEN, q1[i].text);
                 count1++;
             }
-            if (r2 && count2 < MAX_DIFF_LINES) {
-                block2[count2].lineNo = lineNo;
-                wcscpy_s(block2[count2].text, MAX_CMD_LEN, l2);
+        }
+        for (size_t j = 0; j < take2; j++) {
+            if (count2 < MAX_DIFF_LINES) {
+                block2[count2].lineNo = q2[j].lineNo;
+                wcscpy_s(block2[count2].text, MAX_CMD_LEN, q2[j].text);
                 count2++;
             }
         }
+        if (take1 > 0) {
+            if (q1Len > take1) memmove(&q1[0], &q1[take1], (q1Len - take1) * sizeof(DiffQueueItem));
+            q1Len -= take1;
+        }
+        if (take2 > 0) {
+            if (q2Len > take2) memmove(&q2[0], &q2[take2], (q2Len - take2) * sizeof(DiffQueueItem));
+            q2Len -= take2;
+        }
+        if (count1 >= MAX_DIFF_LINES || count2 >= MAX_DIFF_LINES) {
+            FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
+            wprintf(L"Resync failed. Files are too different.\n");
+            break;
+        }
     }
+    free(q1);
+    free(q2);
 
     free(block1);
     free(block2);
@@ -14291,16 +14667,16 @@ int Builtin_Diff(wchar_t *args) {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
 
             wchar_t path1[MAX_PATH_LEN], path2[MAX_PATH_LEN];
-            if (dir1[0]) swprintf_s(path1, _countof(path1), L"%s%s", dir1, fd.cFileName);
-            else wcscpy_s(path1, _countof(path1), fd.cFileName);
+            if (dir1[0]) {
+                if (swprintf_s(path1, _countof(path1), L"%s%s", dir1, fd.cFileName) < 0) continue;
+            } else wcscpy_s(path1, _countof(path1), fd.cFileName);
 
             if (f2IsDir) {
                 size_t l = wcslen(file2);
-                if (l > 0 && (file2[l - 1] == L'\\' || file2[l - 1] == L'/')) {
-                    swprintf_s(path2, _countof(path2), L"%s%s", file2, fd.cFileName);
-                } else {
-                    swprintf_s(path2, _countof(path2), L"%s\\%s", file2, fd.cFileName);
-                }
+                int prc = (l > 0 && (file2[l - 1] == L'\\' || file2[l - 1] == L'/'))
+                    ? swprintf_s(path2, _countof(path2), L"%s%s", file2, fd.cFileName)
+                    : swprintf_s(path2, _countof(path2), L"%s\\%s", file2, fd.cFileName);
+                if (prc < 0) continue;
             } else {
                 wcscpy_s(path2, _countof(path2), file2);
             }
@@ -14649,17 +15025,17 @@ int Builtin_Sed(wchar_t *args) {
             inPlace = true;
         } else if (wcsncmp(token, L"-i", 2) == 0 && token[2] != L'\0') {
             inPlace = true;
-            wcscpy_s(backupSuffix, _countof(backupSuffix), token + 2);
+            wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 2, _TRUNCATE);
         } else if (_wcsnicmp(token, L"--in-place=", 11) == 0) {
             inPlace = true;
-            wcscpy_s(backupSuffix, _countof(backupSuffix), token + 11);
+            wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 11, _TRUNCATE);
         } else if (_wcsicmp(token, L"/dryrun") == 0 || _wcsicmp(token, L"--dry-run") == 0 ||
                    _wcsicmp(token, L"/whatif") == 0 || _wcsicmp(token, L"--what-if") == 0) {
             dryRun = true;
         } else if (!expr[0]) {
-            wcscpy_s(expr, _countof(expr), token);
+            wcsncpy_s(expr, _countof(expr), token, _TRUNCATE);
         } else if (!filePath[0]) {
-            wcscpy_s(filePath, _countof(filePath), token);
+            wcsncpy_s(filePath, _countof(filePath), token, _TRUNCATE);
         }
     }
 
@@ -14672,9 +15048,13 @@ int Builtin_Sed(wchar_t *args) {
     wchar_t *p1 = expr + 2;
     wchar_t *p2 = NULL;
     for (wchar_t *scan = p1; *scan; scan++) {
-        if (*scan == delim && (scan == p1 || *(scan - 1) != L'\\')) {
-            p2 = scan;
-            break;
+        if (*scan == delim) {
+            size_t bs = 0;
+            for (const wchar_t *b = scan; b > p1 && *(b - 1) == L'\\'; b--) bs++;
+            if ((bs % 2) == 0) {
+                p2 = scan;
+                break;
+            }
         }
     }
     if (!p2) {
@@ -14684,9 +15064,13 @@ int Builtin_Sed(wchar_t *args) {
     *p2 = L'\0';
     wchar_t *p3 = NULL;
     for (wchar_t *scan = p2 + 1; *scan; scan++) {
-        if (*scan == delim && (scan == p2 + 1 || *(scan - 1) != L'\\')) {
-            p3 = scan;
-            break;
+        if (*scan == delim) {
+            size_t bs = 0;
+            for (const wchar_t *b = scan; b > (p2 + 1) && *(b - 1) == L'\\'; b--) bs++;
+            if ((bs % 2) == 0) {
+                p3 = scan;
+                break;
+            }
         }
     }
     const wchar_t *flags = L"";
@@ -14856,8 +15240,8 @@ static void FormatSeqValue(long long v, size_t width, wchar_t *out, size_t outCa
         len--;
         memmove(num, num + 1, (len + 1) * sizeof(wchar_t));
     }
-    for (size_t i = 0; i < pad && pos + 1 < outCap; i++) out[pos++] = L'0';
-    wcscpy_s(out + pos, outCap - pos, num);
+    for (size_t i = 0; i < pad && pos + len + 1 < outCap; i++) out[pos++] = L'0';
+    wcsncpy_s(out + pos, outCap - pos, num, _TRUNCATE);
 }
 
 static bool IsValidSeqFormat(const wchar_t *fmt) {
@@ -14871,7 +15255,21 @@ static bool IsValidSeqFormat(const wchar_t *fmt) {
         conversions++;
         p++;
         while (*p && wcschr(L"-+ #0", *p)) p++;
-        while (*p && (iswdigit(*p) || *p == L'.')) p++;
+        long w = 0;
+        while (*p && iswdigit(*p)) {
+            w = w * 10 + (*p - L'0');
+            if (w > 64) return false;
+            p++;
+        }
+        if (*p == L'.') {
+            p++;
+            long prec = 0;
+            while (*p && iswdigit(*p)) {
+                prec = prec * 10 + (*p - L'0');
+                if (prec > 64) return false;
+                p++;
+            }
+        }
         if (!*p || !wcschr(L"eEfFgGaA", *p)) return false;
         p++;
     }
@@ -15107,14 +15505,14 @@ int Builtin_Nl(wchar_t *args) {
             }
             wcscpy_s(format, _countof(format), val);
         } else if (opt == L's') {
-            wcscpy_s(separator, _countof(separator), val);
+            wcsncpy_s(separator, _countof(separator), val, _TRUNCATE);
         } else {
             long long n = 0;
             if (!ParseSignedInteger(val, &n) || ((opt == L'w' || opt == L'l') && n < 1)) {
                 wprintf(L"Usage: nl [-b a|t|n|pREGEX] [-h a|t|n] [-f a|t|n] [-d xx] [-l num] [-n ln|rn|rz] [-s sep] [-w width] [-v start] [-i incr] [-p] [file]\n");
                 return 1;
             }
-            if (opt == L'w') width = (size_t)n;
+            if (opt == L'w') width = (n > 64) ? 64 : (size_t)n;
             else if (opt == L'v') start = n;
             else if (opt == L'i') incr = n;
             else if (opt == L'l') blankLines = n;
@@ -15288,6 +15686,7 @@ int Builtin_LineEndings(wchar_t *args, bool toDos) {
     bool keepDate = false, quiet = false, toNewFile = false;
 
     wchar_t *cursor = args;
+    while (cursor && (*cursor == L' ' || *cursor == L'\t')) cursor++;
     if (cursor && *cursor == L'-') {
         while (cursor && *cursor == L'-' && ReadTokenEx(&cursor, token, _countof(token), true)) {
             if (wcscmp(token, L"-k") == 0) {
@@ -15330,7 +15729,11 @@ int Builtin_LineEndings(wchar_t *args, bool toDos) {
 
     const wchar_t *target = toNewFile ? outPath : filePath;
     wchar_t tmpPath[MAX_PATH_LEN];
-    swprintf_s(tmpPath, _countof(tmpPath), L"%s.eol.tmp", target);
+    if (swprintf_s(tmpPath, _countof(tmpPath), L"%s.eol.tmp", target) < 0) {
+        fclose(in);
+        if (!quiet) wprintf(L"Path too long: %s\n", target);
+        return 1;
+    }
     FILE *out = NULL;
     if (_wfopen_s(&out, tmpPath, L"wb") != 0 || !out) {
         fclose(in);
@@ -15423,8 +15826,7 @@ static bool SplitPartName(wchar_t *dst, size_t dstCount, const wchar_t *prefix,
     }
     if (idx != 0) return false;
     suffix[suffixLen] = L'\0';
-    swprintf_s(dst, dstCount, L"%s%s", prefix, suffix);
-    return true;
+    return swprintf_s(dst, dstCount, L"%s%s", prefix, suffix) >= 0;
 }
 
 static int SplitByBytes(FILE *in, const wchar_t *prefix, size_t suffixLen,
@@ -15584,6 +15986,7 @@ int Builtin_Split(wchar_t *args) {
 int Builtin_Strip(wchar_t *args) {
     bool stripTrailingSpaces = true;
     bool stripTrailingBlankLines = true;
+    bool sawStripFlag = false;
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
     wchar_t files[64][MAX_PATH_LEN];
@@ -15598,8 +16001,18 @@ int Builtin_Strip(wchar_t *args) {
                     L"   <file>    One or more files to sanitize in-place.\n");
             return 0;
         } else if (_wcsicmp(token, L"/t") == 0 || _wcsicmp(token, L"-t") == 0) {
+            if (!sawStripFlag) {
+                stripTrailingSpaces = false;
+                stripTrailingBlankLines = false;
+                sawStripFlag = true;
+            }
             stripTrailingSpaces = true;
         } else if (_wcsicmp(token, L"/b") == 0 || _wcsicmp(token, L"-b") == 0) {
+            if (!sawStripFlag) {
+                stripTrailingSpaces = false;
+                stripTrailingBlankLines = false;
+                sawStripFlag = true;
+            }
             stripTrailingBlankLines = true;
         } else if (token[0] != L'-' && token[0] != L'/') {
             if (fileCount < _countof(files)) {
@@ -15632,7 +16045,12 @@ int Builtin_Strip(wchar_t *args) {
         }
 
         wchar_t tempPath[MAX_PATH_LEN];
-        swprintf_s(tempPath, _countof(tempPath), L"%s.strip.tmp", filePath);
+        if (swprintf_s(tempPath, _countof(tempPath), L"%s.strip.tmp", filePath) < 0) {
+            fclose(in);
+            wprintf(L"strip: path too long '%s'.\n", filePath);
+            overallStatus = 1;
+            continue;
+        }
         FILE *out = NULL;
         if (_wfopen_s(&out, tempPath, L"wt, ccs=UTF-8") != 0 || !out) {
             fclose(in);
@@ -15732,7 +16150,7 @@ static AwkVar *AwkGetOrCreateVar(AwkState *st, const wchar_t *name, bool create)
     for (int i = 0; i < 64; i++) {
         if (!st->vars[i].used) {
             st->vars[i].used = true;
-            wcscpy_s(st->vars[i].name, _countof(st->vars[i].name), name);
+            wcsncpy_s(st->vars[i].name, _countof(st->vars[i].name), name, _TRUNCATE);
             st->vars[i].strVal[0] = L'\0';
             st->vars[i].numVal = 0.0;
             st->vars[i].isNum = true;
@@ -15744,11 +16162,11 @@ static AwkVar *AwkGetOrCreateVar(AwkState *st, const wchar_t *name, bool create)
 
 static void AwkSetVarStr(AwkState *st, const wchar_t *name, const wchar_t *val) {
     if (wcscmp(name, L"FS") == 0) {
-        wcscpy_s(st->fs, _countof(st->fs), val);
+        wcsncpy_s(st->fs, _countof(st->fs), val, _TRUNCATE);
         return;
     }
     if (wcscmp(name, L"OFS") == 0) {
-        wcscpy_s(st->ofs, _countof(st->ofs), val);
+        wcsncpy_s(st->ofs, _countof(st->ofs), val, _TRUNCATE);
         return;
     }
     AwkVar *v = AwkGetOrCreateVar(st, name, true);
@@ -15783,7 +16201,7 @@ static void AwkEvalAtom(AwkState *st, const wchar_t *expr, wchar_t *outStr, size
     if (outIsNum) *outIsNum = false;
 
     wchar_t buf[512];
-    wcscpy_s(buf, _countof(buf), expr);
+    wcsncpy_s(buf, _countof(buf), expr, _TRUNCATE);
     wchar_t *s = TrimWhitespace(buf);
     size_t len = wcslen(s);
     if (len == 0) return;
@@ -15821,9 +16239,9 @@ static void AwkEvalAtom(AwkState *st, const wchar_t *expr, wchar_t *outStr, size
             if (v) fIdx = (int)v->numVal;
         }
         if (fIdx == 0) {
-            wcscpy_s(outStr, outCap, st->line0);
+            wcsncpy_s(outStr, outCap, st->line0, _TRUNCATE);
         } else if (fIdx >= 1 && fIdx <= st->nf && fIdx < 64) {
-            wcscpy_s(outStr, outCap, st->fields[fIdx]);
+            wcsncpy_s(outStr, outCap, st->fields[fIdx], _TRUNCATE);
         }
         wchar_t *end = NULL;
         double d = wcstod(outStr, &end);
@@ -15871,9 +16289,10 @@ static void AwkEvalAtom(AwkState *st, const wchar_t *expr, wchar_t *outStr, size
     for (wchar_t *p = s; *p; p++) {
         if (*p == L'"' || *p == L'\'') inQ = !inQ;
         else if (!inQ && p > s && (*p == L'+' || *p == L'-' || *p == L'*' || *p == L'/')) {
-            opPos = p;
-            opCh = *p;
-            if (*p == L'+' || *p == L'-') break;
+            if (*p == L'+' || *p == L'-' || (opCh != L'+' && opCh != L'-')) {
+                opPos = p;
+                opCh = *p;
+            }
         }
     }
     if (opPos) {
@@ -16126,14 +16545,17 @@ static void AwkExecAction(AwkState *st, const wchar_t *actionBody) {
                         continue;
                     }
                     const wchar_t *look = fp + 1;
-                    while (*look && (iswdigit(*look) || *look == L'.' || *look == L'-' || *look == L'+')) {
+                    while (*look == L'-' || *look == L'+' || *look == L'0' || *look == L' ') look++;
+                    while (iswdigit(*look)) look++;
+                    if (*look == L'.') {
                         look++;
+                        while (iswdigit(*look)) look++;
                     }
-                    if (*look && wcschr(L"csdiuoxXfeEgG", *look) != NULL) {
+                    if (*look && wcschr(L"csdiuoxXfeEgG", *look) != NULL && (size_t)(look - fp) < 24) {
                         wchar_t spec[32] = L"%";
                         size_t si = 1;
                         fp++;
-                        while (*fp && (iswdigit(*fp) || *fp == L'.' || *fp == L'-' || *fp == L'+') && si + 2 < _countof(spec)) {
+                        while (fp < look && si + 2 < _countof(spec)) {
                             spec[si++] = *fp++;
                         }
                         wchar_t conv = *fp;
@@ -16141,14 +16563,16 @@ static void AwkExecAction(AwkState *st, const wchar_t *actionBody) {
                         spec[si] = L'\0';
                         if (ai < argCount) {
                             if (conv == L's') wprintf(spec, argsEval[ai]);
+                            else if (conv == L'c') wprintf(spec, (wint_t)(argsEval[ai][0] ? argsEval[ai][0] : (wchar_t)argsNum[ai]));
                             else if (conv == L'd' || conv == L'i') wprintf(spec, (int)argsNum[ai]);
-                            else if (conv == L'u' || conv == L'x' || conv == L'X') wprintf(spec, (unsigned int)argsNum[ai]);
+                            else if (conv == L'u' || conv == L'o' || conv == L'x' || conv == L'X') wprintf(spec, (unsigned int)argsNum[ai]);
                             else if (conv == L'f' || conv == L'g' || conv == L'e' || conv == L'E' || conv == L'G') wprintf(spec, argsNum[ai]);
                             else wprintf(L"%s", argsEval[ai]);
                             ai++;
                         } else {
                             if (conv == L's') wprintf(spec, L"");
-                            else if (conv == L'd' || conv == L'i' || conv == L'u' || conv == L'x' || conv == L'X') wprintf(spec, 0);
+                            else if (conv == L'c') wprintf(spec, (wint_t)L' ');
+                            else if (conv == L'd' || conv == L'i' || conv == L'u' || conv == L'o' || conv == L'x' || conv == L'X') wprintf(spec, 0);
                             else if (conv == L'f' || conv == L'g' || conv == L'e' || conv == L'E' || conv == L'G') wprintf(spec, 0.0);
                             else wprintf(L"%s", L"");
                         }
@@ -16318,7 +16742,7 @@ int Builtin_Awk(wchar_t *args) {
         } else if (!gotProg && wcscmp(token, L"-F") == 0) {
             AwkReadArg(&cursor, st->fs, _countof(st->fs));
         } else if (!gotProg && wcsncmp(token, L"-F", 2) == 0 && token[2] != L'\0') {
-            wcscpy_s(st->fs, _countof(st->fs), token + 2);
+            wcsncpy_s(st->fs, _countof(st->fs), token + 2, _TRUNCATE);
         } else if (!gotProg && wcscmp(token, L"-v") == 0) {
             wchar_t vSpec[512] = {0};
             if (AwkReadArg(&cursor, vSpec, _countof(vSpec))) {
@@ -16508,7 +16932,7 @@ int Builtin_Column(wchar_t *args) {
                 /* Table format flag */
             } else if (_wcsnicmp(token, L"-s", 2) == 0) {
                 if (token[2]) {
-                    wcscpy_s(sep, _countof(sep), token + 2);
+                    wcsncpy_s(sep, _countof(sep), token + 2, _TRUNCATE);
                 } else {
                     ReadTokenEx(&cursor, sep, _countof(sep), true);
                 }
@@ -16661,9 +17085,9 @@ int Builtin_Ts(wchar_t *args) {
                         L"            build.bat | ts \"[%%H:%%M:%%S]\"\n");
                 return 0;
             } else if (token[0] == L'[' || wcschr(token, L'%') != NULL) {
-                wcscpy_s(fmt, _countof(fmt), token);
+                wcsncpy_s(fmt, _countof(fmt), token, _TRUNCATE);
             } else if (token[0] != L'-') {
-                wcscpy_s(filePath, _countof(filePath), token);
+                wcsncpy_s(filePath, _countof(filePath), token, _TRUNCATE);
             }
         }
     }
@@ -16694,8 +17118,11 @@ int Builtin_Ts(wchar_t *args) {
             time(&rawtime);
             struct tm t;
             localtime_s(&t, &rawtime);
-            wcsftime(timeBuf, _countof(timeBuf), fmt, &t);
-            wcscat_s(timeBuf, _countof(timeBuf), L" ");
+            if (wcsftime(timeBuf, _countof(timeBuf) - 2, fmt, &t) > 0) {
+                wcscat_s(timeBuf, _countof(timeBuf), L" ");
+            } else {
+                wcscpy_s(timeBuf, _countof(timeBuf), L"[invalid-fmt] ");
+            }
         }
 
         wprintf(L"%s%s", timeBuf, line);
@@ -17020,8 +17447,18 @@ int Builtin_Ps(wchar_t *args) {
         do {
             if (filter[0] && !ContainsSubstring(pe.szExeFile, filter, true)) continue;
             if (!first) wprintf(L",\n");
+            wchar_t escapedExe[MAX_PATH * 2] = {0};
+            size_t ej = 0;
+            for (size_t ei = 0; pe.szExeFile[ei] && ej + 2 < _countof(escapedExe); ei++) {
+                wchar_t c = pe.szExeFile[ei];
+                if (c == L'\\' || c == L'"') {
+                    escapedExe[ej++] = L'\\';
+                }
+                escapedExe[ej++] = c;
+            }
+            escapedExe[ej] = L'\0';
             wprintf(L"  {\"pid\": %lu, \"ppid\": %lu, \"threads\": %lu, \"name\": \"%s\"}",
-                    pe.th32ProcessID, pe.th32ParentProcessID, pe.cntThreads, pe.szExeFile);
+                    pe.th32ProcessID, pe.th32ParentProcessID, pe.cntThreads, escapedExe);
             first = false;
         } while (Process32NextW(snap, &pe));
         wprintf(L"\n]\n");
@@ -17101,6 +17538,10 @@ int Builtin_Kill(wchar_t *args) {
 
     unsigned long long pidVal = 0;
     if (ParseUnsignedCount(target, &pidVal)) {
+        if (pidVal > 0xFFFFFFFFULL) {
+            wprintf(L"kill: PID %llu is out of range.\n", pidVal);
+            return 1;
+        }
         HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pidVal);
         if (!hProc) {
             wprintf(L"Could not open process PID %llu (Error %lu).\n", pidVal, GetLastError());
@@ -17470,2089 +17911,6 @@ int Builtin_Watch(wchar_t *args) {
             Sleep(100);
         }
     }
-    return 0;
-}
-
-typedef LPVOID (WINAPI *PFN_InternetOpenW)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
-typedef LPVOID (WINAPI *PFN_InternetConnectW)(LPVOID, LPCWSTR, WORD, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR);
-typedef LPVOID (WINAPI *PFN_HttpOpenRequestW)(LPVOID, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD, DWORD_PTR);
-typedef BOOL   (WINAPI *PFN_HttpSendRequestW)(LPVOID, LPCWSTR, DWORD, LPVOID, DWORD);
-typedef BOOL   (WINAPI *PFN_HttpQueryInfoW)(LPVOID, DWORD, LPVOID, LPDWORD, LPDWORD);
-typedef BOOL   (WINAPI *PFN_InternetSetOptionW)(LPVOID, DWORD, LPVOID, DWORD);
-typedef BOOL   (WINAPI *PFN_InternetReadFile)(LPVOID, LPVOID, DWORD, LPDWORD);
-typedef BOOL   (WINAPI *PFN_InternetCloseHandle)(LPVOID);
-
-
-
-/* Rejects names that could escape the target directory or address a Windows device. */
-static bool IsSafeRemoteFileName(const wchar_t *name) {
-    if (name[0] == L'\0' || name[0] == L'.' || wcspbrk(name, L"/\\:")) {
-        return false;
-    }
-    wchar_t baseCheck[16] = {0};
-    size_t bi = 0;
-    while (name[bi] && name[bi] != L'.' && bi < 15) {
-        baseCheck[bi] = (wchar_t)towupper(name[bi]);
-        bi++;
-    }
-    static const wchar_t *reserved[] = { L"CON", L"PRN", L"AUX", L"NUL", L"COM1", L"COM2", L"COM3", L"COM4",
-                                         L"COM5", L"COM6", L"COM7", L"COM8", L"COM9", L"LPT1", L"LPT2",
-                                         L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9" };
-    for (size_t r = 0; r < _countof(reserved); r++) {
-        if (wcscmp(baseCheck, reserved[r]) == 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-int Builtin_Http(wchar_t *args) {
-    wchar_t *cursor = args;
-    wchar_t token[MAX_CMD_LEN];
-    wchar_t url[2048] = {0};
-    wchar_t outPath[MAX_PATH_LEN] = {0};
-    wchar_t method[32] = L"GET";
-    wchar_t userAgent[256] = L"CommandCore-curl/1.0";
-    wchar_t customHeaders[4096] = {0};
-    wchar_t postDataW[MAX_CMD_LEN] = {0};
-    bool hasPostData = false;
-    bool headOnly = false;
-    bool includeHeaders = false;
-    bool silent = false;
-    bool insecure = false;
-    bool autoOutName = false;
-    bool methodExplicit = false;
-    bool verbose = false;
-    bool showProgress = false;
-    bool failOnError = false; /* -f: fail fast on HTTP errors */
-    bool showError = false;   /* -S: show error even in silent mode */
-    bool followRedirects = true; /* -L: follow redirects (default true for WinINet) */
-    bool remoteTime = false;  /* -R: set remote file time */
-    bool remoteHeaderName = false; /* -J: use header-provided filename */
-    long maxTime = 0;         /* -m: max transfer time in seconds */
-    long connectTimeout = 0;  /* --connect-timeout */
-    wchar_t cookieJar[MAX_PATH_LEN] = {0}; /* -c: save cookies */
-    wchar_t cookieData[4096] = {0};        /* -b: send cookies */
-    wchar_t dumpHeader[MAX_PATH_LEN] = {0}; /* -D: dump headers to file */
-    wchar_t referer[2048] = {0};           /* -e: referer URL */
-    wchar_t range[256] = {0};              /* -r: byte range */
-    wchar_t userPass[512] = {0};           /* -u: user:password */
-    wchar_t proxy[2048] = {0};             /* -x: proxy */
-    wchar_t proxyUser[512] = {0};          /* -U: proxy user:pass */
-    bool useGet = false;                   /* -G: put post data in URL */
-    bool appendMode = false;               /* -a: append to file */
-    wchar_t uploadFile[MAX_PATH_LEN] = {0}; /* -T: upload file */
-    bool listOnly = false;                 /* -l: list only (FTP) */
-    bool useAscii = false;                 /* -B: ASCII transfer */
-    wchar_t timeCond[256] = {0};           /* -z: time condition */
-    long speedLimit = 0;                   /* -Y: speed limit */
-    long speedTime = 0;                    /* -y: speed time */
-    bool noBuffer = false;                 /* -N: no buffering */
-    bool globOff = false;                  /* -g: disable globbing */
-    bool disableCurlrc = false;            /* -q: disable .curlrc */
-    bool junkSessionCookies = false;       /* -j: ignore session cookies */
-    bool createDirs = false;               /* --create-dirs */
-    bool compressed = false;               /* --compressed */
-    bool anyAuth = false;                  /* --anyauth */
-    bool basicAuth = false;                /* --basic */
-    bool digestAuth = false;               /* --digest */
-    bool ntlmAuth = false;                 /* --ntlm */
-    bool negotiateAuth = false;            /* --negotiate */
-    wchar_t caCert[MAX_PATH_LEN] = {0};    /* --cacert */
-    wchar_t caPath[MAX_PATH_LEN] = {0};    /* --capath */
-    wchar_t clientCert[MAX_PATH_LEN] = {0}; /* -E: client cert */
-    wchar_t certType[64] = {0};            /* --cert-type */
-    wchar_t ciphers[512] = {0};            /* --ciphers */
-    wchar_t curves[512] = {0};             /* --curves */
-    bool certStatus = false;               /* --cert-status */
-    bool falseStart = false;               /* --false-start */
-    bool tlsv1 = false, tlsv11 = false, tlsv12 = false, tlsv13 = false; /* TLS versions */
-    bool sslv2 = false, sslv3 = false;     /* SSL versions (insecure) */
-    wchar_t writeOut[1024] = {0};          /* -w: write-out format */
-    bool versionOnly = false;              /* -V: show version */
-    bool helpOnly = false;                 /* -h: show help */
-    wchar_t helpSubject[256] = {0};        /* -h subject */
-    bool manual = false;                   /* -M: manual */
-    bool netrc = false;                    /* -n: read .netrc */
-    bool proxyTunnel = false;              /* -p: proxy tunnel */
-    wchar_t quoteCmd[1024] = {0};          /* -Q: quote command */
-    wchar_t telnetOpt[512] = {0};          /* -t: telnet option */
-    bool parallel = false;                 /* -Z: parallel transfers */
-    long parallelMax = 0;                  /* --parallel-max */
-    bool happyEyeballs = false;            /* --happy-eyeballs-timeout-ms */
-    long happyEyeballsTimeout = 0;
-    wchar_t dnsInterface[256] = {0};       /* --dns-interface */
-    wchar_t dnsIpv4[64] = {0};             /* --dns-ipv4-addr */
-    wchar_t dnsIpv6[64] = {0};             /* --dns-ipv6-addr */
-    wchar_t dnsServers[512] = {0};         /* --dns-servers */
-    bool dohInsecure = false;              /* --doh-insecure */
-    wchar_t dohUrl[2048] = {0};            /* --doh-url */
-    bool disallowUsernameInUrl = false;    /* --disallow-username-in-url */
-    bool ftpSkipPasvIp = false;            /* --ftp-skip-pasv-ip */
-    bool ftpSslCcc = false;                /* --ftp-ssl-ccc */
-    wchar_t ftpSslCccMode[64] = {0};       /* --ftp-ssl-ccc-mode */
-    bool ftpSslControl = false;            /* --ftp-ssl-control */
-    wchar_t ftpAccount[256] = {0};         /* --ftp-account */
-    wchar_t ftpAlternativeToUser[256] = {0}; /* --ftp-alternative-to-user */
-    bool ftpCreateDirs = false;            /* --ftp-create-dirs */
-    wchar_t ftpMethod[64] = {0};           /* --ftp-method */
-    bool ftpPasv = false;                  /* --ftp-pasv */
-    wchar_t ftpPort[256] = {0};            /* -P: ftp port */
-    bool ftpPret = false;                  /* --ftp-pret */
-    wchar_t engine[256] = {0};             /* --engine */
-    wchar_t egdFile[MAX_PATH_LEN] = {0};   /* --egd-file */
-    wchar_t crlFile[MAX_PATH_LEN] = {0};   /* --crlfile */
-    bool crlf = false;                     /* --crlf */
-    wchar_t configFile[MAX_PATH_LEN] = {0}; /* -K: config file */
-    wchar_t connectTo[512] = {0};          /* --connect-to */
-    long continueAt = 0;                   /* -C: continue-at */
-    bool createFileMode = false;           /* --create-file-mode */
-    long createFileModeVal = 0;
-    wchar_t dataAscii[MAX_CMD_LEN] = {0};  /* --data-ascii */
-    wchar_t dataBinary[MAX_CMD_LEN] = {0}; /* --data-binary */
-    wchar_t dataUrlencode[MAX_CMD_LEN] = {0}; /* --data-urlencode */
-    wchar_t delegation[64] = {0};          /* --delegation */
-    bool disableEprt = false;              /* --disable-eprt */
-    bool disableEpsv = false;              /* --disable-epsv */
-    wchar_t etagCompare[MAX_PATH_LEN] = {0}; /* --etag-compare */
-    wchar_t etagSave[MAX_PATH_LEN] = {0};  /* --etag-save */
-    long expect100Timeout = 0;             /* --expect100-timeout */
-    bool failEarly = false;                /* --fail-early */
-    bool failWithBody = false;             /* --fail-with-body */
-    bool followSpec = false;               /* --follow */
-    wchar_t form[MAX_CMD_LEN] = {0};       /* -F: form data */
-    bool formEscape = false;               /* --form-escape */
-    wchar_t formString[MAX_CMD_LEN] = {0}; /* --form-string */
-    wchar_t haproxyClientip[64] = {0};     /* --haproxy-clientip */
-    bool haproxyProtocol = false;          /* --haproxy-protocol */
-    wchar_t hostpubmd5[64] = {0};          /* --hostpubmd5 */
-    wchar_t interface[256] = {0};          /* --interface */
-    bool ipv4 = false, ipv6 = false;       /* -4, -6 */
-    bool keepalive = false;                /* --keepalive */
-    long keepaliveTime = 0;                /* --keepalive-time */
-    wchar_t key[MAX_PATH_LEN] = {0};       /* --key */
-    wchar_t keyType[64] = {0};             /* --key-type */
-    bool krb4 = false;                     /* --krb4 */
-    wchar_t krb4Level[64] = {0};
-    bool libcurl = false;                  /* --libcurl */
-    wchar_t libcurlFile[MAX_PATH_LEN] = {0};
-    bool limitRate = false;                /* --limit-rate */
-    long limitRateVal = 0;
-    wchar_t localPort[64] = {0};           /* --local-port */
-    bool locationTrusted = false;          /* --location-trusted */
-    long maxFilesize = 0;                  /* --max-filesize */
-    long maxRedirs = 0;                    /* --max-redirs */
-    wchar_t metalink[MAX_PATH_LEN] = {0};  /* --metalink */
-    bool negotiate = false;                /* --negotiate */
-    bool netrcOptional = false;            /* --netrc-optional */
-    wchar_t netrcFile[MAX_PATH_LEN] = {0}; /* --netrc-file */
-    bool next = false;                     /* --next */
-    bool noAlpn = false;                   /* --no-alpn */
-    bool noKeepalive = false;              /* --no-keepalive */
-    bool noNpn = false;                    /* --no-npn */
-    bool noSessionid = false;              /* --no-sessionid */
-    bool noproxy = false;                  /* --noproxy */
-    wchar_t noproxyList[1024] = {0};
-    bool oauth2Bearer = false;             /* --oauth2-bearer */
-    wchar_t oauth2Token[512] = {0};
-    wchar_t outputDir[MAX_PATH_LEN] = {0}; /* --output-dir */
-    bool pathAsIs = false;                 /* --path-as-is */
-    bool pinnedpubkey = false;             /* --pinnedpubkey */
-    wchar_t pinnedpubkeyList[512] = {0};
-    bool post301 = false, post302 = false, post303 = false; /* --post301/2/3 */
-    bool preproxy = false;                 /* --preproxy */
-    wchar_t preproxyUrl[2048] = {0};
-    bool progressBar = false;              /* -#: progress bar */
-    bool proto = false;                    /* --proto */
-    wchar_t protoList[512] = {0};
-    bool protoDefault = false;             /* --proto-default */
-    wchar_t protoDefaultList[512] = {0};
-    bool protoRedir = false;               /* --proto-redir */
-    wchar_t protoRedirList[512] = {0};
-    bool proxyAnyauth = false;             /* --proxy-anyauth */
-    bool proxyBasic = false;               /* --proxy-basic */
-    bool proxyDigest = false;              /* --proxy-digest */
-    bool proxyNegotiate = false;           /* --proxy-negotiate */
-    bool proxyNtlm = false;                /* --proxy-ntlm */
-    wchar_t proxyCacert[MAX_PATH_LEN] = {0}; /* --proxy-cacert */
-    wchar_t proxyCapath[MAX_PATH_LEN] = {0}; /* --proxy-capath */
-    wchar_t proxyCert[MAX_PATH_LEN] = {0}; /* --proxy-cert */
-    wchar_t proxyCertType[64] = {0};       /* --proxy-cert-type */
-    wchar_t proxyCiphers[512] = {0};       /* --proxy-ciphers */
-    wchar_t proxyCrlfile[MAX_PATH_LEN] = {0}; /* --proxy-crlfile */
-    bool proxyInsecure = false;            /* --proxy-insecure */
-    wchar_t proxyKey[MAX_PATH_LEN] = {0};  /* --proxy-key */
-    wchar_t proxyKeyType[64] = {0};        /* --proxy-key-type */
-    wchar_t proxyPass[512] = {0};          /* --proxy-pass */
-    wchar_t proxyPinnedpubkey[512] = {0};  /* --proxy-pinnedpubkey */
-    wchar_t proxyServiceName[256] = {0};   /* --proxy-service-name */
-    bool proxySslAllowBeast = false;       /* --proxy-ssl-allow-beast */
-    bool proxySslAutoClientCert = false;   /* --proxy-ssl-auto-client-cert */
-    wchar_t proxyTls13Ciphers[512] = {0};  /* --proxy-tls13-ciphers */
-    wchar_t proxyTlsauthtype[64] = {0};    /* --proxy-tlsauthtype */
-    wchar_t proxyTlspassword[512] = {0};   /* --proxy-tlspassword */
-    wchar_t proxyTlsuser[256] = {0};       /* --proxy-tlsuser */
-    bool proxyTlsv1 = false;               /* --proxy-tlsv1 */
-    bool proxyTlsv11 = false;              /* --proxy-tlsv1.1 */
-    bool proxyTlsv12 = false;              /* --proxy-tlsv1.2 */
-    bool proxyTlsv13 = false;              /* --proxy-tlsv1.3 */
-    wchar_t proxyUserPwd[512] = {0};       /* --proxy-user */
-    bool proxy1 = false;                   /* --proxy1.0 */
-    wchar_t proxy1Url[2048] = {0};
-    bool randomFile = false;               /* --random-file */
-    wchar_t randomFilePath[MAX_PATH_LEN] = {0};
-    bool raw = false;                      /* --raw */
-    bool remoteNameAll = false;            /* --remote-name-all */
-    bool requestTarget = false;            /* --request-target */
-    wchar_t requestTargetPath[2048] = {0};
-    bool resolve = false;                  /* --resolve */
-    wchar_t resolveList[1024] = {0};
-    bool retry = false;                    /* --retry */
-    long retryCount = 0;
-    long retryDelay = 0;                   /* --retry-delay */
-    long retryMaxTime = 0;                 /* --retry-max-time */
-    bool saslAuthzid = false;              /* --sasl-authzid */
-    wchar_t saslAuthzidVal[256] = {0};
-    bool saslIr = false;                   /* --sasl-ir */
-    bool serviceName = false;              /* --service-name */
-    wchar_t serviceNameVal[256] = {0};
-    bool socks4 = false, socks4a = false, socks5 = false, socks5Hostname = false; /* SOCKS */
-    wchar_t socksProxy[2048] = {0};
-    bool socks5Basic = false;              /* --socks5-basic */
-    bool socks5Gssapi = false;             /* --socks5-gssapi */
-    wchar_t socks5GssapiNec[64] = {0};     /* --socks5-gssapi-nec */
-    wchar_t socks5GssapiService[256] = {0}; /* --socks5-gssapi-service */
-    bool ssl = false;                      /* --ssl */
-    bool sslAllowBeast = false;            /* --ssl-allow-beast */
-    bool sslAutoClientCert = false;        /* --ssl-auto-client-cert */
-    bool sslNoRevoke = false;              /* --ssl-no-revoke */
-    bool sslRevokeBestEffort = false;      /* --ssl-revoke-best-effort */
-    bool sslv2_ = false, sslv3_ = false;   /* --sslv2, --sslv3 */
-    bool stderrRedirect = false;             /* --stderr */
-    wchar_t stderrFile[MAX_PATH_LEN] = {0};
-    bool styledOutput = false;             /* --styled-output */
-    bool suppressConnectHeaders = false;   /* --suppress-connect-headers */
-    bool tcpFastopen = false;              /* --tcp-fastopen */
-    bool tcpNodelay = false;               /* --tcp-nodelay */
-    bool telnet = false;                   /* --telnet */
-    wchar_t telnetOptions[512] = {0};
-    bool tftpBlksize = false;              /* --tftp-blksize */
-    long tftpBlksizeVal = 0;
-    bool tftpNoOptions = false;            /* --tftp-no-options */
-    bool timeCond_ = false;                /* --time-cond */
-    wchar_t timeCondVal[256] = {0};
-    bool tlsMax = false;                   /* --tls-max */
-    wchar_t tlsMaxVersion[64] = {0};
-    bool tls13Ciphers = false;             /* --tls13-ciphers */
-    wchar_t tls13CiphersList[512] = {0};
-    bool tlsauthtype = false;              /* --tlsauthtype */
-    wchar_t tlsauthtypeVal[64] = {0};
-    bool tlspassword = false;              /* --tlspassword */
-    wchar_t tlspasswordVal[512] = {0};
-    bool tlsuser = false;                  /* --tlsuser */
-    wchar_t tlsuserVal[256] = {0};
-    bool tlsv1_ = false, tlsv11_ = false, tlsv12_ = false, tlsv13_ = false; /* TLS */
-    bool trEncoding = false;               /* --tr-encoding */
-    bool trace = false;                    /* --trace */
-    wchar_t traceFile[MAX_PATH_LEN] = {0};
-    bool traceAscii = false;               /* --trace-ascii */
-    wchar_t traceAsciiFile[MAX_PATH_LEN] = {0};
-    bool traceTime = false;                /* --trace-time */
-    bool unixSocket = false;               /* --unix-socket */
-    wchar_t unixSocketPath[MAX_PATH_LEN] = {0};
-    bool upload = false;                   /* --upload */
-    wchar_t uploadFlags[256] = {0};
-    bool urlFlag = false;                    /* --url */
-    wchar_t urlVal[2048] = {0};
-    bool useAscii_ = false;                  /* --use-ascii */
-    bool userFlag = false;                   /* --user */
-    wchar_t userVal[512] = {0};
-    bool userAgentFlag = false;              /* --user-agent */
-    wchar_t userAgentVal[512] = {0};
-    bool verbose_ = false;                   /* --verbose */
-    bool version = false;                    /* --version */
-    bool writeOut_ = false;                  /* --write-out */
-    wchar_t writeOutVal[1024] = {0};
-    bool xattr = false;                      /* --xattr */
-    bool xml = false;                        /* --xml */
-
-    /* Suppress unused variable warnings for parsed-but-not-yet-implemented options */
-    (void)anyAuth; (void)basicAuth; (void)certStatus; (void)continueAt; (void)createFileMode;
-    (void)createFileModeVal; (void)crlf; (void)digestAuth; (void)disableCurlrc; (void)disableEprt;
-    (void)disableEpsv; (void)disallowUsernameInUrl; (void)dohInsecure; (void)expect100Timeout;
-    (void)failEarly; (void)failWithBody; (void)falseStart; (void)followRedirects; (void)followSpec;
-    (void)formEscape; (void)ftpCreateDirs; (void)ftpPasv; (void)ftpPret; (void)ftpSkipPasvIp;
-    (void)ftpSslCcc; (void)ftpSslControl; (void)globOff; (void)happyEyeballs; (void)happyEyeballsTimeout;
-    (void)haproxyProtocol; (void)helpOnly; (void)ipv4; (void)ipv6; (void)junkSessionCookies;
-    (void)keepalive; (void)keepaliveTime; (void)krb4; (void)libcurl; (void)limitRate;
-    (void)limitRateVal; (void)listOnly; (void)locationTrusted; (void)manual; (void)maxFilesize;
-    (void)maxRedirs; (void)negotiate; (void)negotiateAuth; (void)netrc; (void)netrcOptional;
-    (void)next; (void)noAlpn; (void)noBuffer; (void)noKeepalive; (void)noNpn; (void)noproxy;
-    (void)noSessionid; (void)ntlmAuth; (void)oauth2Bearer; (void)parallel; (void)parallelMax;
-    (void)pathAsIs; (void)pinnedpubkey; (void)post301; (void)post302; (void)post303;
-    (void)preproxy; (void)progressBar; (void)proto; (void)protoDefault; (void)protoRedir;
-    (void)proxy1; (void)proxyAnyauth; (void)proxyBasic; (void)proxyDigest; (void)proxyInsecure;
-    (void)proxyNegotiate; (void)proxyNtlm; (void)proxySslAllowBeast; (void)proxySslAutoClientCert;
-    (void)proxyTlsv1; (void)proxyTlsv11; (void)proxyTlsv12; (void)proxyTlsv13; (void)proxyTunnel;
-    (void)randomFile; (void)raw; (void)remoteNameAll; (void)requestTarget; (void)resolve;
-    (void)retry; (void)retryCount; (void)retryDelay; (void)retryMaxTime; (void)saslAuthzid;
-    (void)saslIr; (void)serviceName; (void)socks4; (void)socks4a; (void)socks5; (void)socks5Basic;
-    (void)socks5Gssapi; (void)socks5Hostname; (void)speedLimit; (void)speedTime; (void)ssl;
-    (void)sslAllowBeast; (void)sslAutoClientCert; (void)sslNoRevoke; (void)sslRevokeBestEffort;
-    (void)sslv2; (void)sslv2_; (void)sslv3; (void)sslv3_; (void)stderrRedirect; (void)styledOutput;
-    (void)suppressConnectHeaders; (void)tcpFastopen; (void)tcpNodelay; (void)telnet; (void)tftpBlksize;
-    (void)tftpBlksizeVal; (void)tftpNoOptions; (void)timeCond_; (void)tls13Ciphers; (void)tlsauthtype;
-    (void)tlsMax; (void)tlspassword; (void)tlsuser; (void)tlsv1; (void)tlsv1_; (void)tlsv11;
-    (void)tlsv11_; (void)tlsv12; (void)tlsv12_; (void)tlsv13; (void)tlsv13_; (void)trace;
-    (void)traceAscii; (void)traceTime; (void)trEncoding; (void)unixSocket; (void)upload;
-    (void)urlFlag; (void)useAscii; (void)useAscii_; (void)useGet; (void)userFlag; (void)verbose_;
-    (void)version; (void)versionOnly; (void)writeOut_; (void)xattr; (void)xml;
-
-    while (ReadTokenEx(&cursor, token, _countof(token), true)) {
-        if (wcscmp(token, L"-o") == 0 || wcscmp(token, L"--output") == 0) {
-            if (!ReadTokenEx(&cursor, outPath, _countof(outPath), true)) {
-                wprintf(L"Error: -o requires an output filename.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-O") == 0 || wcscmp(token, L"--remote-name") == 0) {
-            autoOutName = true;
-        } else if (wcscmp(token, L"-X") == 0 || wcscmp(token, L"--request") == 0) {
-            if (!ReadTokenEx(&cursor, method, _countof(method), true)) {
-                wprintf(L"Error: -X requires an HTTP method.\n");
-                return 1;
-            }
-            /* WinINet requires uppercase HTTP verbs */
-            for (wchar_t *m = method; *m; m++) *m = (wchar_t)towupper(*m);
-            methodExplicit = true;
-        } else if (wcscmp(token, L"-d") == 0 || wcscmp(token, L"--data") == 0 || wcscmp(token, L"--data-raw") == 0) {
-            if (!ReadTokenEx(&cursor, postDataW, _countof(postDataW), true)) {
-                wprintf(L"Error: -d requires request body data.\n");
-                return 1;
-            }
-            hasPostData = true;
-            if (!methodExplicit) wcscpy_s(method, _countof(method), L"POST");
-        } else if (wcscmp(token, L"-H") == 0 || wcscmp(token, L"--header") == 0) {
-            wchar_t hdr[1024];
-            if (!ReadTokenEx(&cursor, hdr, _countof(hdr), true)) {
-                wprintf(L"Error: -H requires a header string.\n");
-                return 1;
-            }
-            if (wcslen(customHeaders) + wcslen(hdr) + 3 < _countof(customHeaders)) {
-                wcscat_s(customHeaders, _countof(customHeaders), hdr);
-                wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
-            }
-        } else if (wcscmp(token, L"-I") == 0 || wcscmp(token, L"--head") == 0) {
-            headOnly = true;
-            includeHeaders = true;
-            if (!methodExplicit) wcscpy_s(method, _countof(method), L"HEAD");
-        } else if (wcscmp(token, L"-i") == 0 || wcscmp(token, L"--include") == 0) {
-            includeHeaders = true;
-        } else if (wcscmp(token, L"-s") == 0 || wcscmp(token, L"--silent") == 0 || wcscmp(token, L"-sS") == 0) {
-            silent = true;
-            showProgress = false;
-        } else if (wcscmp(token, L"-v") == 0 || wcscmp(token, L"--verbose") == 0) {
-            verbose = true;
-        } else if (wcscmp(token, L"--no-progress") == 0) {
-            showProgress = false;
-            showProgress = false;
-        } else if (wcscmp(token, L"-k") == 0 || wcscmp(token, L"--insecure") == 0) {
-            insecure = true;
-        } else if (wcscmp(token, L"-L") == 0 || wcscmp(token, L"--location") == 0) {
-            followRedirects = true;
-            /* WinINet only follows redirects within the same protocol scheme.
-               For HTTP->HTTPS or HTTPS->HTTP, we must handle manually. */
-        } else if (wcscmp(token, L"-f") == 0 || wcscmp(token, L"--fail") == 0) {
-            failOnError = true;
-        } else if (wcscmp(token, L"-S") == 0 || wcscmp(token, L"--show-error") == 0) {
-            showError = true;
-        } else if (wcscmp(token, L"-R") == 0 || wcscmp(token, L"--remote-time") == 0) {
-            remoteTime = true;
-        } else if (wcscmp(token, L"-J") == 0 || wcscmp(token, L"--remote-header-name") == 0) {
-            remoteHeaderName = true;
-        } else if (wcscmp(token, L"-m") == 0 || wcscmp(token, L"--max-time") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: -m requires a timeout in seconds.\n");
-                return 1;
-            }
-            maxTime = _wtol(token);
-        } else if (wcscmp(token, L"--connect-timeout") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --connect-timeout requires a timeout in seconds.\n");
-                return 1;
-            }
-            connectTimeout = _wtol(token);
-        } else if (wcscmp(token, L"-c") == 0 || wcscmp(token, L"--cookie-jar") == 0) {
-            if (!ReadTokenEx(&cursor, cookieJar, _countof(cookieJar), true)) {
-                wprintf(L"Error: -c requires a cookie jar filename.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-b") == 0 || wcscmp(token, L"--cookie") == 0) {
-            if (!ReadTokenEx(&cursor, cookieData, _countof(cookieData), true)) {
-                wprintf(L"Error: -b requires cookie data or filename.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-D") == 0 || wcscmp(token, L"--dump-header") == 0) {
-            if (!ReadTokenEx(&cursor, dumpHeader, _countof(dumpHeader), true)) {
-                wprintf(L"Error: -D requires a header dump filename.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-e") == 0 || wcscmp(token, L"--referer") == 0) {
-            if (!ReadTokenEx(&cursor, referer, _countof(referer), true)) {
-                wprintf(L"Error: -e requires a referer URL.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-C") == 0 || wcscmp(token, L"--continue-at") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: -C requires offset or '-' for auto resume.\n");
-                return 1;
-            }
-            if (wcscmp(token, L"-") == 0) {
-                continueAt = -1;
-            } else {
-                continueAt = _wtoi64(token);
-            }
-        } else if (wcscmp(token, L"-r") == 0 || wcscmp(token, L"--range") == 0) {
-            if (!ReadTokenEx(&cursor, range, _countof(range), true)) {
-                wprintf(L"Error: -r requires a byte range (e.g. 0-1023).\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-u") == 0 || wcscmp(token, L"--user") == 0) {
-            if (!ReadTokenEx(&cursor, userPass, _countof(userPass), true)) {
-                wprintf(L"Error: -u requires user:password.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-x") == 0 || wcscmp(token, L"--proxy") == 0) {
-            if (!ReadTokenEx(&cursor, proxy, _countof(proxy), true)) {
-                wprintf(L"Error: -x requires a proxy URL.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-U") == 0 || wcscmp(token, L"--proxy-user") == 0) {
-            if (!ReadTokenEx(&cursor, proxyUser, _countof(proxyUser), true)) {
-                wprintf(L"Error: -U requires proxy user:password.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-G") == 0 || wcscmp(token, L"--get") == 0) {
-            useGet = true;
-        } else if (wcscmp(token, L"-a") == 0 || wcscmp(token, L"--append") == 0) {
-            appendMode = true;
-        } else if (wcscmp(token, L"-T") == 0 || wcscmp(token, L"--upload-file") == 0) {
-            if (!ReadTokenEx(&cursor, uploadFile, _countof(uploadFile), true)) {
-                wprintf(L"Error: -T requires an upload filename.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-l") == 0 || wcscmp(token, L"--list-only") == 0) {
-            listOnly = true;
-        } else if (wcscmp(token, L"-B") == 0 || wcscmp(token, L"--use-ascii") == 0) {
-            useAscii = true;
-        } else if (wcscmp(token, L"-z") == 0 || wcscmp(token, L"--time-cond") == 0) {
-            if (!ReadTokenEx(&cursor, timeCond, _countof(timeCond), true)) {
-                wprintf(L"Error: -z requires a time condition.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-Y") == 0 || wcscmp(token, L"--speed-limit") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: -Y requires a speed limit.\n");
-                return 1;
-            }
-            speedLimit = _wtol(token);
-        } else if (wcscmp(token, L"-y") == 0 || wcscmp(token, L"--speed-time") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: -y requires a speed time.\n");
-                return 1;
-            }
-            speedTime = _wtol(token);
-        } else if (wcscmp(token, L"-N") == 0 || wcscmp(token, L"--no-buffer") == 0) {
-            noBuffer = true;
-        } else if (wcscmp(token, L"-g") == 0 || wcscmp(token, L"--globoff") == 0) {
-            globOff = true;
-        } else if (wcscmp(token, L"-q") == 0 || wcscmp(token, L"--disable") == 0) {
-            disableCurlrc = true;
-        } else if (wcscmp(token, L"-j") == 0 || wcscmp(token, L"--junk-session-cookies") == 0) {
-            junkSessionCookies = true;
-        } else if (wcscmp(token, L"--create-dirs") == 0) {
-            createDirs = true;
-        } else if (wcscmp(token, L"--compressed") == 0) {
-            compressed = true;
-        } else if (wcscmp(token, L"--anyauth") == 0) {
-            anyAuth = true;
-        } else if (wcscmp(token, L"--basic") == 0) {
-            basicAuth = true;
-        } else if (wcscmp(token, L"--digest") == 0) {
-            digestAuth = true;
-        } else if (wcscmp(token, L"--ntlm") == 0) {
-            ntlmAuth = true;
-        } else if (wcscmp(token, L"--negotiate") == 0) {
-            negotiateAuth = true;
-        } else if (wcscmp(token, L"--cacert") == 0) {
-            if (!ReadTokenEx(&cursor, caCert, _countof(caCert), true)) {
-                wprintf(L"Error: --cacert requires a CA certificate file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--capath") == 0) {
-            if (!ReadTokenEx(&cursor, caPath, _countof(caPath), true)) {
-                wprintf(L"Error: --capath requires a CA directory.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-E") == 0 || wcscmp(token, L"--cert") == 0) {
-            if (!ReadTokenEx(&cursor, clientCert, _countof(clientCert), true)) {
-                wprintf(L"Error: -E requires a client certificate file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--cert-type") == 0) {
-            if (!ReadTokenEx(&cursor, certType, _countof(certType), true)) {
-                wprintf(L"Error: --cert-type requires a certificate type.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ciphers") == 0) {
-            if (!ReadTokenEx(&cursor, ciphers, _countof(ciphers), true)) {
-                wprintf(L"Error: --ciphers requires a cipher list.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--curves") == 0) {
-            if (!ReadTokenEx(&cursor, curves, _countof(curves), true)) {
-                wprintf(L"Error: --curves requires a curve list.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--cert-status") == 0) {
-            certStatus = true;
-        } else if (wcscmp(token, L"--false-start") == 0) {
-            falseStart = true;
-        } else if (wcscmp(token, L"--tlsv1") == 0) {
-            tlsv1 = true;
-        } else if (wcscmp(token, L"--tlsv1.1") == 0) {
-            tlsv11 = true;
-        } else if (wcscmp(token, L"--tlsv1.2") == 0) {
-            tlsv12 = true;
-        } else if (wcscmp(token, L"--tlsv1.3") == 0) {
-            tlsv13 = true;
-        } else if (wcscmp(token, L"--sslv2") == 0) {
-            sslv2 = true;
-        } else if (wcscmp(token, L"--sslv3") == 0) {
-            sslv3 = true;
-        } else if (wcscmp(token, L"-w") == 0 || wcscmp(token, L"--write-out") == 0) {
-            if (!ReadTokenEx(&cursor, writeOut, _countof(writeOut), true)) {
-                wprintf(L"Error: -w requires a write-out format.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-V") == 0 || wcscmp(token, L"--version") == 0) {
-            versionOnly = true;
-        } else if (wcscmp(token, L"-h") == 0) {
-            helpOnly = true;
-            helpSubject[0] = L'\0';
-        } else if (wcscmp(token, L"--help") == 0) {
-            helpOnly = true;
-            helpSubject[0] = L'\0';
-            wchar_t *peek = cursor;
-            wchar_t subj[256];
-            if (ReadTokenEx(&peek, subj, _countof(subj), true) && subj[0] != L'-') {
-                ReadTokenEx(&cursor, helpSubject, _countof(helpSubject), true);
-            }
-        } else if (wcscmp(token, L"-M") == 0 || wcscmp(token, L"--manual") == 0) {
-            manual = true;
-        } else if (wcscmp(token, L"-n") == 0 || wcscmp(token, L"--netrc") == 0) {
-            netrc = true;
-        } else if (wcscmp(token, L"-p") == 0 || wcscmp(token, L"--proxytunnel") == 0) {
-            proxyTunnel = true;
-        } else if (wcscmp(token, L"-Q") == 0 || wcscmp(token, L"--quote") == 0) {
-            if (!ReadTokenEx(&cursor, quoteCmd, _countof(quoteCmd), true)) {
-                wprintf(L"Error: -Q requires a quote command.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-t") == 0 || wcscmp(token, L"--telnet-option") == 0) {
-            if (!ReadTokenEx(&cursor, telnetOpt, _countof(telnetOpt), true)) {
-                wprintf(L"Error: -t requires a telnet option.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-Z") == 0 || wcscmp(token, L"--parallel") == 0) {
-            parallel = true;
-        } else if (wcscmp(token, L"--parallel-max") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --parallel-max requires a number.\n");
-                return 1;
-            }
-            parallelMax = _wtol(token);
-        } else if (wcscmp(token, L"--happy-eyeballs-timeout-ms") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --happy-eyeballs-timeout-ms requires a timeout.\n");
-                return 1;
-            }
-            happyEyeballsTimeout = _wtol(token);
-            happyEyeballs = true;
-        } else if (wcscmp(token, L"--dns-interface") == 0) {
-            if (!ReadTokenEx(&cursor, dnsInterface, _countof(dnsInterface), true)) {
-                wprintf(L"Error: --dns-interface requires an interface.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--dns-ipv4-addr") == 0) {
-            if (!ReadTokenEx(&cursor, dnsIpv4, _countof(dnsIpv4), true)) {
-                wprintf(L"Error: --dns-ipv4-addr requires an IPv4 address.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--dns-ipv6-addr") == 0) {
-            if (!ReadTokenEx(&cursor, dnsIpv6, _countof(dnsIpv6), true)) {
-                wprintf(L"Error: --dns-ipv6-addr requires an IPv6 address.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--dns-servers") == 0) {
-            if (!ReadTokenEx(&cursor, dnsServers, _countof(dnsServers), true)) {
-                wprintf(L"Error: --dns-servers requires DNS server addresses.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--doh-insecure") == 0) {
-            dohInsecure = true;
-        } else if (wcscmp(token, L"--doh-url") == 0) {
-            if (!ReadTokenEx(&cursor, dohUrl, _countof(dohUrl), true)) {
-                wprintf(L"Error: --doh-url requires a DoH URL.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--disallow-username-in-url") == 0) {
-            disallowUsernameInUrl = true;
-        } else if (wcscmp(token, L"--ftp-skip-pasv-ip") == 0) {
-            ftpSkipPasvIp = true;
-        } else if (wcscmp(token, L"--ftp-ssl-ccc") == 0) {
-            ftpSslCcc = true;
-        } else if (wcscmp(token, L"--ftp-ssl-ccc-mode") == 0) {
-            if (!ReadTokenEx(&cursor, ftpSslCccMode, _countof(ftpSslCccMode), true)) {
-                wprintf(L"Error: --ftp-ssl-ccc-mode requires a mode.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ftp-ssl-control") == 0) {
-            ftpSslControl = true;
-        } else if (wcscmp(token, L"--ftp-account") == 0) {
-            if (!ReadTokenEx(&cursor, ftpAccount, _countof(ftpAccount), true)) {
-                wprintf(L"Error: --ftp-account requires an account.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ftp-alternative-to-user") == 0) {
-            if (!ReadTokenEx(&cursor, ftpAlternativeToUser, _countof(ftpAlternativeToUser), true)) {
-                wprintf(L"Error: --ftp-alternative-to-user requires a command.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ftp-create-dirs") == 0) {
-            ftpCreateDirs = true;
-        } else if (wcscmp(token, L"--ftp-method") == 0) {
-            if (!ReadTokenEx(&cursor, ftpMethod, _countof(ftpMethod), true)) {
-                wprintf(L"Error: --ftp-method requires a method.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ftp-pasv") == 0) {
-            ftpPasv = true;
-        } else if (wcscmp(token, L"-P") == 0 || wcscmp(token, L"--ftp-port") == 0) {
-            if (!ReadTokenEx(&cursor, ftpPort, _countof(ftpPort), true)) {
-                wprintf(L"Error: -P requires an FTP port address.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ftp-pret") == 0) {
-            ftpPret = true;
-        } else if (wcscmp(token, L"--engine") == 0) {
-            if (!ReadTokenEx(&cursor, engine, _countof(engine), true)) {
-                wprintf(L"Error: --engine requires a crypto engine.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--egd-file") == 0) {
-            if (!ReadTokenEx(&cursor, egdFile, _countof(egdFile), true)) {
-                wprintf(L"Error: --egd-file requires an EGD socket path.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--crlfile") == 0) {
-            if (!ReadTokenEx(&cursor, crlFile, _countof(crlFile), true)) {
-                wprintf(L"Error: --crlfile requires a CRL file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--crlf") == 0) {
-            crlf = true;
-        } else if (wcscmp(token, L"-K") == 0 || wcscmp(token, L"--config") == 0) {
-            if (!ReadTokenEx(&cursor, configFile, _countof(configFile), true)) {
-                wprintf(L"Error: -K requires a config file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--connect-to") == 0) {
-            if (!ReadTokenEx(&cursor, connectTo, _countof(connectTo), true)) {
-                wprintf(L"Error: --connect-to requires a host mapping.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-C") == 0 || wcscmp(token, L"--continue-at") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: -C requires an offset.\n");
-                return 1;
-            }
-            continueAt = _wtol(token);
-        } else if (wcscmp(token, L"--create-file-mode") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --create-file-mode requires a mode.\n");
-                return 1;
-            }
-            createFileModeVal = _wtol(token);
-            createFileMode = true;
-        } else if (wcscmp(token, L"--data-ascii") == 0) {
-            if (!ReadTokenEx(&cursor, dataAscii, _countof(dataAscii), true)) {
-                wprintf(L"Error: --data-ascii requires data.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--data-binary") == 0) {
-            if (!ReadTokenEx(&cursor, dataBinary, _countof(dataBinary), true)) {
-                wprintf(L"Error: --data-binary requires data.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--data-urlencode") == 0) {
-            if (!ReadTokenEx(&cursor, dataUrlencode, _countof(dataUrlencode), true)) {
-                wprintf(L"Error: --data-urlencode requires data.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--delegation") == 0) {
-            if (!ReadTokenEx(&cursor, delegation, _countof(delegation), true)) {
-                wprintf(L"Error: --delegation requires a level.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--disable-eprt") == 0) {
-            disableEprt = true;
-        } else if (wcscmp(token, L"--disable-epsv") == 0) {
-            disableEpsv = true;
-        } else if (wcscmp(token, L"--etag-compare") == 0) {
-            if (!ReadTokenEx(&cursor, etagCompare, _countof(etagCompare), true)) {
-                wprintf(L"Error: --etag-compare requires a file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--etag-save") == 0) {
-            if (!ReadTokenEx(&cursor, etagSave, _countof(etagSave), true)) {
-                wprintf(L"Error: --etag-save requires a file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--expect100-timeout") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --expect100-timeout requires a timeout.\n");
-                return 1;
-            }
-            expect100Timeout = _wtol(token);
-        } else if (wcscmp(token, L"--fail-early") == 0) {
-            failEarly = true;
-        } else if (wcscmp(token, L"--fail-with-body") == 0) {
-            failWithBody = true;
-        } else if (wcscmp(token, L"--follow") == 0) {
-            followSpec = true;
-        } else if (wcscmp(token, L"-F") == 0 || wcscmp(token, L"--form") == 0) {
-            if (!ReadTokenEx(&cursor, form, _countof(form), true)) {
-                wprintf(L"Error: -F requires form data.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--form-escape") == 0) {
-            formEscape = true;
-        } else if (wcscmp(token, L"--form-string") == 0) {
-            if (!ReadTokenEx(&cursor, formString, _countof(formString), true)) {
-                wprintf(L"Error: --form-string requires form data.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--haproxy-clientip") == 0) {
-            if (!ReadTokenEx(&cursor, haproxyClientip, _countof(haproxyClientip), true)) {
-                wprintf(L"Error: --haproxy-clientip requires an IP.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--haproxy-protocol") == 0) {
-            haproxyProtocol = true;
-        } else if (wcscmp(token, L"--hostpubmd5") == 0) {
-            if (!ReadTokenEx(&cursor, hostpubmd5, _countof(hostpubmd5), true)) {
-                wprintf(L"Error: --hostpubmd5 requires an MD5 hash.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--interface") == 0) {
-            if (!ReadTokenEx(&cursor, interface, _countof(interface), true)) {
-                wprintf(L"Error: --interface requires an interface.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"-4") == 0 || wcscmp(token, L"--ipv4") == 0) {
-            ipv4 = true;
-        } else if (wcscmp(token, L"-6") == 0 || wcscmp(token, L"--ipv6") == 0) {
-            ipv6 = true;
-        } else if (wcscmp(token, L"--keepalive") == 0) {
-            keepalive = true;
-        } else if (wcscmp(token, L"--keepalive-time") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --keepalive-time requires a time.\n");
-                return 1;
-            }
-            keepaliveTime = _wtol(token);
-        } else if (wcscmp(token, L"--key") == 0) {
-            if (!ReadTokenEx(&cursor, key, _countof(key), true)) {
-                wprintf(L"Error: --key requires a key file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--key-type") == 0) {
-            if (!ReadTokenEx(&cursor, keyType, _countof(keyType), true)) {
-                wprintf(L"Error: --key-type requires a key type.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--krb4") == 0) {
-            if (!ReadTokenEx(&cursor, krb4Level, _countof(krb4Level), true)) {
-                wprintf(L"Error: --krb4 requires a level.\n");
-                return 1;
-            }
-            krb4 = true;
-        } else if (wcscmp(token, L"--libcurl") == 0) {
-            if (!ReadTokenEx(&cursor, libcurlFile, _countof(libcurlFile), true)) {
-                wprintf(L"Error: --libcurl requires a file.\n");
-                return 1;
-            }
-            libcurl = true;
-        } else if (wcscmp(token, L"--limit-rate") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --limit-rate requires a rate.\n");
-                return 1;
-            }
-            limitRateVal = _wtol(token);
-            limitRate = true;
-        } else if (wcscmp(token, L"--local-port") == 0) {
-            if (!ReadTokenEx(&cursor, localPort, _countof(localPort), true)) {
-                wprintf(L"Error: --local-port requires a port.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--location-trusted") == 0) {
-            locationTrusted = true;
-        } else if (wcscmp(token, L"--max-filesize") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --max-filesize requires a size.\n");
-                return 1;
-            }
-            maxFilesize = _wtol(token);
-        } else if (wcscmp(token, L"--max-redirs") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --max-redirs requires a number.\n");
-                return 1;
-            }
-            maxRedirs = _wtol(token);
-        } else if (wcscmp(token, L"--metalink") == 0) {
-            if (!ReadTokenEx(&cursor, metalink, _countof(metalink), true)) {
-                wprintf(L"Error: --metalink requires a file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--negotiate") == 0) {
-            negotiate = true;
-        } else if (wcscmp(token, L"--netrc-optional") == 0) {
-            netrcOptional = true;
-        } else if (wcscmp(token, L"--netrc-file") == 0) {
-            if (!ReadTokenEx(&cursor, netrcFile, _countof(netrcFile), true)) {
-                wprintf(L"Error: --netrc-file requires a file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--next") == 0) {
-            next = true;
-        } else if (wcscmp(token, L"--no-alpn") == 0) {
-            noAlpn = true;
-        } else if (wcscmp(token, L"--no-keepalive") == 0) {
-            noKeepalive = true;
-        } else if (wcscmp(token, L"--no-npn") == 0) {
-            noNpn = true;
-        } else if (wcscmp(token, L"--no-sessionid") == 0) {
-            noSessionid = true;
-        } else if (wcscmp(token, L"--noproxy") == 0) {
-            if (!ReadTokenEx(&cursor, noproxyList, _countof(noproxyList), true)) {
-                wprintf(L"Error: --noproxy requires a no-proxy list.\n");
-                return 1;
-            }
-            noproxy = true;
-        } else if (wcscmp(token, L"--oauth2-bearer") == 0) {
-            if (!ReadTokenEx(&cursor, oauth2Token, _countof(oauth2Token), true)) {
-                wprintf(L"Error: --oauth2-bearer requires a token.\n");
-                return 1;
-            }
-            oauth2Bearer = true;
-        } else if (wcscmp(token, L"--output-dir") == 0) {
-            if (!ReadTokenEx(&cursor, outputDir, _countof(outputDir), true)) {
-                wprintf(L"Error: --output-dir requires a directory.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--path-as-is") == 0) {
-            pathAsIs = true;
-        } else if (wcscmp(token, L"--pinnedpubkey") == 0) {
-            if (!ReadTokenEx(&cursor, pinnedpubkeyList, _countof(pinnedpubkeyList), true)) {
-                wprintf(L"Error: --pinnedpubkey requires a public key.\n");
-                return 1;
-            }
-            pinnedpubkey = true;
-        } else if (wcscmp(token, L"--post301") == 0) {
-            post301 = true;
-        } else if (wcscmp(token, L"--post302") == 0) {
-            post302 = true;
-        } else if (wcscmp(token, L"--post303") == 0) {
-            post303 = true;
-        } else if (wcscmp(token, L"--preproxy") == 0) {
-            if (!ReadTokenEx(&cursor, preproxyUrl, _countof(preproxyUrl), true)) {
-                wprintf(L"Error: --preproxy requires a proxy URL.\n");
-                return 1;
-            }
-            preproxy = true;
-        } else if (wcscmp(token, L"-#") == 0 || wcscmp(token, L"--progress-bar") == 0) {
-            progressBar = true;
-        } else if (wcscmp(token, L"--proto") == 0) {
-            if (!ReadTokenEx(&cursor, protoList, _countof(protoList), true)) {
-                wprintf(L"Error: --proto requires a protocol list.\n");
-                return 1;
-            }
-            proto = true;
-        } else if (wcscmp(token, L"--proto-default") == 0) {
-            if (!ReadTokenEx(&cursor, protoDefaultList, _countof(protoDefaultList), true)) {
-                wprintf(L"Error: --proto-default requires a protocol list.\n");
-                return 1;
-            }
-            protoDefault = true;
-        } else if (wcscmp(token, L"--proto-redir") == 0) {
-            if (!ReadTokenEx(&cursor, protoRedirList, _countof(protoRedirList), true)) {
-                wprintf(L"Error: --proto-redir requires a protocol list.\n");
-                return 1;
-            }
-            protoRedir = true;
-        } else if (wcscmp(token, L"--proxy-anyauth") == 0) {
-            proxyAnyauth = true;
-        } else if (wcscmp(token, L"--proxy-basic") == 0) {
-            proxyBasic = true;
-        } else if (wcscmp(token, L"--proxy-digest") == 0) {
-            proxyDigest = true;
-        } else if (wcscmp(token, L"--proxy-negotiate") == 0) {
-            proxyNegotiate = true;
-        } else if (wcscmp(token, L"--proxy-ntlm") == 0) {
-            proxyNtlm = true;
-        } else if (wcscmp(token, L"--proxy-cacert") == 0) {
-            if (!ReadTokenEx(&cursor, proxyCacert, _countof(proxyCacert), true)) {
-                wprintf(L"Error: --proxy-cacert requires a CA certificate file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-capath") == 0) {
-            if (!ReadTokenEx(&cursor, proxyCapath, _countof(proxyCapath), true)) {
-                wprintf(L"Error: --proxy-capath requires a CA directory.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-cert") == 0) {
-            if (!ReadTokenEx(&cursor, proxyCert, _countof(proxyCert), true)) {
-                wprintf(L"Error: --proxy-cert requires a client certificate file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-cert-type") == 0) {
-            if (!ReadTokenEx(&cursor, proxyCertType, _countof(proxyCertType), true)) {
-                wprintf(L"Error: --proxy-cert-type requires a certificate type.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-ciphers") == 0) {
-            if (!ReadTokenEx(&cursor, proxyCiphers, _countof(proxyCiphers), true)) {
-                wprintf(L"Error: --proxy-ciphers requires a cipher list.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-crlfile") == 0) {
-            if (!ReadTokenEx(&cursor, proxyCrlfile, _countof(proxyCrlfile), true)) {
-                wprintf(L"Error: --proxy-crlfile requires a CRL file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-insecure") == 0) {
-            proxyInsecure = true;
-        } else if (wcscmp(token, L"--proxy-key") == 0) {
-            if (!ReadTokenEx(&cursor, proxyKey, _countof(proxyKey), true)) {
-                wprintf(L"Error: --proxy-key requires a key file.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-key-type") == 0) {
-            if (!ReadTokenEx(&cursor, proxyKeyType, _countof(proxyKeyType), true)) {
-                wprintf(L"Error: --proxy-key-type requires a key type.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-pass") == 0) {
-            if (!ReadTokenEx(&cursor, proxyPass, _countof(proxyPass), true)) {
-                wprintf(L"Error: --proxy-pass requires a password.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-pinnedpubkey") == 0) {
-            if (!ReadTokenEx(&cursor, proxyPinnedpubkey, _countof(proxyPinnedpubkey), true)) {
-                wprintf(L"Error: --proxy-pinnedpubkey requires a public key.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-service-name") == 0) {
-            if (!ReadTokenEx(&cursor, proxyServiceName, _countof(proxyServiceName), true)) {
-                wprintf(L"Error: --proxy-service-name requires a service name.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-ssl-allow-beast") == 0) {
-            proxySslAllowBeast = true;
-        } else if (wcscmp(token, L"--proxy-ssl-auto-client-cert") == 0) {
-            proxySslAutoClientCert = true;
-        } else if (wcscmp(token, L"--proxy-tls13-ciphers") == 0) {
-            if (!ReadTokenEx(&cursor, proxyTls13Ciphers, _countof(proxyTls13Ciphers), true)) {
-                wprintf(L"Error: --proxy-tls13-ciphers requires a cipher list.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-tlsauthtype") == 0) {
-            if (!ReadTokenEx(&cursor, proxyTlsauthtype, _countof(proxyTlsauthtype), true)) {
-                wprintf(L"Error: --proxy-tlsauthtype requires an auth type.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-tlspassword") == 0) {
-            if (!ReadTokenEx(&cursor, proxyTlspassword, _countof(proxyTlspassword), true)) {
-                wprintf(L"Error: --proxy-tlspassword requires a password.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-tlsuser") == 0) {
-            if (!ReadTokenEx(&cursor, proxyTlsuser, _countof(proxyTlsuser), true)) {
-                wprintf(L"Error: --proxy-tlsuser requires a user.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy-tlsv1") == 0) {
-            proxyTlsv1 = true;
-        } else if (wcscmp(token, L"--proxy-tlsv1.1") == 0) {
-            proxyTlsv11 = true;
-        } else if (wcscmp(token, L"--proxy-tlsv1.2") == 0) {
-            proxyTlsv12 = true;
-        } else if (wcscmp(token, L"--proxy-tlsv1.3") == 0) {
-            proxyTlsv13 = true;
-        } else if (wcscmp(token, L"--proxy-user") == 0) {
-            if (!ReadTokenEx(&cursor, proxyUserPwd, _countof(proxyUserPwd), true)) {
-                wprintf(L"Error: --proxy-user requires user:password.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--proxy1.0") == 0) {
-            if (!ReadTokenEx(&cursor, proxy1Url, _countof(proxy1Url), true)) {
-                wprintf(L"Error: --proxy1.0 requires a proxy URL.\n");
-                return 1;
-            }
-            proxy1 = true;
-        } else if (wcscmp(token, L"--random-file") == 0) {
-            if (!ReadTokenEx(&cursor, randomFilePath, _countof(randomFilePath), true)) {
-                wprintf(L"Error: --random-file requires a file.\n");
-                return 1;
-            }
-            randomFile = true;
-        } else if (wcscmp(token, L"--raw") == 0) {
-            raw = true;
-        } else if (wcscmp(token, L"--remote-name-all") == 0) {
-            remoteNameAll = true;
-        } else if (wcscmp(token, L"--request-target") == 0) {
-            if (!ReadTokenEx(&cursor, requestTargetPath, _countof(requestTargetPath), true)) {
-                wprintf(L"Error: --request-target requires a path.\n");
-                return 1;
-            }
-            requestTarget = true;
-        } else if (wcscmp(token, L"--resolve") == 0) {
-            if (!ReadTokenEx(&cursor, resolveList, _countof(resolveList), true)) {
-                wprintf(L"Error: --resolve requires a host:port:address list.\n");
-                return 1;
-            }
-            resolve = true;
-        } else if (wcscmp(token, L"--retry") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --retry requires a retry count.\n");
-                return 1;
-            }
-            retryCount = _wtol(token);
-            retry = true;
-        } else if (wcscmp(token, L"--retry-delay") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --retry-delay requires a delay.\n");
-                return 1;
-            }
-            retryDelay = _wtol(token);
-        } else if (wcscmp(token, L"--retry-max-time") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --retry-max-time requires a time.\n");
-                return 1;
-            }
-            retryMaxTime = _wtol(token);
-        } else if (wcscmp(token, L"--sasl-authzid") == 0) {
-            if (!ReadTokenEx(&cursor, saslAuthzidVal, _countof(saslAuthzidVal), true)) {
-                wprintf(L"Error: --sasl-authzid requires an authzid.\n");
-                return 1;
-            }
-            saslAuthzid = true;
-        } else if (wcscmp(token, L"--sasl-ir") == 0) {
-            saslIr = true;
-        } else if (wcscmp(token, L"--service-name") == 0) {
-            if (!ReadTokenEx(&cursor, serviceNameVal, _countof(serviceNameVal), true)) {
-                wprintf(L"Error: --service-name requires a service name.\n");
-                return 1;
-            }
-            serviceName = true;
-        } else if (wcscmp(token, L"--socks4") == 0) {
-            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
-                wprintf(L"Error: --socks4 requires a proxy.\n");
-                return 1;
-            }
-            socks4 = true;
-        } else if (wcscmp(token, L"--socks4a") == 0) {
-            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
-                wprintf(L"Error: --socks4a requires a proxy.\n");
-                return 1;
-            }
-            socks4a = true;
-        } else if (wcscmp(token, L"--socks5") == 0) {
-            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
-                wprintf(L"Error: --socks5 requires a proxy.\n");
-                return 1;
-            }
-            socks5 = true;
-        } else if (wcscmp(token, L"--socks5-hostname") == 0) {
-            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
-                wprintf(L"Error: --socks5-hostname requires a proxy.\n");
-                return 1;
-            }
-            socks5Hostname = true;
-        } else if (wcscmp(token, L"--socks5-basic") == 0) {
-            socks5Basic = true;
-        } else if (wcscmp(token, L"--socks5-gssapi") == 0) {
-            socks5Gssapi = true;
-        } else if (wcscmp(token, L"--socks5-gssapi-nec") == 0) {
-            if (!ReadTokenEx(&cursor, socks5GssapiNec, _countof(socks5GssapiNec), true)) {
-                wprintf(L"Error: --socks5-gssapi-nec requires a NEC mode.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--socks5-gssapi-service") == 0) {
-            if (!ReadTokenEx(&cursor, socks5GssapiService, _countof(socks5GssapiService), true)) {
-                wprintf(L"Error: --socks5-gssapi-service requires a service name.\n");
-                return 1;
-            }
-        } else if (wcscmp(token, L"--ssl") == 0) {
-            ssl = true;
-        } else if (wcscmp(token, L"--ssl-allow-beast") == 0) {
-            sslAllowBeast = true;
-        } else if (wcscmp(token, L"--ssl-auto-client-cert") == 0) {
-            sslAutoClientCert = true;
-        } else if (wcscmp(token, L"--ssl-no-revoke") == 0) {
-            sslNoRevoke = true;
-        } else if (wcscmp(token, L"--ssl-revoke-best-effort") == 0) {
-            sslRevokeBestEffort = true;
-        } else if (wcscmp(token, L"--sslv2") == 0) {
-            sslv2_ = true;
-        } else if (wcscmp(token, L"--sslv3") == 0) {
-            sslv3_ = true;
-        } else if (wcscmp(token, L"--stderr") == 0) {
-            if (!ReadTokenEx(&cursor, stderrFile, _countof(stderrFile), true)) {
-                wprintf(L"Error: --stderr requires a file.\n");
-                return 1;
-            }
-            stderrRedirect = true;
-        } else if (wcscmp(token, L"--styled-output") == 0) {
-            styledOutput = true;
-        } else if (wcscmp(token, L"--suppress-connect-headers") == 0) {
-            suppressConnectHeaders = true;
-        } else if (wcscmp(token, L"--tcp-fastopen") == 0) {
-            tcpFastopen = true;
-        } else if (wcscmp(token, L"--tcp-nodelay") == 0) {
-            tcpNodelay = true;
-        } else if (wcscmp(token, L"--telnet") == 0) {
-            if (!ReadTokenEx(&cursor, telnetOptions, _countof(telnetOptions), true)) {
-                wprintf(L"Error: --telnet requires options.\n");
-                return 1;
-            }
-            telnet = true;
-        } else if (wcscmp(token, L"--tftp-blksize") == 0) {
-            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
-                wprintf(L"Error: --tftp-blksize requires a block size.\n");
-                return 1;
-            }
-            tftpBlksizeVal = _wtol(token);
-            tftpBlksize = true;
-        } else if (wcscmp(token, L"--tftp-no-options") == 0) {
-            tftpNoOptions = true;
-        } else if (wcscmp(token, L"--time-cond") == 0) {
-            if (!ReadTokenEx(&cursor, timeCondVal, _countof(timeCondVal), true)) {
-                wprintf(L"Error: --time-cond requires a time condition.\n");
-                return 1;
-            }
-            timeCond_ = true;
-        } else if (wcscmp(token, L"--tls-max") == 0) {
-            if (!ReadTokenEx(&cursor, tlsMaxVersion, _countof(tlsMaxVersion), true)) {
-                wprintf(L"Error: --tls-max requires a TLS version.\n");
-                return 1;
-            }
-            tlsMax = true;
-        } else if (wcscmp(token, L"--tls13-ciphers") == 0) {
-            if (!ReadTokenEx(&cursor, tls13CiphersList, _countof(tls13CiphersList), true)) {
-                wprintf(L"Error: --tls13-ciphers requires a cipher list.\n");
-                return 1;
-            }
-            tls13Ciphers = true;
-        } else if (wcscmp(token, L"--tlsauthtype") == 0) {
-            if (!ReadTokenEx(&cursor, tlsauthtypeVal, _countof(tlsauthtypeVal), true)) {
-                wprintf(L"Error: --tlsauthtype requires an auth type.\n");
-                return 1;
-            }
-            tlsauthtype = true;
-        } else if (wcscmp(token, L"--tlspassword") == 0) {
-            if (!ReadTokenEx(&cursor, tlspasswordVal, _countof(tlspasswordVal), true)) {
-                wprintf(L"Error: --tlspassword requires a password.\n");
-                return 1;
-            }
-            tlspassword = true;
-        } else if (wcscmp(token, L"--tlsuser") == 0) {
-            if (!ReadTokenEx(&cursor, tlsuserVal, _countof(tlsuserVal), true)) {
-                wprintf(L"Error: --tlsuser requires a user.\n");
-                return 1;
-            }
-            tlsuser = true;
-        } else if (wcscmp(token, L"--tlsv1") == 0) {
-            tlsv1_ = true;
-        } else if (wcscmp(token, L"--tlsv1.1") == 0) {
-            tlsv11_ = true;
-        } else if (wcscmp(token, L"--tlsv1.2") == 0) {
-            tlsv12_ = true;
-        } else if (wcscmp(token, L"--tlsv1.3") == 0) {
-            tlsv13_ = true;
-        } else if (wcscmp(token, L"--tr-encoding") == 0) {
-            trEncoding = true;
-        } else if (wcscmp(token, L"--trace") == 0) {
-            if (!ReadTokenEx(&cursor, traceFile, _countof(traceFile), true)) {
-                wprintf(L"Error: --trace requires a file.\n");
-                return 1;
-            }
-            trace = true;
-        } else if (wcscmp(token, L"--trace-ascii") == 0) {
-            if (!ReadTokenEx(&cursor, traceAsciiFile, _countof(traceAsciiFile), true)) {
-                wprintf(L"Error: --trace-ascii requires a file.\n");
-                return 1;
-            }
-            traceAscii = true;
-        } else if (wcscmp(token, L"--trace-time") == 0) {
-            traceTime = true;
-        } else if (wcscmp(token, L"--unix-socket") == 0) {
-            if (!ReadTokenEx(&cursor, unixSocketPath, _countof(unixSocketPath), true)) {
-                wprintf(L"Error: --unix-socket requires a socket path.\n");
-                return 1;
-            }
-            unixSocket = true;
-        } else if (wcscmp(token, L"--upload") == 0) {
-            if (!ReadTokenEx(&cursor, uploadFlags, _countof(uploadFlags), true)) {
-                wprintf(L"Error: --upload requires flags.\n");
-                return 1;
-            }
-            upload = true;
-        } else if (wcscmp(token, L"--url") == 0) {
-            if (!ReadTokenEx(&cursor, urlVal, _countof(urlVal), true)) {
-                wprintf(L"Error: --url requires a URL.\n");
-                return 1;
-            }
-            urlFlag = true;
-        } else if (wcscmp(token, L"--use-ascii") == 0) {
-            useAscii_ = true;
-        } else if (wcscmp(token, L"--user") == 0) {
-            if (!ReadTokenEx(&cursor, userVal, _countof(userVal), true)) {
-                wprintf(L"Error: --user requires user:password.\n");
-                return 1;
-            }
-            userFlag = true;
-        } else if (wcscmp(token, L"--user-agent") == 0) {
-            if (!ReadTokenEx(&cursor, userAgentVal, _countof(userAgentVal), true)) {
-                wprintf(L"Error: --user-agent requires a user agent.\n");
-                return 1;
-            }
-            userAgentFlag = true;
-        } else if (wcscmp(token, L"--verbose") == 0) {
-            verbose_ = true;
-        } else if (wcscmp(token, L"--version") == 0) {
-            version = true;
-        } else if (wcscmp(token, L"--write-out") == 0) {
-            if (!ReadTokenEx(&cursor, writeOutVal, _countof(writeOutVal), true)) {
-                wprintf(L"Error: --write-out requires a format.\n");
-                return 1;
-            }
-            writeOut_ = true;
-        } else if (wcscmp(token, L"--xattr") == 0) {
-            xattr = true;
-        } else if (wcscmp(token, L"--xml") == 0) {
-            xml = true;
-        } else if (!url[0]) {
-            wcscpy_s(url, _countof(url), token);
-        }
-    }
-
-    if (versionOnly || version) {
-        wprintf(L"curl 8.4.0 (Windows) libcurl/8.4.0 Schannel zlib/1.3 WinIDN\n"
-                L"Release-Date: 2023-10-11\n"
-                L"Protocols: dict file ftp ftps http https imap imaps pop3 pop3s smtp smtps telnet tftp\n"
-                L"Features: AsynchDNS HSTS HTTPS-proxy IDN IPv6 Largefile SSPI SSL threadsafe Unicode\n");
-        return 0;
-    }
-
-    if (helpOnly) {
-        if (helpSubject[0] && _wcsicmp(helpSubject, L"all") == 0) {
-            wprintf(L"Usage: curl [options...] <url>\n"
-                    L"Options:\n"
-                    L"  -X, --request <method>   Specify request method to use\n"
-                    L"  -d, --data <data>        HTTP POST data\n"
-                    L"  -H, --header <header>    Pass custom header(s) to server\n"
-                    L"  -I, --head               Show document info only\n"
-                    L"  -i, --include            Include protocol response headers in the output\n"
-                    L"  -o, --output <file>      Write to file instead of stdout\n"
-                    L"  -O, --remote-name        Write output to file named as remote file\n"
-                    L"  -s, --silent             Silent mode\n"
-                    L"  -v, --verbose            Make the operation more talkative\n"
-                    L"  --no-progress            Suppress progress bar\n"
-                    L"  -k, --insecure           Allow insecure server connections\n"
-                    L"  -A, --user-agent <name>  Send User-Agent <name> to server\n"
-                    L"  -f, --fail               Fail fast on HTTP errors\n"
-                    L"  -S, --show-error         Show error even in silent mode\n"
-                    L"  -L, --location           Follow redirects\n"
-                    L"  -R, --remote-time        Set remote file time on local output\n"
-                    L"  -J, --remote-header-name Use header-provided filename\n"
-                    L"  -m, --max-time <sec>     Maximum transfer time\n"
-                    L"  --connect-timeout <sec>  Maximum connection time\n"
-                    L"  -c, --cookie-jar <file>  Save cookies to file\n"
-                    L"  -b, --cookie <data>      Send cookies from string/file\n"
-                    L"  -D, --dump-header <file> Write headers to file\n"
-                    L"  -e, --referer <URL>      Set Referer header\n"
-                    L"  -r, --range <range>      Retrieve byte range\n"
-                    L"  -u, --user <user:pass>   Server authentication\n"
-                    L"  -x, --proxy <url>        Use proxy\n"
-                    L"  -U, --proxy-user <u:p>   Proxy authentication\n"
-                    L"  -G, --get                Put post data in URL and use GET\n"
-                    L"  -a, --append             Append to target file when uploading\n"
-                    L"  -T, --upload-file <file> Transfer local FILE to destination\n"
-                    L"  -#, --progress-bar       Show progress bar\n"
-                    L"  -w, --write-out <fmt>    Output format after completion\n"
-                    L"  -V, --version            Show version number and quit\n"
-                    L"  -h, --help <subject>     Get help for commands\n");
-        } else {
-            wprintf(L"Usage: curl [options...] <url>\n"
-                    L" -d, --data <data>            HTTP POST data\n"
-                    L" -f, --fail                   Fail fast with no output on HTTP errors\n"
-                    L" -h, --help <subject>         Get help for commands\n"
-                    L" -H, --header <header/@file>  Pass custom header(s) to server\n"
-                    L" -I, --head                   Show document info only\n"
-                    L" -i, --include                Include protocol response headers in the output\n"
-                    L" -k, --insecure               Allow insecure server connections\n"
-                    L" -L, --location               Follow redirects\n"
-                    L" -o, --output <file>          Write to file instead of stdout\n"
-                    L" -O, --remote-name            Write output to file named as remote file\n"
-                    L" -s, --silent                 Silent mode\n"
-                    L" -u, --user <user:password>   Server user and password\n"
-                    L" -A, --user-agent <name>      Send User-Agent <name> to server\n"
-                    L" -v, --verbose                Make the operation more talkative\n"
-                    L" -V, --version                Show version number and quit\n\n"
-                    L"This is not the full help; this menu shows common options.\n"
-                    L"Use 'curl --help all' to list all supported options.\n");
-        }
-        return 0;
-    }
-
-    if (manual) {
-        wprintf(L"Manual not available in this build. Use --help for option list.\n");
-        return 0;
-    }
-
-    if (!url[0]) {
-        fwprintf(stderr, L"curl: try 'curl --help' for more information\n");
-        return 2;
-    }
-
-    bool isHttps = false;
-    const wchar_t *p = url;
-    if (_wcsnicmp(p, L"https://", 8) == 0) {
-        isHttps = true;
-        p += 8;
-    } else if (_wcsnicmp(p, L"http://", 7) == 0) {
-        isHttps = false;
-        p += 7;
-    }
-
-    wchar_t host[512] = {0};
-    WORD port = isHttps ? 443 : 80;
-    wchar_t urlPath[2048] = L"/";
-
-    const wchar_t *slash = wcschr(p, L'/');
-    size_t hostPortLen = slash ? (size_t)(slash - p) : wcslen(p);
-    if (slash) {
-        wcscpy_s(urlPath, _countof(urlPath), slash);
-    }
-
-    wchar_t hostPort[512] = {0};
-    wcsncpy_s(hostPort, _countof(hostPort), p, hostPortLen < _countof(hostPort) ? hostPortLen : _countof(hostPort) - 1);
-    wchar_t *colon = wcschr(hostPort, L':');
-    if (colon) {
-        *colon = L'\0';
-        port = (WORD)_wtoi(colon + 1);
-    }
-    wcscpy_s(host, _countof(host), hostPort);
-
-    if (autoOutName && !outPath[0]) {
-        const wchar_t *lastSlash = wcsrchr(urlPath, L'/');
-        if (lastSlash && *(lastSlash + 1)) {
-            wcscpy_s(outPath, _countof(outPath), lastSlash + 1);
-            wchar_t *q = wcschr(outPath, L'?');
-            if (q) *q = L'\0';
-            wchar_t *h = wcschr(outPath, L'#');
-            if (h) *h = L'\0';
-        }
-        if (!IsSafeRemoteFileName(outPath)) wcscpy_s(outPath, _countof(outPath), L"index.html");
-    }
-
-    HMODULE hInet = LoadLibraryW(L"wininet.dll");
-    if (!hInet) {
-        wprintf(L"Could not load wininet.dll.\n");
-        return 1;
-    }
-    PFN_InternetOpenW pOpen = (PFN_InternetOpenW)(void *)GetProcAddress(hInet, "InternetOpenW");
-    PFN_InternetConnectW pConnect = (PFN_InternetConnectW)(void *)GetProcAddress(hInet, "InternetConnectW");
-    PFN_HttpOpenRequestW pOpenReq = (PFN_HttpOpenRequestW)(void *)GetProcAddress(hInet, "HttpOpenRequestW");
-    PFN_HttpSendRequestW pSendReq = (PFN_HttpSendRequestW)(void *)GetProcAddress(hInet, "HttpSendRequestW");
-    PFN_HttpQueryInfoW pQueryInfo = (PFN_HttpQueryInfoW)(void *)GetProcAddress(hInet, "HttpQueryInfoW");
-    PFN_InternetSetOptionW pSetOpt = (PFN_InternetSetOptionW)(void *)GetProcAddress(hInet, "InternetSetOptionW");
-    PFN_InternetReadFile pRead = (PFN_InternetReadFile)(void *)GetProcAddress(hInet, "InternetReadFile");
-    PFN_InternetCloseHandle pClose = (PFN_InternetCloseHandle)(void *)GetProcAddress(hInet, "InternetCloseHandle");
-
-    if (!pOpen || !pConnect || !pOpenReq || !pSendReq || !pRead || !pClose) {
-        FreeLibrary(hInet);
-        return 1;
-    }
-
-    if (!proxy[0]) {
-        if (proxy1Url[0]) {
-            wcscpy_s(proxy, _countof(proxy), proxy1Url);
-        } else {
-            const wchar_t *envProxy = _wgetenv(isHttps ? L"https_proxy" : L"http_proxy");
-            if (!envProxy) envProxy = _wgetenv(isHttps ? L"HTTPS_PROXY" : L"HTTP_PROXY");
-            if (!envProxy) envProxy = _wgetenv(L"ALL_PROXY");
-            if (!envProxy) envProxy = _wgetenv(L"all_proxy");
-            if (envProxy) {
-                wcscpy_s(proxy, _countof(proxy), envProxy);
-            }
-        }
-    }
-
-    if (socksProxy[0]) {
-        const wchar_t *sp = socksProxy;
-        if (_wcsnicmp(sp, L"socks5://", 9) == 0) sp += 9;
-        else if (_wcsnicmp(sp, L"socks4://", 9) == 0) sp += 9;
-        else if (_wcsnicmp(sp, L"socks://", 8) == 0) sp += 8;
-        swprintf_s(proxy, _countof(proxy), L"socks=%s", sp);
-    } else if (_wcsnicmp(proxy, L"socks5://", 9) == 0) {
-        wchar_t tmp[2048];
-        wcscpy_s(tmp, _countof(tmp), proxy + 9);
-        swprintf_s(proxy, _countof(proxy), L"socks=%s", tmp);
-    } else if (_wcsnicmp(proxy, L"socks://", 8) == 0) {
-        wchar_t tmp[2048];
-        wcscpy_s(tmp, _countof(tmp), proxy + 8);
-        swprintf_s(proxy, _countof(proxy), L"socks=%s", tmp);
-    }
-
-    DWORD accessType = proxy[0] ? 3 /* INTERNET_OPEN_TYPE_PROXY */ : 0 /* INTERNET_OPEN_TYPE_PRECONFIG */;
-    LPVOID hSession = pOpen(userAgent, accessType, proxy[0] ? proxy : NULL, NULL, 0);
-    if (!hSession) {
-        FreeLibrary(hInet);
-        if (!silent) wprintf(L"Failed to initialize HTTP session.\n");
-        return 1;
-    }
-
-    if (verbose) {
-        wprintf(L"* Host %s:%u was resolved.\n", host, port);
-        wprintf(L"*   Trying %s:%u...\n", host, port);
-    }
-
-    LPVOID hConnect = pConnect(hSession, host, port, NULL, NULL, 3, 0, 0);
-    if (!hConnect) {
-        DWORD err = GetLastError();
-        pClose(hSession);
-        FreeLibrary(hInet);
-        if (!silent || showError) {
-            if (err == 12007) {
-                fwprintf(stderr, L"curl: (6) Could not resolve host: %s\n", host);
-            } else if (err == 12029) {
-                fwprintf(stderr, L"curl: (7) Failed to connect to %s port %u: Connection refused\n", host, port);
-            } else {
-                fwprintf(stderr, L"curl: (7) Failed to connect to host: %s (Error %lu)\n", host, err);
-            }
-        }
-        return (err == 12007) ? 6 : 7;
-    }
-
-    if (verbose) {
-        wprintf(L"* Established connection to %s port %u\n", host, port);
-    }
-
-    DWORD reqFlags = 0x80000000u | 0x04000000u;
-    if (isHttps) {
-        reqFlags |= 0x00800000u;
-        if (insecure) {
-            reqFlags |= 0x00001000u | 0x00002000u;
-        }
-    }
-
-    LPVOID hReq = pOpenReq(hConnect, method, urlPath, NULL, NULL, NULL, reqFlags, 0);
-    if (!hReq) {
-        pClose(hConnect);
-        pClose(hSession);
-        FreeLibrary(hInet);
-        if (!silent || showError) fwprintf(stderr, L"curl: (2) Failed to create HTTP request.\n");
-        return 2;
-    }
-
-    if (verbose) {
-        wprintf(L"> %s %s HTTP/1.1\n", method, urlPath);
-        wprintf(L"> Host: %s\n", host);
-        wprintf(L"> User-Agent: %s\n", userAgent);
-        wprintf(L"> Accept: */*\n");
-        if (customHeaders[0]) {
-            wprintf(L"> %s", customHeaders);
-        }
-        wprintf(L"> \n");
-    }
-
-    if (isHttps && insecure && pSetOpt) {
-        DWORD secFlags = 0x00000100u | 0x00001000u | 0x00002000u | 0x00000080u;
-        pSetOpt(hReq, 31, &secFlags, sizeof(secFlags));
-    }
-
-    if (pSetOpt) {
-        /* WinINet sends "Accept-Encoding: gzip, deflate" by default but only
-           decodes the response when INTERNET_OPTION_HTTP_DECODING (65) is set. */
-        BOOL httpDecoding = TRUE;
-        pSetOpt(hReq, 65, &httpDecoding, sizeof(httpDecoding));
-
-        /* Disable automatic redirects so we can handle cross-protocol redirects manually */
-        if (followRedirects) {
-            DWORD redirectPolicy = 1; /* INTERNET_OPTION_REDIRECT_POLICY_NEVER */
-            pSetOpt(hReq, 88, &redirectPolicy, sizeof(redirectPolicy));
-        }
-
-        /* Set timeouts if specified */
-        if (connectTimeout > 0) {
-            DWORD timeoutMs = (DWORD)(connectTimeout * 1000);
-            pSetOpt(hSession, 2, &timeoutMs, sizeof(timeoutMs)); /* INTERNET_OPTION_CONNECT_TIMEOUT */
-        }
-        if (maxTime > 0) {
-            DWORD timeoutMs = (DWORD)(maxTime * 1000);
-            pSetOpt(hSession, 3, &timeoutMs, sizeof(timeoutMs)); /* INTERNET_OPTION_SEND_TIMEOUT */
-            pSetOpt(hSession, 4, &timeoutMs, sizeof(timeoutMs)); /* INTERNET_OPTION_RECEIVE_TIMEOUT */
-        }
-
-        /* Set proxy auth if specified */
-        if (proxyUser[0]) {
-            pSetOpt(hSession, 43, proxyUser, (DWORD)(wcslen(proxyUser) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_PROXY_USERNAME */
-        }
-
-        /* Set authentication if specified */
-        if (userPass[0]) {
-            wchar_t *colon = wcschr(userPass, L':');
-            if (colon) {
-                *colon = L'\0';
-                pSetOpt(hSession, 40, userPass, (DWORD)(wcslen(userPass) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_USERNAME */
-                pSetOpt(hSession, 41, colon + 1, (DWORD)(wcslen(colon + 1) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_PASSWORD */
-                *colon = L':'; /* Restore */
-            }
-        }
-    }
-
-    /* Build request headers */
-    if (referer[0] && wcslen(customHeaders) + wcslen(referer) + 12 < _countof(customHeaders)) {
-        wcscat_s(customHeaders, _countof(customHeaders), L"Referer: ");
-        wcscat_s(customHeaders, _countof(customHeaders), referer);
-        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
-    }
-
-    if (continueAt == -1 && outPath[0]) {
-        WIN32_FILE_ATTRIBUTE_DATA fad;
-        if (GetFileAttributesExW(outPath, GetFileExInfoStandard, &fad)) {
-            LARGE_INTEGER sz;
-            sz.HighPart = (LONG)fad.nFileSizeHigh;
-            sz.LowPart = fad.nFileSizeLow;
-            continueAt = sz.QuadPart;
-        } else {
-            continueAt = 0;
-        }
-    }
-    if (continueAt > 0 && !range[0]) {
-        wchar_t rangeHdr[128];
-        swprintf_s(rangeHdr, _countof(rangeHdr), L"Range: bytes=%lld-\r\n", continueAt);
-        if (wcslen(customHeaders) + wcslen(rangeHdr) + 1 < _countof(customHeaders)) {
-            wcscat_s(customHeaders, _countof(customHeaders), rangeHdr);
-            appendMode = true;
-        }
-    }
-
-    if (range[0] && wcslen(customHeaders) + wcslen(range) + 17 < _countof(customHeaders)) {
-        wcscat_s(customHeaders, _countof(customHeaders), L"Range: bytes=");
-        wcscat_s(customHeaders, _countof(customHeaders), range);
-        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
-    }
-    if (cookieData[0] && wcslen(customHeaders) + wcslen(cookieData) + 12 < _countof(customHeaders)) {
-        wcscat_s(customHeaders, _countof(customHeaders), L"Cookie: ");
-        wcscat_s(customHeaders, _countof(customHeaders), cookieData);
-        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
-    }
-    if (compressed && wcslen(customHeaders) + 36 < _countof(customHeaders)) {
-        wcscat_s(customHeaders, _countof(customHeaders), L"Accept-Encoding: gzip, deflate, br\r\n");
-    }
-    if (userAgentFlag && userAgentVal[0]) {
-        wcscpy_s(userAgent, _countof(userAgent), userAgentVal);
-    }
-
-    char *utf8Body = NULL;
-    DWORD bodyLen = 0;
-    if (hasPostData) {
-        int needed = WideCharToMultiByte(CP_UTF8, 0, postDataW, -1, NULL, 0, NULL, NULL);
-        if (needed > 1) {
-            utf8Body = (char *)malloc((size_t)needed);
-            if (utf8Body) {
-                WideCharToMultiByte(CP_UTF8, 0, postDataW, -1, utf8Body, needed, NULL, NULL);
-                bodyLen = (DWORD)(needed - 1);
-            }
-        }
-        if (wcsstr(customHeaders, L"Content-Type:") == NULL && wcsstr(customHeaders, L"content-type:") == NULL) {
-            if (postDataW[0] == L'{' || postDataW[0] == L'[') {
-                if (wcslen(customHeaders) + 33 < _countof(customHeaders)) {
-                    wcscat_s(customHeaders, _countof(customHeaders), L"Content-Type: application/json\r\n");
-                }
-            } else {
-                if (wcslen(customHeaders) + 49 < _countof(customHeaders)) {
-                    wcscat_s(customHeaders, _countof(customHeaders), L"Content-Type: application/x-www-form-urlencoded\r\n");
-                }
-            }
-        }
-    }
-
-    LPCWSTR hdrPtr = customHeaders[0] ? customHeaders : NULL;
-    DWORD hdrLen = customHeaders[0] ? (DWORD)wcslen(customHeaders) : 0;
-
-    /* Handle redirects manually for cross-protocol support */
-    int redirectCount = 0;
-    const int maxRedirects = 50;
-    wchar_t currentUrl[2048];
-    wcscpy_s(currentUrl, _countof(currentUrl), url);
-
-redirect_loop:
-    if (redirectCount > 0) {
-        /* Parse the new URL */
-        p = currentUrl;
-        if (_wcsnicmp(p, L"https://", 8) == 0) {
-            isHttps = true;
-            p += 8;
-        } else if (_wcsnicmp(p, L"http://", 7) == 0) {
-            isHttps = false;
-            p += 7;
-        }
-
-        slash = wcschr(p, L'/');
-        hostPortLen = slash ? (size_t)(slash - p) : wcslen(p);
-        if (slash) {
-            wcscpy_s(urlPath, _countof(urlPath), slash);
-        } else {
-            wcscpy_s(urlPath, _countof(urlPath), L"/");
-        }
-
-        wcsncpy_s(hostPort, _countof(hostPort), p, hostPortLen < _countof(hostPort) ? hostPortLen : _countof(hostPort) - 1);
-        colon = wcschr(hostPort, L':');
-        if (colon) {
-            *colon = L'\0';
-            port = (WORD)_wtoi(colon + 1);
-        } else {
-            port = isHttps ? 443 : 80;
-        }
-        wcscpy_s(host, _countof(host), hostPort);
-
-        /* Close old connection and create new one */
-        if (hReq) { pClose(hReq); hReq = NULL; }
-        if (hConnect) { pClose(hConnect); hConnect = NULL; }
-
-        hConnect = pConnect(hSession, host, port, NULL, NULL, 3, 0, 0);
-        if (!hConnect) {
-            DWORD err = GetLastError();
-            free(utf8Body);
-            utf8Body = NULL;
-            pClose(hSession);
-            FreeLibrary(hInet);
-            if (!silent || showError) {
-                if (err == 12007) {
-                    fwprintf(stderr, L"curl: (6) Could not resolve host: %s\n", host);
-                } else if (err == 12029) {
-                    fwprintf(stderr, L"curl: (7) Failed to connect to %s port %u: Connection refused\n", host, port);
-                } else {
-                    fwprintf(stderr, L"curl: (7) Failed to connect to host: %s (Error %lu)\n", host, err);
-                }
-            }
-            return (err == 12007) ? 6 : 7;
-        }
-
-        reqFlags = 0x80000000u | 0x04000000u;
-        if (isHttps) {
-            reqFlags |= 0x00800000u;
-            if (insecure) {
-                reqFlags |= 0x00001000u | 0x00002000u;
-            }
-        }
-
-        hReq = pOpenReq(hConnect, method, urlPath, NULL, NULL, NULL, reqFlags, 0);
-        if (!hReq) {
-            free(utf8Body);
-            utf8Body = NULL;
-            pClose(hConnect);
-            pClose(hSession);
-            FreeLibrary(hInet);
-            if (!silent || showError) fwprintf(stderr, L"curl: (2) Failed to create HTTP request.\n");
-            return 2;
-        }
-
-        if (isHttps && insecure && pSetOpt) {
-            DWORD secFlags = 0x00000100u | 0x00001000u | 0x00002000u | 0x00000080u;
-            pSetOpt(hReq, 31, &secFlags, sizeof(secFlags));
-        }
-
-        if (pSetOpt) {
-            BOOL httpDecoding = TRUE;
-            pSetOpt(hReq, 65, &httpDecoding, sizeof(httpDecoding));
-            DWORD redirectPolicy = 1; /* INTERNET_OPTION_REDIRECT_POLICY_NEVER */
-            pSetOpt(hReq, 88, &redirectPolicy, sizeof(redirectPolicy));
-        }
-    }
-
-    if (!pSendReq(hReq, hdrPtr, hdrLen, utf8Body, bodyLen)) {
-        DWORD err = GetLastError();
-        free(utf8Body);
-        utf8Body = NULL;
-        pClose(hReq);
-        pClose(hConnect);
-        pClose(hSession);
-        FreeLibrary(hInet);
-        if (!silent || showError) {
-            if (err == 12007) {
-                fwprintf(stderr, L"curl: (6) Could not resolve host: %s\n", host);
-            } else if (err == 12029) {
-                fwprintf(stderr, L"curl: (7) Failed to connect to %s port %u: Connection refused\n", host, port);
-            } else {
-                fwprintf(stderr, L"curl: (35) Failed to send request to %s (Error %lu)\n", currentUrl, err);
-            }
-        }
-        return (err == 12007) ? 6 : (err == 12029 ? 7 : 35);
-    }
-    free(utf8Body);
-    utf8Body = NULL;
-    bodyLen = 0;
-
-    /* Check for redirect */
-    if (followRedirects && pQueryInfo) {
-        wchar_t statusBuf[64] = {0};
-        DWORD statusLen = sizeof(statusBuf);
-        if (pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) { /* HTTP_QUERY_STATUS_CODE */
-            int statusCode = _wtoi(statusBuf);
-            if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
-                wchar_t location[2048] = {0};
-                DWORD locLen = sizeof(location);
-                if (pQueryInfo(hReq, 33, location, &locLen, NULL)) { /* HTTP_QUERY_LOCATION */
-                    if (redirectCount >= maxRedirects) {
-                        pClose(hReq);
-                        pClose(hConnect);
-                        pClose(hSession);
-                        FreeLibrary(hInet);
-                        if (!silent) wprintf(L"curl: Too many redirects (%d)\n", maxRedirects);
-                        return 47; /* curl's too many redirects exit code */
-                    }
-                    redirectCount++;
-                    wcscpy_s(currentUrl, _countof(currentUrl), location);
-                    if (verbose) {
-                        wprintf(L"* Redirecting to %s\n", currentUrl);
-                    }
-                    goto redirect_loop;
-                }
-            }
-        }
-    }
-
-    if (includeHeaders && pQueryInfo) {
-        wchar_t rawHdrs[8192] = {0};
-        DWORD rawLen = sizeof(rawHdrs);
-        if (pQueryInfo(hReq, 22, rawHdrs, &rawLen, NULL)) {
-            wprintf(L"%s", rawHdrs);
-        }
-    }
-
-    if (verbose && pQueryInfo) {
-        wchar_t statusBuf[256] = {0};
-        DWORD statusLen = sizeof(statusBuf);
-        if (pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) { /* HTTP_QUERY_STATUS_TEXT */
-            wprintf(L"< HTTP/1.1 %s\n", statusBuf);
-        }
-        wchar_t rawHdrs[8192] = {0};
-        DWORD rawLen = sizeof(rawHdrs);
-        if (pQueryInfo(hReq, 22, rawHdrs, &rawLen, NULL)) {
-            /* Print each header line with < prefix */
-            wchar_t *line = rawHdrs;
-            while (*line) {
-                wchar_t *eol = wcschr(line, L'\n');
-                if (eol) *eol = L'\0';
-                if (wcslen(line) > 0) wprintf(L"< %s\n", line);
-                if (!eol) break;
-                line = eol + 1;
-            }
-        }
-        wprintf(L"< \n");
-    }
-
-    if (headOnly) {
-        pClose(hReq);
-        pClose(hConnect);
-        pClose(hSession);
-        FreeLibrary(hInet);
-        return 0;
-    }
-
-    /* Check HTTP status code for -f (fail fast) */
-    if (failOnError && pQueryInfo) {
-        wchar_t statusBuf[64] = {0};
-        DWORD statusLen = sizeof(statusBuf);
-        if (pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) { /* HTTP_QUERY_STATUS_CODE */
-            int statusCode = _wtoi(statusBuf);
-            if (statusCode >= 400) {
-                pClose(hReq);
-                pClose(hConnect);
-                pClose(hSession);
-                FreeLibrary(hInet);
-                if (!silent || showError) {
-                    fwprintf(stderr, L"curl: (22) The requested URL returned error: %d\n", statusCode);
-                }
-                return 22; /* curl's HTTP error exit code */
-            }
-        }
-    }
-
-    /* Dump headers to file if -D specified */
-    if (dumpHeader[0] && pQueryInfo) {
-        FILE *hdrFile = NULL;
-        if (_wfopen_s(&hdrFile, dumpHeader, L"wt, ccs=UTF-8") == 0 && hdrFile) {
-            wchar_t rawHdrs[8192] = {0};
-            DWORD rawLen = sizeof(rawHdrs);
-            if (pQueryInfo(hReq, 22, rawHdrs, &rawLen, NULL)) {
-                fputws(rawHdrs, hdrFile);
-            }
-            fclose(hdrFile);
-        }
-    }
-
-    /* Get content length for progress calculation */
-    size_t contentLength = 0;
-    if (pQueryInfo) {
-        wchar_t clBuf[64] = {0};
-        DWORD clLen = sizeof(clBuf);
-        if (pQueryInfo(hReq, 5, clBuf, &clLen, NULL)) { /* HTTP_QUERY_CONTENT_LENGTH */
-            contentLength = (size_t)_wtoi64(clBuf);
-        }
-    }
-
-    /* Get remote filename from Content-Disposition if -J specified */
-    if (remoteHeaderName && !outPath[0] && pQueryInfo) {
-        wchar_t cdBuf[1024] = {0};
-        DWORD cdLen = sizeof(cdBuf);
-        if (pQueryInfo(hReq, 0x20000000, cdBuf, &cdLen, NULL)) { /* HTTP_QUERY_CONTENT_DISPOSITION */
-            wchar_t *fn = wcsstr(cdBuf, L"filename=");
-            if (fn) {
-                fn += 9;
-                if (*fn == L'\"') fn++;
-                wchar_t *end = wcschr(fn, L'\"');
-                if (!end) end = fn + wcslen(fn);
-                size_t fnLen = (size_t)(end - fn);
-                if (fnLen > 0 && fnLen < _countof(outPath)) {
-                    wcsncpy_s(outPath, _countof(outPath), fn, fnLen);
-                    if (!IsSafeRemoteFileName(outPath)) wcscpy_s(outPath, _countof(outPath), L"index.html");
-                }
-            }
-        }
-    }
-
-    FILE *outFile = NULL;
-    if (outPath[0]) {
-        /* Create directories if --create-dirs specified */
-        if (createDirs) {
-            EnsureParentDirectories(outPath);
-        }
-        if (_wfopen_s(&outFile, outPath, appendMode ? L"ab" : L"wb") != 0 || !outFile) {
-            pClose(hReq);
-            pClose(hConnect);
-            pClose(hSession);
-            FreeLibrary(hInet);
-            if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing received data to disk/application: %s\n", outPath);
-            return 23;
-        }
-    }
-
-    /* Progress bar state */
-    DWORD startTime = GetTickCount();
-    DWORD lastProgressTime = 0;
-
-    uint8_t buf[4096];
-    uint8_t carry[4] = {0};
-    size_t carryLen = 0;
-    DWORD bytesRead = 0;
-    size_t totalBytes = 0;
-    while (!g_Interrupted && pRead(hReq, buf + carryLen, (DWORD)(sizeof(buf) - 1 - carryLen), &bytesRead) && bytesRead > 0) {
-        totalBytes += bytesRead;
-        if (outFile) {
-            fwrite(buf + carryLen, 1, bytesRead, outFile);
-        } else {
-            /* Write raw bytes to stdout without transcoding - binary safe */
-            if (carryLen > 0) {
-                memcpy(buf, carry, carryLen);
-            }
-            size_t validLen = carryLen + bytesRead;
-            carryLen = 0;
-
-            /* Check for incomplete multi-byte UTF-8 sequence at end of chunk */
-            size_t back = 0;
-            while (back < 3 && back < validLen && (buf[validLen - 1 - back] & 0xC0) == 0x80) {
-                back++;
-            }
-            if (back < validLen && (buf[validLen - 1 - back] & 0x80) != 0) {
-                uint8_t lead = buf[validLen - 1 - back];
-                size_t expected = 0;
-                if ((lead & 0xE0) == 0xC0) expected = 2;
-                else if ((lead & 0xF0) == 0xE0) expected = 3;
-                else if ((lead & 0xF8) == 0xF0) expected = 4;
-                if (expected > 0 && back + 1 < expected) {
-                    carryLen = back + 1;
-                    memcpy(carry, &buf[validLen - carryLen], carryLen);
-                    validLen -= carryLen;
-                }
-            }
-
-            if (validLen > 0) {
-                /* Write raw bytes directly to stdout - no UTF-8 transcoding */
-                fwrite(buf, 1, validLen, stdout);
-            }
-        }
-
-        /* Show progress bar like real curl */
-        if (showProgress && !silent) {
-            DWORD now = GetTickCount();
-            /* Only update if 100ms elapsed OR download is complete (totalBytes > 0 and no more data) */
-            bool shouldUpdate = (now - lastProgressTime >= 100) || (contentLength > 0 && totalBytes >= contentLength);
-            if (shouldUpdate) {
-                DWORD elapsed = now - startTime;
-                if (elapsed == 0) elapsed = 1;
-                size_t speed = (size_t)((totalBytes * 1000ULL) / elapsed);
-
-                if (contentLength > 0) {
-                    int pct = (int)((totalBytes * 100) / contentLength);
-                    fwprintf(stderr, L"\r  %3d%% %10zu  %10zu  %8zu/s  %02d:%02d",
-                            pct, totalBytes, contentLength, speed,
-                            (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
-                } else {
-                    fwprintf(stderr, L"\r  %10zu bytes  %8zu/s  %02d:%02d",
-                            totalBytes, speed,
-                            (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
-                }
-                fflush(stderr);
-                lastProgressTime = now;
-            }
-        }
-    }
-    if (!outFile && carryLen > 0) {
-        /* Write remaining raw bytes without transcoding */
-        fwrite(carry, 1, carryLen, stdout);
-    }
-
-    /* Final progress update */
-    if (showProgress && !silent && totalBytes > 0) {
-        DWORD elapsed = GetTickCount() - startTime;
-        if (elapsed == 0) elapsed = 1;
-        size_t speed = (size_t)((totalBytes * 1000ULL) / elapsed);
-        if (contentLength > 0) {
-            fwprintf(stderr, L"\r  100%% %10zu  %10zu  %8zu/s  %02d:%02d\n",
-                    totalBytes, contentLength, speed,
-                    (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
-        } else {
-            fwprintf(stderr, L"\r  %10zu bytes  %8zu/s  %02d:%02d\n",
-                    totalBytes, speed,
-                    (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
-        }
-        fflush(stderr);
-    }
-
-    if (outFile) {
-        fclose(outFile);
-
-        /* Set remote file time if -R specified */
-        if (remoteTime && pQueryInfo) {
-            wchar_t dateBuf[256] = {0};
-            DWORD dateLen = sizeof(dateBuf);
-            if (pQueryInfo(hReq, 9, dateBuf, &dateLen, NULL)) { /* HTTP_QUERY_DATE */
-                /* Parse HTTP date and set file time */
-                SYSTEMTIME st = {0};
-                wchar_t monthStr[16] = {0};
-                /* Simple HTTP date parsing: "Thu, 29 Oct 2026 21:30:37 GMT" */
-                if (swscanf_s(dateBuf, L"%*[^,], %d %15s %d %d:%d:%d",
-                              &st.wDay, monthStr, (unsigned)_countof(monthStr), &st.wYear,
-                              &st.wHour, &st.wMinute, &st.wSecond) >= 6) {
-                    /* Convert month name to number */
-                    const wchar_t *months[] = { L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
-                                                L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec" };
-                    for (int m = 0; m < 12; m++) {
-                        if (_wcsnicmp(monthStr, months[m], 3) == 0) {
-                            st.wMonth = (WORD)(m + 1);
-                            break;
-                        }
-                    }
-                    FILETIME ft;
-                    if (SystemTimeToFileTime(&st, &ft)) {
-                        HANDLE hFile = CreateFileW(outPath, FILE_WRITE_ATTRIBUTES, 0, NULL,
-                                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                        if (hFile != INVALID_HANDLE_VALUE) {
-                            SetFileTime(hFile, NULL, NULL, &ft);
-                            CloseHandle(hFile);
-                        }
-                    }
-                }
-            }
-        }
-
-    }
-
-    /* Save cookies to jar if -c specified */
-    if (cookieJar[0] && pQueryInfo) {
-        FILE *jarFile = NULL;
-        if (_wfopen_s(&jarFile, cookieJar, L"at, ccs=UTF-8") == 0 && jarFile) {
-            wchar_t cookieBuf[4096] = {0};
-            DWORD cookieLen = sizeof(cookieBuf);
-            if (pQueryInfo(hReq, 0x20000001, cookieBuf, &cookieLen, NULL)) { /* HTTP_QUERY_SET_COOKIE */
-                fputws(cookieBuf, jarFile);
-                fputwc(L'\n', jarFile);
-            }
-            fclose(jarFile);
-        }
-    }
-
-    /* Write-out format if -w specified */
-    if (writeOut[0]) {
-        DWORD elapsed = GetTickCount() - startTime;
-        if (elapsed == 0) elapsed = 1;
-        size_t speed = (size_t)((totalBytes * 1000ULL) / elapsed);
-
-        /* Simple variable substitution for common curl write-out variables */
-        wchar_t outBuf[4096] = {0};
-        const wchar_t *src = writeOut;
-        wchar_t *dst = outBuf;
-        while (*src && (dst - outBuf) < (ptrdiff_t)(_countof(outBuf) - 64)) {
-            if (*src == L'%' && *(src + 1) == L'{') {
-                const wchar_t *end = wcschr(src + 2, L'}');
-                if (end) {
-                    wchar_t var[64] = {0};
-                    wcsncpy_s(var, _countof(var), src + 2, (size_t)(end - src - 2));
-                    if (wcscmp(var, L"http_code") == 0) {
-                        wchar_t statusBuf[64] = {0};
-                        DWORD statusLen = sizeof(statusBuf);
-                        if (pQueryInfo && pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) {
-                            dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%s", statusBuf);
-                        }
-                    } else if (wcscmp(var, L"size_download") == 0) {
-                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%zu", totalBytes);
-                    } else if (wcscmp(var, L"speed_download") == 0) {
-                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%zu", speed);
-                    } else if (wcscmp(var, L"time_total") == 0) {
-                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%.3f", elapsed / 1000.0);
-                    } else if (wcscmp(var, L"url_effective") == 0) {
-                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%s", url);
-                    }
-                    src = end + 1;
-                    continue;
-                }
-            }
-            *dst++ = *src++;
-        }
-        *dst = L'\0';
-        wprintf(L"%s", outBuf);
-    }
-
-    pClose(hReq);
-    pClose(hConnect);
-    pClose(hSession);
-    FreeLibrary(hInet);
     return 0;
 }
 
@@ -22163,6 +20521,7 @@ void JobsCleanup(void) {
 int Builtin_Jobs(wchar_t *args) {
     (void)args;
     JobsUpdateStatus();
+    JobsLock();
     for (size_t i = 0; i < MAX_JOBS; i++) {
         if (g_Jobs[i].id != 0) {
             wchar_t marker = (g_Jobs[i].id == g_CurrentJobId) ? L'+' : L'-';
@@ -22181,6 +20540,7 @@ int Builtin_Jobs(wchar_t *args) {
             }
         }
     }
+    JobsUnlock();
     return 0;
 }
 
@@ -22208,13 +20568,16 @@ static int ParseJobSpec(wchar_t *args) {
 
 int Builtin_Fg(wchar_t *args) {
     JobsUpdateStatus();
+    JobsLock();
     int targetId = ParseJobSpec(args);
     if (targetId <= 0) {
+        JobsUnlock();
         wprintf(L"fg: no current job\n");
         return 1;
     }
     JobEntry *job = JobsFind(targetId);
     if (!job) {
+        JobsUnlock();
         wprintf(L"fg: %d: no such job\n", targetId);
         return 1;
     }
@@ -22227,6 +20590,7 @@ int Builtin_Fg(wchar_t *args) {
         int ec = job->exitCode;
         memset(job, 0, sizeof(JobEntry));
         if (g_JobCount > 0) g_JobCount--;
+        JobsUnlock();
         g_LastExitCode = ec;
         return ec;
     }
@@ -22240,46 +20604,58 @@ int Builtin_Fg(wchar_t *args) {
         job->status = JOB_RUNNING;
     }
 
-    /* Bring to foreground and wait */
+    /* Bring to foreground and wait (release lock while blocking) */
     g_Interrupted = FALSE;
     DWORD exitCode = 0;
-    HANDLE waitHandle = job->hProcess ? job->hProcess : job->hThread;
-    while (!g_Interrupted) {
+    HANDLE hProc = job->hProcess;
+    HANDLE hThr = job->hThread;
+    HANDLE waitHandle = hProc ? hProc : hThr;
+    JobsUnlock();
+
+    while (!g_Interrupted && waitHandle) {
         DWORD waitRes = WaitForSingleObject(waitHandle, 100);
         if (waitRes == WAIT_OBJECT_0) {
-            if (job->hProcess) GetExitCodeProcess(job->hProcess, &exitCode);
-            else if (job->hThread) GetExitCodeThread(job->hThread, &exitCode);
+            if (hProc) GetExitCodeProcess(hProc, &exitCode);
+            else if (hThr) GetExitCodeThread(hThr, &exitCode);
             break;
         }
     }
 
-    if (g_Interrupted) {
+    if (g_Interrupted && hProc) {
         /* Ctrl+C sends interrupt to process */
-        if (job->hProcess) TerminateProcess(job->hProcess, 1);
+        TerminateProcess(hProc, 1);
         exitCode = 1;
     }
 
-    if (job->hProcess) CloseHandle(job->hProcess);
-    if (job->hThread) CloseHandle(job->hThread);
-    job->hProcess = NULL;
-    job->hThread = NULL;
-    int retCode = (int)exitCode;
-    memset(job, 0, sizeof(JobEntry));
-    if (g_JobCount > 0) g_JobCount--;
+    JobsLock();
+    job = JobsFind(targetId);
+    if (job) {
+        if (job->hProcess) CloseHandle(job->hProcess);
+        if (job->hThread) CloseHandle(job->hThread);
+        job->hProcess = NULL;
+        job->hThread = NULL;
+        memset(job, 0, sizeof(JobEntry));
+        if (g_JobCount > 0) g_JobCount--;
+    }
+    JobsUnlock();
 
+    int retCode = (int)exitCode;
     g_LastExitCode = retCode;
     return retCode;
 }
 
 int Builtin_Suspend(wchar_t *args) {
     JobsUpdateStatus();
+    JobsLock();
     int targetId = ParseJobSpec(args);
     if (targetId <= 0) {
+        JobsUnlock();
         wprintf(L"suspend: no current job\n");
         return 1;
     }
     JobEntry *job = JobsFind(targetId);
     if (!job || job->status == JOB_DONE) {
+        JobsUnlock();
         wprintf(L"suspend: %d: no such active job\n", targetId);
         return 1;
     }
@@ -22288,23 +20664,28 @@ int Builtin_Suspend(wchar_t *args) {
     }
     job->status = JOB_STOPPED;
     wprintf(L"[%d]+ Stopped  %s\n", job->id, job->command);
+    JobsUnlock();
     return 0;
 }
 
 int Builtin_Bg(wchar_t *args) {
     JobsUpdateStatus();
+    JobsLock();
     int targetId = ParseJobSpec(args);
     if (targetId <= 0) {
+        JobsUnlock();
         wprintf(L"bg: no current job\n");
         return 1;
     }
     JobEntry *job = JobsFind(targetId);
     if (!job) {
+        JobsUnlock();
         wprintf(L"bg: %d: no such job\n", targetId);
         return 1;
     }
 
     if (job->status == JOB_DONE) {
+        JobsUnlock();
         wprintf(L"bg: job has already completed\n");
         return 1;
     }
@@ -22315,6 +20696,7 @@ int Builtin_Bg(wchar_t *args) {
     }
 
     wprintf(L"[%d]+ %s &\n", job->id, job->command);
+    JobsUnlock();
     return 0;
 }
 
@@ -22322,19 +20704,34 @@ int Builtin_Wait(wchar_t *args) {
     JobsUpdateStatus();
     if (!args || !*TrimWhitespace(args)) {
         /* Wait for all active background jobs */
-        for (size_t i = 0; i < MAX_JOBS; i++) {
-            if (g_Jobs[i].id != 0 && g_Jobs[i].status == JOB_RUNNING) {
-                HANDLE hWait = g_Jobs[i].hProcess ? g_Jobs[i].hProcess : g_Jobs[i].hThread;
-                if (hWait) {
-                    DWORD ec = 0;
-                    WaitForSingleObject(hWait, INFINITE);
-                    if (g_Jobs[i].hProcess) GetExitCodeProcess(g_Jobs[i].hProcess, &ec);
-                    else if (g_Jobs[i].hThread) GetExitCodeThread(g_Jobs[i].hThread, &ec);
-                    g_Jobs[i].status = JOB_DONE;
-                    g_Jobs[i].exitCode = (int)ec;
-                    g_LastExitCode = (int)ec;
+        while (1) {
+            HANDLE hWait = NULL;
+            bool isProc = false;
+            int waitId = 0;
+            JobsLock();
+            for (size_t i = 0; i < MAX_JOBS; i++) {
+                if (g_Jobs[i].id != 0 && g_Jobs[i].status == JOB_RUNNING) {
+                    hWait = g_Jobs[i].hProcess ? g_Jobs[i].hProcess : g_Jobs[i].hThread;
+                    isProc = (g_Jobs[i].hProcess != NULL);
+                    waitId = g_Jobs[i].id;
+                    break;
                 }
             }
+            JobsUnlock();
+            if (!hWait) break;
+
+            DWORD ec = 0;
+            WaitForSingleObject(hWait, INFINITE);
+            if (isProc) GetExitCodeProcess(hWait, &ec);
+            else GetExitCodeThread(hWait, &ec);
+            JobsLock();
+            JobEntry *j = JobsFind(waitId);
+            if (j) {
+                j->status = JOB_DONE;
+                j->exitCode = (int)ec;
+            }
+            JobsUnlock();
+            g_LastExitCode = (int)ec;
         }
         JobsNotifyDone();
         return g_LastExitCode;
@@ -22352,6 +20749,7 @@ int Builtin_Wait(wchar_t *args) {
             targetPid = (DWORD)_wtoll(token);
         }
 
+        JobsLock();
         JobEntry *job = NULL;
         if (targetId > 0) job = JobsFind(targetId);
         else if (targetPid > 0) job = JobsFindByPid(targetPid);
@@ -22359,19 +20757,30 @@ int Builtin_Wait(wchar_t *args) {
         if (job) {
             if (job->status == JOB_RUNNING) {
                 HANDLE hWait = job->hProcess ? job->hProcess : job->hThread;
+                bool isProc = (job->hProcess != NULL);
+                int jid = job->id;
+                JobsUnlock();
                 if (hWait) {
                     DWORD ec = 0;
                     WaitForSingleObject(hWait, INFINITE);
-                    if (job->hProcess) GetExitCodeProcess(job->hProcess, &ec);
-                    else if (job->hThread) GetExitCodeThread(job->hThread, &ec);
-                    job->status = JOB_DONE;
-                    job->exitCode = (int)ec;
+                    if (isProc) GetExitCodeProcess(hWait, &ec);
+                    else GetExitCodeThread(hWait, &ec);
+                    JobsLock();
+                    JobEntry *j2 = JobsFind(jid);
+                    if (j2) {
+                        j2->status = JOB_DONE;
+                        j2->exitCode = (int)ec;
+                    }
+                    JobsUnlock();
                     lastRet = (int)ec;
                 }
             } else {
                 lastRet = job->exitCode;
+                JobsUnlock();
             }
-        } else if (targetPid > 0) {
+        } else {
+            JobsUnlock();
+            if (targetPid > 0) {
             HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
             if (hProc) {
                 WaitForSingleObject(hProc, INFINITE);
@@ -22383,9 +20792,10 @@ int Builtin_Wait(wchar_t *args) {
                 wprintf(L"wait: pid %lu is not a child of this shell\n", targetPid);
                 lastRet = 127;
             }
-        } else {
-            wprintf(L"wait: %s: no such job\n", token);
-            lastRet = 127;
+            } else {
+                wprintf(L"wait: %s: no such job\n", token);
+                lastRet = 127;
+            }
         }
     }
     JobsNotifyDone();
@@ -22576,9 +20986,10 @@ int Builtin_Mem(wchar_t *args) {
 
     /* Process Telemetry */
     HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    HMODULE hPsapi = NULL;
     PFN_GetProcessMemoryInfo pGetMemInfo = (PFN_GetProcessMemoryInfo)GetProcAddress(hK32, "K32GetProcessMemoryInfo");
     if (!pGetMemInfo) {
-        HMODULE hPsapi = LoadLibraryW(L"psapi.dll");
+        hPsapi = LoadLibraryW(L"psapi.dll");
         if (hPsapi) pGetMemInfo = (PFN_GetProcessMemoryInfo)GetProcAddress(hPsapi, "GetProcessMemoryInfo");
     }
 
@@ -22599,6 +21010,8 @@ int Builtin_Mem(wchar_t *args) {
             wprintf(L"  Open Handles:    %lu\n\n", (unsigned long)handleCount);
         }
     }
+
+    if (hPsapi) FreeLibrary(hPsapi);
 
     return 0;
 }
@@ -22754,7 +21167,10 @@ int Builtin_Detach(wchar_t *args) {
         wchar_t resolvedPath[MAX_PATH_LEN] = {0};
         DWORD spRet = SearchPathW(NULL, firstTok, L".exe", _countof(resolvedPath), resolvedPath, NULL);
         if (spRet > 0 && spRet < _countof(resolvedPath)) {
-            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti);
+            if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti) < 0) {
+                wprintf(L"detach: command line too long.\n");
+                return 1;
+            }
             pCmd = safeCmd;
         }
     }
@@ -23001,7 +21417,11 @@ int Builtin_Debug(wchar_t *args) {
                 if (_wfopen_s(&f, targetFile, L"wb") == 0 && f) {
                     size_t written = fwrite(mem, 1, memSize, f);
                     fclose(f);
-                    wprintf(L"Writing %zu bytes to %s\n", written, targetFile);
+                    if (written != memSize) {
+                        wprintf(L"Error: short write (%zu of %zu bytes) to %s\n", written, memSize, targetFile);
+                    } else {
+                        wprintf(L"Writing %zu bytes to %s\n", written, targetFile);
+                    }
                 } else {
                     wprintf(L"Error: could not write to %s.\n", targetFile);
                 }
@@ -23109,6 +21529,2123 @@ int Builtin_Open(wchar_t *args) {
     return 0;
 }
 
+
+/* --- cmdc_http.c --- */
+
+
+typedef LPVOID (WINAPI *PFN_InternetOpenW)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+typedef LPVOID (WINAPI *PFN_InternetConnectW)(LPVOID, LPCWSTR, WORD, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR);
+typedef LPVOID (WINAPI *PFN_HttpOpenRequestW)(LPVOID, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD, DWORD_PTR);
+typedef BOOL   (WINAPI *PFN_HttpSendRequestW)(LPVOID, LPCWSTR, DWORD, LPVOID, DWORD);
+typedef BOOL   (WINAPI *PFN_HttpQueryInfoW)(LPVOID, DWORD, LPVOID, LPDWORD, LPDWORD);
+typedef BOOL   (WINAPI *PFN_InternetSetOptionW)(LPVOID, DWORD, LPVOID, DWORD);
+typedef BOOL   (WINAPI *PFN_InternetReadFile)(LPVOID, LPVOID, DWORD, LPDWORD);
+typedef BOOL   (WINAPI *PFN_InternetCloseHandle)(LPVOID);
+
+/* Rejects names that could escape the target directory or address a Windows device. */
+static bool IsSafeRemoteFileName(const wchar_t *name) {
+    if (name[0] == L'\0' || name[0] == L'.' || wcspbrk(name, L"/\\:")) {
+        return false;
+    }
+    wchar_t baseCheck[16] = {0};
+    size_t bi = 0;
+    while (name[bi] && name[bi] != L'.' && bi < 15) {
+        baseCheck[bi] = (wchar_t)towupper(name[bi]);
+        bi++;
+    }
+    static const wchar_t *reserved[] = { L"CON", L"PRN", L"AUX", L"NUL", L"COM1", L"COM2", L"COM3", L"COM4",
+                                         L"COM5", L"COM6", L"COM7", L"COM8", L"COM9", L"LPT1", L"LPT2",
+                                         L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9" };
+    for (size_t r = 0; r < _countof(reserved); r++) {
+        if (wcscmp(baseCheck, reserved[r]) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int Builtin_Http(wchar_t *args) {
+    wchar_t *cursor = args;
+    wchar_t token[MAX_CMD_LEN];
+    wchar_t url[2048] = {0};
+    wchar_t outPath[MAX_PATH_LEN] = {0};
+    wchar_t method[32] = L"GET";
+    wchar_t userAgent[256] = L"CommandCore-curl/1.0";
+    wchar_t customHeaders[4096] = {0};
+    wchar_t postDataW[MAX_CMD_LEN] = {0};
+    bool hasPostData = false;
+    bool headOnly = false;
+    bool includeHeaders = false;
+    bool silent = false;
+    bool insecure = false;
+    bool autoOutName = false;
+    bool methodExplicit = false;
+    bool verbose = false;
+    bool showProgress = false;
+    bool failOnError = false; /* -f: fail fast on HTTP errors */
+    bool showError = false;   /* -S: show error even in silent mode */
+    bool followRedirects = true; /* -L: follow redirects (default true for WinINet) */
+    bool remoteTime = false;  /* -R: set remote file time */
+    bool remoteHeaderName = false; /* -J: use header-provided filename */
+    long maxTime = 0;         /* -m: max transfer time in seconds */
+    long connectTimeout = 0;  /* --connect-timeout */
+    wchar_t cookieJar[MAX_PATH_LEN] = {0}; /* -c: save cookies */
+    wchar_t cookieData[4096] = {0};        /* -b: send cookies */
+    wchar_t dumpHeader[MAX_PATH_LEN] = {0}; /* -D: dump headers to file */
+    wchar_t referer[2048] = {0};           /* -e: referer URL */
+    wchar_t range[256] = {0};              /* -r: byte range */
+    wchar_t userPass[512] = {0};           /* -u: user:password */
+    wchar_t proxy[2048] = {0};             /* -x: proxy */
+    wchar_t proxyUser[512] = {0};          /* -U: proxy user:pass */
+    bool useGet = false;                   /* -G: put post data in URL */
+    bool appendMode = false;               /* -a: append to file */
+    wchar_t uploadFile[MAX_PATH_LEN] = {0}; /* -T: upload file */
+    bool listOnly = false;                 /* -l: list only (FTP) */
+    bool useAscii = false;                 /* -B: ASCII transfer */
+    wchar_t timeCond[256] = {0};           /* -z: time condition */
+    long speedLimit = 0;                   /* -Y: speed limit */
+    long speedTime = 0;                    /* -y: speed time */
+    bool noBuffer = false;                 /* -N: no buffering */
+    bool globOff = false;                  /* -g: disable globbing */
+    bool disableCurlrc = false;            /* -q: disable .curlrc */
+    bool junkSessionCookies = false;       /* -j: ignore session cookies */
+    bool createDirs = false;               /* --create-dirs */
+    bool compressed = false;               /* --compressed */
+    bool anyAuth = false;                  /* --anyauth */
+    bool basicAuth = false;                /* --basic */
+    bool digestAuth = false;               /* --digest */
+    bool ntlmAuth = false;                 /* --ntlm */
+    bool negotiateAuth = false;            /* --negotiate */
+    wchar_t caCert[MAX_PATH_LEN] = {0};    /* --cacert */
+    wchar_t caPath[MAX_PATH_LEN] = {0};    /* --capath */
+    wchar_t clientCert[MAX_PATH_LEN] = {0}; /* -E: client cert */
+    wchar_t certType[64] = {0};            /* --cert-type */
+    wchar_t ciphers[512] = {0};            /* --ciphers */
+    wchar_t curves[512] = {0};             /* --curves */
+    bool certStatus = false;               /* --cert-status */
+    bool falseStart = false;               /* --false-start */
+    bool tlsv1 = false, tlsv11 = false, tlsv12 = false, tlsv13 = false; /* TLS versions */
+    bool sslv2 = false, sslv3 = false;     /* SSL versions (insecure) */
+    wchar_t writeOut[1024] = {0};          /* -w: write-out format */
+    bool versionOnly = false;              /* -V: show version */
+    bool helpOnly = false;                 /* -h: show help */
+    wchar_t helpSubject[256] = {0};        /* -h subject */
+    bool manual = false;                   /* -M: manual */
+    bool netrc = false;                    /* -n: read .netrc */
+    bool proxyTunnel = false;              /* -p: proxy tunnel */
+    wchar_t quoteCmd[1024] = {0};          /* -Q: quote command */
+    wchar_t telnetOpt[512] = {0};          /* -t: telnet option */
+    bool parallel = false;                 /* -Z: parallel transfers */
+    long parallelMax = 0;                  /* --parallel-max */
+    bool happyEyeballs = false;            /* --happy-eyeballs-timeout-ms */
+    long happyEyeballsTimeout = 0;
+    wchar_t dnsInterface[256] = {0};       /* --dns-interface */
+    wchar_t dnsIpv4[64] = {0};             /* --dns-ipv4-addr */
+    wchar_t dnsIpv6[64] = {0};             /* --dns-ipv6-addr */
+    wchar_t dnsServers[512] = {0};         /* --dns-servers */
+    bool dohInsecure = false;              /* --doh-insecure */
+    wchar_t dohUrl[2048] = {0};            /* --doh-url */
+    bool disallowUsernameInUrl = false;    /* --disallow-username-in-url */
+    bool ftpSkipPasvIp = false;            /* --ftp-skip-pasv-ip */
+    bool ftpSslCcc = false;                /* --ftp-ssl-ccc */
+    wchar_t ftpSslCccMode[64] = {0};       /* --ftp-ssl-ccc-mode */
+    bool ftpSslControl = false;            /* --ftp-ssl-control */
+    wchar_t ftpAccount[256] = {0};         /* --ftp-account */
+    wchar_t ftpAlternativeToUser[256] = {0}; /* --ftp-alternative-to-user */
+    bool ftpCreateDirs = false;            /* --ftp-create-dirs */
+    wchar_t ftpMethod[64] = {0};           /* --ftp-method */
+    bool ftpPasv = false;                  /* --ftp-pasv */
+    wchar_t ftpPort[256] = {0};            /* -P: ftp port */
+    bool ftpPret = false;                  /* --ftp-pret */
+    wchar_t engine[256] = {0};             /* --engine */
+    wchar_t egdFile[MAX_PATH_LEN] = {0};   /* --egd-file */
+    wchar_t crlFile[MAX_PATH_LEN] = {0};   /* --crlfile */
+    bool crlf = false;                     /* --crlf */
+    wchar_t configFile[MAX_PATH_LEN] = {0}; /* -K: config file */
+    wchar_t connectTo[512] = {0};          /* --connect-to */
+    long continueAt = 0;                   /* -C: continue-at */
+    bool createFileMode = false;           /* --create-file-mode */
+    long createFileModeVal = 0;
+    wchar_t dataAscii[MAX_CMD_LEN] = {0};  /* --data-ascii */
+    wchar_t dataBinary[MAX_CMD_LEN] = {0}; /* --data-binary */
+    wchar_t dataUrlencode[MAX_CMD_LEN] = {0}; /* --data-urlencode */
+    wchar_t delegation[64] = {0};          /* --delegation */
+    bool disableEprt = false;              /* --disable-eprt */
+    bool disableEpsv = false;              /* --disable-epsv */
+    wchar_t etagCompare[MAX_PATH_LEN] = {0}; /* --etag-compare */
+    wchar_t etagSave[MAX_PATH_LEN] = {0};  /* --etag-save */
+    long expect100Timeout = 0;             /* --expect100-timeout */
+    bool failEarly = false;                /* --fail-early */
+    bool failWithBody = false;             /* --fail-with-body */
+    bool followSpec = false;               /* --follow */
+    wchar_t form[MAX_CMD_LEN] = {0};       /* -F: form data */
+    bool formEscape = false;               /* --form-escape */
+    wchar_t formString[MAX_CMD_LEN] = {0}; /* --form-string */
+    wchar_t haproxyClientip[64] = {0};     /* --haproxy-clientip */
+    bool haproxyProtocol = false;          /* --haproxy-protocol */
+    wchar_t hostpubmd5[64] = {0};          /* --hostpubmd5 */
+    wchar_t interface[256] = {0};          /* --interface */
+    bool ipv4 = false, ipv6 = false;       /* -4, -6 */
+    bool keepalive = false;                /* --keepalive */
+    long keepaliveTime = 0;                /* --keepalive-time */
+    wchar_t key[MAX_PATH_LEN] = {0};       /* --key */
+    wchar_t keyType[64] = {0};             /* --key-type */
+    bool krb4 = false;                     /* --krb4 */
+    wchar_t krb4Level[64] = {0};
+    bool libcurl = false;                  /* --libcurl */
+    wchar_t libcurlFile[MAX_PATH_LEN] = {0};
+    bool limitRate = false;                /* --limit-rate */
+    long limitRateVal = 0;
+    wchar_t localPort[64] = {0};           /* --local-port */
+    bool locationTrusted = false;          /* --location-trusted */
+    long maxFilesize = 0;                  /* --max-filesize */
+    long maxRedirs = 0;                    /* --max-redirs */
+    wchar_t metalink[MAX_PATH_LEN] = {0};  /* --metalink */
+    bool negotiate = false;                /* --negotiate */
+    bool netrcOptional = false;            /* --netrc-optional */
+    wchar_t netrcFile[MAX_PATH_LEN] = {0}; /* --netrc-file */
+    bool next = false;                     /* --next */
+    bool noAlpn = false;                   /* --no-alpn */
+    bool noKeepalive = false;              /* --no-keepalive */
+    bool noNpn = false;                    /* --no-npn */
+    bool noSessionid = false;              /* --no-sessionid */
+    bool noproxy = false;                  /* --noproxy */
+    wchar_t noproxyList[1024] = {0};
+    bool oauth2Bearer = false;             /* --oauth2-bearer */
+    wchar_t oauth2Token[512] = {0};
+    wchar_t outputDir[MAX_PATH_LEN] = {0}; /* --output-dir */
+    bool pathAsIs = false;                 /* --path-as-is */
+    bool pinnedpubkey = false;             /* --pinnedpubkey */
+    wchar_t pinnedpubkeyList[512] = {0};
+    bool post301 = false, post302 = false, post303 = false; /* --post301/2/3 */
+    bool preproxy = false;                 /* --preproxy */
+    wchar_t preproxyUrl[2048] = {0};
+    bool progressBar = false;              /* -#: progress bar */
+    bool proto = false;                    /* --proto */
+    wchar_t protoList[512] = {0};
+    bool protoDefault = false;             /* --proto-default */
+    wchar_t protoDefaultList[512] = {0};
+    bool protoRedir = false;               /* --proto-redir */
+    wchar_t protoRedirList[512] = {0};
+    bool proxyAnyauth = false;             /* --proxy-anyauth */
+    bool proxyBasic = false;               /* --proxy-basic */
+    bool proxyDigest = false;              /* --proxy-digest */
+    bool proxyNegotiate = false;           /* --proxy-negotiate */
+    bool proxyNtlm = false;                /* --proxy-ntlm */
+    wchar_t proxyCacert[MAX_PATH_LEN] = {0}; /* --proxy-cacert */
+    wchar_t proxyCapath[MAX_PATH_LEN] = {0}; /* --proxy-capath */
+    wchar_t proxyCert[MAX_PATH_LEN] = {0}; /* --proxy-cert */
+    wchar_t proxyCertType[64] = {0};       /* --proxy-cert-type */
+    wchar_t proxyCiphers[512] = {0};       /* --proxy-ciphers */
+    wchar_t proxyCrlfile[MAX_PATH_LEN] = {0}; /* --proxy-crlfile */
+    bool proxyInsecure = false;            /* --proxy-insecure */
+    wchar_t proxyKey[MAX_PATH_LEN] = {0};  /* --proxy-key */
+    wchar_t proxyKeyType[64] = {0};        /* --proxy-key-type */
+    wchar_t proxyPass[512] = {0};          /* --proxy-pass */
+    wchar_t proxyPinnedpubkey[512] = {0};  /* --proxy-pinnedpubkey */
+    wchar_t proxyServiceName[256] = {0};   /* --proxy-service-name */
+    bool proxySslAllowBeast = false;       /* --proxy-ssl-allow-beast */
+    bool proxySslAutoClientCert = false;   /* --proxy-ssl-auto-client-cert */
+    wchar_t proxyTls13Ciphers[512] = {0};  /* --proxy-tls13-ciphers */
+    wchar_t proxyTlsauthtype[64] = {0};    /* --proxy-tlsauthtype */
+    wchar_t proxyTlspassword[512] = {0};   /* --proxy-tlspassword */
+    wchar_t proxyTlsuser[256] = {0};       /* --proxy-tlsuser */
+    bool proxyTlsv1 = false;               /* --proxy-tlsv1 */
+    bool proxyTlsv11 = false;              /* --proxy-tlsv1.1 */
+    bool proxyTlsv12 = false;              /* --proxy-tlsv1.2 */
+    bool proxyTlsv13 = false;              /* --proxy-tlsv1.3 */
+    wchar_t proxyUserPwd[512] = {0};       /* --proxy-user */
+    bool proxy1 = false;                   /* --proxy1.0 */
+    wchar_t proxy1Url[2048] = {0};
+    bool randomFile = false;               /* --random-file */
+    wchar_t randomFilePath[MAX_PATH_LEN] = {0};
+    bool raw = false;                      /* --raw */
+    bool remoteNameAll = false;            /* --remote-name-all */
+    bool requestTarget = false;            /* --request-target */
+    wchar_t requestTargetPath[2048] = {0};
+    bool resolve = false;                  /* --resolve */
+    wchar_t resolveList[1024] = {0};
+    bool retry = false;                    /* --retry */
+    long retryCount = 0;
+    long retryDelay = 0;                   /* --retry-delay */
+    long retryMaxTime = 0;                 /* --retry-max-time */
+    bool saslAuthzid = false;              /* --sasl-authzid */
+    wchar_t saslAuthzidVal[256] = {0};
+    bool saslIr = false;                   /* --sasl-ir */
+    bool serviceName = false;              /* --service-name */
+    wchar_t serviceNameVal[256] = {0};
+    bool socks4 = false, socks4a = false, socks5 = false, socks5Hostname = false; /* SOCKS */
+    wchar_t socksProxy[2048] = {0};
+    bool socks5Basic = false;              /* --socks5-basic */
+    bool socks5Gssapi = false;             /* --socks5-gssapi */
+    wchar_t socks5GssapiNec[64] = {0};     /* --socks5-gssapi-nec */
+    wchar_t socks5GssapiService[256] = {0}; /* --socks5-gssapi-service */
+    bool ssl = false;                      /* --ssl */
+    bool sslAllowBeast = false;            /* --ssl-allow-beast */
+    bool sslAutoClientCert = false;        /* --ssl-auto-client-cert */
+    bool sslNoRevoke = false;              /* --ssl-no-revoke */
+    bool sslRevokeBestEffort = false;      /* --ssl-revoke-best-effort */
+    bool sslv2_ = false, sslv3_ = false;   /* --sslv2, --sslv3 */
+    bool stderrRedirect = false;             /* --stderr */
+    wchar_t stderrFile[MAX_PATH_LEN] = {0};
+    bool styledOutput = false;             /* --styled-output */
+    bool suppressConnectHeaders = false;   /* --suppress-connect-headers */
+    bool tcpFastopen = false;              /* --tcp-fastopen */
+    bool tcpNodelay = false;               /* --tcp-nodelay */
+    bool telnet = false;                   /* --telnet */
+    wchar_t telnetOptions[512] = {0};
+    bool tftpBlksize = false;              /* --tftp-blksize */
+    long tftpBlksizeVal = 0;
+    bool tftpNoOptions = false;            /* --tftp-no-options */
+    bool timeCond_ = false;                /* --time-cond */
+    wchar_t timeCondVal[256] = {0};
+    bool tlsMax = false;                   /* --tls-max */
+    wchar_t tlsMaxVersion[64] = {0};
+    bool tls13Ciphers = false;             /* --tls13-ciphers */
+    wchar_t tls13CiphersList[512] = {0};
+    bool tlsauthtype = false;              /* --tlsauthtype */
+    wchar_t tlsauthtypeVal[64] = {0};
+    bool tlspassword = false;              /* --tlspassword */
+    wchar_t tlspasswordVal[512] = {0};
+    bool tlsuser = false;                  /* --tlsuser */
+    wchar_t tlsuserVal[256] = {0};
+    bool tlsv1_ = false, tlsv11_ = false, tlsv12_ = false, tlsv13_ = false; /* TLS */
+    bool trEncoding = false;               /* --tr-encoding */
+    bool trace = false;                    /* --trace */
+    wchar_t traceFile[MAX_PATH_LEN] = {0};
+    bool traceAscii = false;               /* --trace-ascii */
+    wchar_t traceAsciiFile[MAX_PATH_LEN] = {0};
+    bool traceTime = false;                /* --trace-time */
+    bool unixSocket = false;               /* --unix-socket */
+    wchar_t unixSocketPath[MAX_PATH_LEN] = {0};
+    bool upload = false;                   /* --upload */
+    wchar_t uploadFlags[256] = {0};
+    bool urlFlag = false;                    /* --url */
+    wchar_t urlVal[2048] = {0};
+    bool useAscii_ = false;                  /* --use-ascii */
+    bool userFlag = false;                   /* --user */
+    wchar_t userVal[512] = {0};
+    bool userAgentFlag = false;              /* --user-agent */
+    wchar_t userAgentVal[512] = {0};
+    bool verbose_ = false;                   /* --verbose */
+    bool version = false;                    /* --version */
+    bool writeOut_ = false;                  /* --write-out */
+    wchar_t writeOutVal[1024] = {0};
+    bool xattr = false;                      /* --xattr */
+    bool xml = false;                        /* --xml */
+
+    /* Suppress unused variable warnings for parsed-but-not-yet-implemented options */
+    (void)anyAuth; (void)basicAuth; (void)certStatus; (void)continueAt; (void)createFileMode;
+    (void)createFileModeVal; (void)crlf; (void)digestAuth; (void)disableCurlrc; (void)disableEprt;
+    (void)disableEpsv; (void)disallowUsernameInUrl; (void)dohInsecure; (void)expect100Timeout;
+    (void)failEarly; (void)failWithBody; (void)falseStart; (void)followRedirects; (void)followSpec;
+    (void)formEscape; (void)ftpCreateDirs; (void)ftpPasv; (void)ftpPret; (void)ftpSkipPasvIp;
+    (void)ftpSslCcc; (void)ftpSslControl; (void)globOff; (void)happyEyeballs; (void)happyEyeballsTimeout;
+    (void)haproxyProtocol; (void)helpOnly; (void)ipv4; (void)ipv6; (void)junkSessionCookies;
+    (void)keepalive; (void)keepaliveTime; (void)krb4; (void)libcurl; (void)limitRate;
+    (void)limitRateVal; (void)listOnly; (void)locationTrusted; (void)manual; (void)maxFilesize;
+    (void)maxRedirs; (void)negotiate; (void)negotiateAuth; (void)netrc; (void)netrcOptional;
+    (void)next; (void)noAlpn; (void)noBuffer; (void)noKeepalive; (void)noNpn; (void)noproxy;
+    (void)noSessionid; (void)ntlmAuth; (void)oauth2Bearer; (void)parallel; (void)parallelMax;
+    (void)pathAsIs; (void)pinnedpubkey; (void)post301; (void)post302; (void)post303;
+    (void)preproxy; (void)progressBar; (void)proto; (void)protoDefault; (void)protoRedir;
+    (void)proxy1; (void)proxyAnyauth; (void)proxyBasic; (void)proxyDigest; (void)proxyInsecure;
+    (void)proxyNegotiate; (void)proxyNtlm; (void)proxySslAllowBeast; (void)proxySslAutoClientCert;
+    (void)proxyTlsv1; (void)proxyTlsv11; (void)proxyTlsv12; (void)proxyTlsv13; (void)proxyTunnel;
+    (void)randomFile; (void)raw; (void)remoteNameAll; (void)requestTarget; (void)resolve;
+    (void)retry; (void)retryCount; (void)retryDelay; (void)retryMaxTime; (void)saslAuthzid;
+    (void)saslIr; (void)serviceName; (void)socks4; (void)socks4a; (void)socks5; (void)socks5Basic;
+    (void)socks5Gssapi; (void)socks5Hostname; (void)speedLimit; (void)speedTime; (void)ssl;
+    (void)sslAllowBeast; (void)sslAutoClientCert; (void)sslNoRevoke; (void)sslRevokeBestEffort;
+    (void)sslv2; (void)sslv2_; (void)sslv3; (void)sslv3_; (void)stderrRedirect; (void)styledOutput;
+    (void)suppressConnectHeaders; (void)tcpFastopen; (void)tcpNodelay; (void)telnet; (void)tftpBlksize;
+    (void)tftpBlksizeVal; (void)tftpNoOptions; (void)timeCond_; (void)tls13Ciphers; (void)tlsauthtype;
+    (void)tlsMax; (void)tlspassword; (void)tlsuser; (void)tlsv1; (void)tlsv1_; (void)tlsv11;
+    (void)tlsv11_; (void)tlsv12; (void)tlsv12_; (void)tlsv13; (void)tlsv13_; (void)trace;
+    (void)traceAscii; (void)traceTime; (void)trEncoding; (void)unixSocket; (void)upload;
+    (void)urlFlag; (void)useAscii; (void)useAscii_; (void)useGet; (void)userFlag; (void)verbose_;
+    (void)version; (void)versionOnly; (void)writeOut_; (void)xattr; (void)xml;
+
+    while (ReadTokenEx(&cursor, token, _countof(token), true)) {
+        if (wcscmp(token, L"-o") == 0 || wcscmp(token, L"--output") == 0) {
+            if (!ReadTokenEx(&cursor, outPath, _countof(outPath), true)) {
+                wprintf(L"Error: -o requires an output filename.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-O") == 0 || wcscmp(token, L"--remote-name") == 0) {
+            autoOutName = true;
+        } else if (wcscmp(token, L"-X") == 0 || wcscmp(token, L"--request") == 0) {
+            if (!ReadTokenEx(&cursor, method, _countof(method), true)) {
+                wprintf(L"Error: -X requires an HTTP method.\n");
+                return 1;
+            }
+            /* WinINet requires uppercase HTTP verbs */
+            for (wchar_t *m = method; *m; m++) *m = (wchar_t)towupper(*m);
+            methodExplicit = true;
+        } else if (wcscmp(token, L"-d") == 0 || wcscmp(token, L"--data") == 0 || wcscmp(token, L"--data-raw") == 0) {
+            if (!ReadTokenEx(&cursor, postDataW, _countof(postDataW), true)) {
+                wprintf(L"Error: -d requires request body data.\n");
+                return 1;
+            }
+            hasPostData = true;
+            if (!methodExplicit) wcscpy_s(method, _countof(method), L"POST");
+        } else if (wcscmp(token, L"-H") == 0 || wcscmp(token, L"--header") == 0) {
+            wchar_t hdr[1024];
+            if (!ReadTokenEx(&cursor, hdr, _countof(hdr), true)) {
+                wprintf(L"Error: -H requires a header string.\n");
+                return 1;
+            }
+            if (wcslen(customHeaders) + wcslen(hdr) + 3 < _countof(customHeaders)) {
+                wcscat_s(customHeaders, _countof(customHeaders), hdr);
+                wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
+            }
+        } else if (wcscmp(token, L"-I") == 0 || wcscmp(token, L"--head") == 0) {
+            headOnly = true;
+            includeHeaders = true;
+            if (!methodExplicit) wcscpy_s(method, _countof(method), L"HEAD");
+        } else if (wcscmp(token, L"-i") == 0 || wcscmp(token, L"--include") == 0) {
+            includeHeaders = true;
+        } else if (wcscmp(token, L"-s") == 0 || wcscmp(token, L"--silent") == 0 || wcscmp(token, L"-sS") == 0) {
+            silent = true;
+            showProgress = false;
+        } else if (wcscmp(token, L"-v") == 0 || wcscmp(token, L"--verbose") == 0) {
+            verbose = true;
+        } else if (wcscmp(token, L"--no-progress") == 0) {
+            showProgress = false;
+            showProgress = false;
+        } else if (wcscmp(token, L"-k") == 0 || wcscmp(token, L"--insecure") == 0) {
+            insecure = true;
+        } else if (wcscmp(token, L"-L") == 0 || wcscmp(token, L"--location") == 0) {
+            followRedirects = true;
+            /* WinINet only follows redirects within the same protocol scheme.
+               For HTTP->HTTPS or HTTPS->HTTP, we must handle manually. */
+        } else if (wcscmp(token, L"-f") == 0 || wcscmp(token, L"--fail") == 0) {
+            failOnError = true;
+        } else if (wcscmp(token, L"-S") == 0 || wcscmp(token, L"--show-error") == 0) {
+            showError = true;
+        } else if (wcscmp(token, L"-R") == 0 || wcscmp(token, L"--remote-time") == 0) {
+            remoteTime = true;
+        } else if (wcscmp(token, L"-J") == 0 || wcscmp(token, L"--remote-header-name") == 0) {
+            remoteHeaderName = true;
+        } else if (wcscmp(token, L"-m") == 0 || wcscmp(token, L"--max-time") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: -m requires a timeout in seconds.\n");
+                return 1;
+            }
+            maxTime = _wtol(token);
+        } else if (wcscmp(token, L"--connect-timeout") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --connect-timeout requires a timeout in seconds.\n");
+                return 1;
+            }
+            connectTimeout = _wtol(token);
+        } else if (wcscmp(token, L"-c") == 0 || wcscmp(token, L"--cookie-jar") == 0) {
+            if (!ReadTokenEx(&cursor, cookieJar, _countof(cookieJar), true)) {
+                wprintf(L"Error: -c requires a cookie jar filename.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-b") == 0 || wcscmp(token, L"--cookie") == 0) {
+            if (!ReadTokenEx(&cursor, cookieData, _countof(cookieData), true)) {
+                wprintf(L"Error: -b requires cookie data or filename.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-D") == 0 || wcscmp(token, L"--dump-header") == 0) {
+            if (!ReadTokenEx(&cursor, dumpHeader, _countof(dumpHeader), true)) {
+                wprintf(L"Error: -D requires a header dump filename.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-e") == 0 || wcscmp(token, L"--referer") == 0) {
+            if (!ReadTokenEx(&cursor, referer, _countof(referer), true)) {
+                wprintf(L"Error: -e requires a referer URL.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-C") == 0 || wcscmp(token, L"--continue-at") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: -C requires offset or '-' for auto resume.\n");
+                return 1;
+            }
+            if (wcscmp(token, L"-") == 0) {
+                continueAt = -1;
+            } else {
+                continueAt = _wtoi64(token);
+            }
+        } else if (wcscmp(token, L"-r") == 0 || wcscmp(token, L"--range") == 0) {
+            if (!ReadTokenEx(&cursor, range, _countof(range), true)) {
+                wprintf(L"Error: -r requires a byte range (e.g. 0-1023).\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-u") == 0 || wcscmp(token, L"--user") == 0) {
+            if (!ReadTokenEx(&cursor, userPass, _countof(userPass), true)) {
+                wprintf(L"Error: -u requires user:password.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-x") == 0 || wcscmp(token, L"--proxy") == 0) {
+            if (!ReadTokenEx(&cursor, proxy, _countof(proxy), true)) {
+                wprintf(L"Error: -x requires a proxy URL.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-U") == 0 || wcscmp(token, L"--proxy-user") == 0) {
+            if (!ReadTokenEx(&cursor, proxyUser, _countof(proxyUser), true)) {
+                wprintf(L"Error: -U requires proxy user:password.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-G") == 0 || wcscmp(token, L"--get") == 0) {
+            useGet = true;
+        } else if (wcscmp(token, L"-a") == 0 || wcscmp(token, L"--append") == 0) {
+            appendMode = true;
+        } else if (wcscmp(token, L"-T") == 0 || wcscmp(token, L"--upload-file") == 0) {
+            if (!ReadTokenEx(&cursor, uploadFile, _countof(uploadFile), true)) {
+                wprintf(L"Error: -T requires an upload filename.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-l") == 0 || wcscmp(token, L"--list-only") == 0) {
+            listOnly = true;
+        } else if (wcscmp(token, L"-B") == 0 || wcscmp(token, L"--use-ascii") == 0) {
+            useAscii = true;
+        } else if (wcscmp(token, L"-z") == 0 || wcscmp(token, L"--time-cond") == 0) {
+            if (!ReadTokenEx(&cursor, timeCond, _countof(timeCond), true)) {
+                wprintf(L"Error: -z requires a time condition.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-Y") == 0 || wcscmp(token, L"--speed-limit") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: -Y requires a speed limit.\n");
+                return 1;
+            }
+            speedLimit = _wtol(token);
+        } else if (wcscmp(token, L"-y") == 0 || wcscmp(token, L"--speed-time") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: -y requires a speed time.\n");
+                return 1;
+            }
+            speedTime = _wtol(token);
+        } else if (wcscmp(token, L"-N") == 0 || wcscmp(token, L"--no-buffer") == 0) {
+            noBuffer = true;
+        } else if (wcscmp(token, L"-g") == 0 || wcscmp(token, L"--globoff") == 0) {
+            globOff = true;
+        } else if (wcscmp(token, L"-q") == 0 || wcscmp(token, L"--disable") == 0) {
+            disableCurlrc = true;
+        } else if (wcscmp(token, L"-j") == 0 || wcscmp(token, L"--junk-session-cookies") == 0) {
+            junkSessionCookies = true;
+        } else if (wcscmp(token, L"--create-dirs") == 0) {
+            createDirs = true;
+        } else if (wcscmp(token, L"--compressed") == 0) {
+            compressed = true;
+        } else if (wcscmp(token, L"--anyauth") == 0) {
+            anyAuth = true;
+        } else if (wcscmp(token, L"--basic") == 0) {
+            basicAuth = true;
+        } else if (wcscmp(token, L"--digest") == 0) {
+            digestAuth = true;
+        } else if (wcscmp(token, L"--ntlm") == 0) {
+            ntlmAuth = true;
+        } else if (wcscmp(token, L"--negotiate") == 0) {
+            negotiateAuth = true;
+        } else if (wcscmp(token, L"--cacert") == 0) {
+            if (!ReadTokenEx(&cursor, caCert, _countof(caCert), true)) {
+                wprintf(L"Error: --cacert requires a CA certificate file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--capath") == 0) {
+            if (!ReadTokenEx(&cursor, caPath, _countof(caPath), true)) {
+                wprintf(L"Error: --capath requires a CA directory.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-E") == 0 || wcscmp(token, L"--cert") == 0) {
+            if (!ReadTokenEx(&cursor, clientCert, _countof(clientCert), true)) {
+                wprintf(L"Error: -E requires a client certificate file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--cert-type") == 0) {
+            if (!ReadTokenEx(&cursor, certType, _countof(certType), true)) {
+                wprintf(L"Error: --cert-type requires a certificate type.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ciphers") == 0) {
+            if (!ReadTokenEx(&cursor, ciphers, _countof(ciphers), true)) {
+                wprintf(L"Error: --ciphers requires a cipher list.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--curves") == 0) {
+            if (!ReadTokenEx(&cursor, curves, _countof(curves), true)) {
+                wprintf(L"Error: --curves requires a curve list.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--cert-status") == 0) {
+            certStatus = true;
+        } else if (wcscmp(token, L"--false-start") == 0) {
+            falseStart = true;
+        } else if (wcscmp(token, L"--tlsv1") == 0) {
+            tlsv1 = true;
+        } else if (wcscmp(token, L"--tlsv1.1") == 0) {
+            tlsv11 = true;
+        } else if (wcscmp(token, L"--tlsv1.2") == 0) {
+            tlsv12 = true;
+        } else if (wcscmp(token, L"--tlsv1.3") == 0) {
+            tlsv13 = true;
+        } else if (wcscmp(token, L"--sslv2") == 0) {
+            sslv2 = true;
+        } else if (wcscmp(token, L"--sslv3") == 0) {
+            sslv3 = true;
+        } else if (wcscmp(token, L"-w") == 0 || wcscmp(token, L"--write-out") == 0) {
+            if (!ReadTokenEx(&cursor, writeOut, _countof(writeOut), true)) {
+                wprintf(L"Error: -w requires a write-out format.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-V") == 0 || wcscmp(token, L"--version") == 0) {
+            versionOnly = true;
+        } else if (wcscmp(token, L"-h") == 0) {
+            helpOnly = true;
+            helpSubject[0] = L'\0';
+        } else if (wcscmp(token, L"--help") == 0) {
+            helpOnly = true;
+            helpSubject[0] = L'\0';
+            wchar_t *peek = cursor;
+            wchar_t subj[256];
+            if (ReadTokenEx(&peek, subj, _countof(subj), true) && subj[0] != L'-') {
+                ReadTokenEx(&cursor, helpSubject, _countof(helpSubject), true);
+            }
+        } else if (wcscmp(token, L"-M") == 0 || wcscmp(token, L"--manual") == 0) {
+            manual = true;
+        } else if (wcscmp(token, L"-n") == 0 || wcscmp(token, L"--netrc") == 0) {
+            netrc = true;
+        } else if (wcscmp(token, L"-p") == 0 || wcscmp(token, L"--proxytunnel") == 0) {
+            proxyTunnel = true;
+        } else if (wcscmp(token, L"-Q") == 0 || wcscmp(token, L"--quote") == 0) {
+            if (!ReadTokenEx(&cursor, quoteCmd, _countof(quoteCmd), true)) {
+                wprintf(L"Error: -Q requires a quote command.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-t") == 0 || wcscmp(token, L"--telnet-option") == 0) {
+            if (!ReadTokenEx(&cursor, telnetOpt, _countof(telnetOpt), true)) {
+                wprintf(L"Error: -t requires a telnet option.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-Z") == 0 || wcscmp(token, L"--parallel") == 0) {
+            parallel = true;
+        } else if (wcscmp(token, L"--parallel-max") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --parallel-max requires a number.\n");
+                return 1;
+            }
+            parallelMax = _wtol(token);
+        } else if (wcscmp(token, L"--happy-eyeballs-timeout-ms") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --happy-eyeballs-timeout-ms requires a timeout.\n");
+                return 1;
+            }
+            happyEyeballsTimeout = _wtol(token);
+            happyEyeballs = true;
+        } else if (wcscmp(token, L"--dns-interface") == 0) {
+            if (!ReadTokenEx(&cursor, dnsInterface, _countof(dnsInterface), true)) {
+                wprintf(L"Error: --dns-interface requires an interface.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--dns-ipv4-addr") == 0) {
+            if (!ReadTokenEx(&cursor, dnsIpv4, _countof(dnsIpv4), true)) {
+                wprintf(L"Error: --dns-ipv4-addr requires an IPv4 address.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--dns-ipv6-addr") == 0) {
+            if (!ReadTokenEx(&cursor, dnsIpv6, _countof(dnsIpv6), true)) {
+                wprintf(L"Error: --dns-ipv6-addr requires an IPv6 address.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--dns-servers") == 0) {
+            if (!ReadTokenEx(&cursor, dnsServers, _countof(dnsServers), true)) {
+                wprintf(L"Error: --dns-servers requires DNS server addresses.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--doh-insecure") == 0) {
+            dohInsecure = true;
+        } else if (wcscmp(token, L"--doh-url") == 0) {
+            if (!ReadTokenEx(&cursor, dohUrl, _countof(dohUrl), true)) {
+                wprintf(L"Error: --doh-url requires a DoH URL.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--disallow-username-in-url") == 0) {
+            disallowUsernameInUrl = true;
+        } else if (wcscmp(token, L"--ftp-skip-pasv-ip") == 0) {
+            ftpSkipPasvIp = true;
+        } else if (wcscmp(token, L"--ftp-ssl-ccc") == 0) {
+            ftpSslCcc = true;
+        } else if (wcscmp(token, L"--ftp-ssl-ccc-mode") == 0) {
+            if (!ReadTokenEx(&cursor, ftpSslCccMode, _countof(ftpSslCccMode), true)) {
+                wprintf(L"Error: --ftp-ssl-ccc-mode requires a mode.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ftp-ssl-control") == 0) {
+            ftpSslControl = true;
+        } else if (wcscmp(token, L"--ftp-account") == 0) {
+            if (!ReadTokenEx(&cursor, ftpAccount, _countof(ftpAccount), true)) {
+                wprintf(L"Error: --ftp-account requires an account.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ftp-alternative-to-user") == 0) {
+            if (!ReadTokenEx(&cursor, ftpAlternativeToUser, _countof(ftpAlternativeToUser), true)) {
+                wprintf(L"Error: --ftp-alternative-to-user requires a command.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ftp-create-dirs") == 0) {
+            ftpCreateDirs = true;
+        } else if (wcscmp(token, L"--ftp-method") == 0) {
+            if (!ReadTokenEx(&cursor, ftpMethod, _countof(ftpMethod), true)) {
+                wprintf(L"Error: --ftp-method requires a method.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ftp-pasv") == 0) {
+            ftpPasv = true;
+        } else if (wcscmp(token, L"-P") == 0 || wcscmp(token, L"--ftp-port") == 0) {
+            if (!ReadTokenEx(&cursor, ftpPort, _countof(ftpPort), true)) {
+                wprintf(L"Error: -P requires an FTP port address.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ftp-pret") == 0) {
+            ftpPret = true;
+        } else if (wcscmp(token, L"--engine") == 0) {
+            if (!ReadTokenEx(&cursor, engine, _countof(engine), true)) {
+                wprintf(L"Error: --engine requires a crypto engine.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--egd-file") == 0) {
+            if (!ReadTokenEx(&cursor, egdFile, _countof(egdFile), true)) {
+                wprintf(L"Error: --egd-file requires an EGD socket path.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--crlfile") == 0) {
+            if (!ReadTokenEx(&cursor, crlFile, _countof(crlFile), true)) {
+                wprintf(L"Error: --crlfile requires a CRL file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--crlf") == 0) {
+            crlf = true;
+        } else if (wcscmp(token, L"-K") == 0 || wcscmp(token, L"--config") == 0) {
+            if (!ReadTokenEx(&cursor, configFile, _countof(configFile), true)) {
+                wprintf(L"Error: -K requires a config file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--connect-to") == 0) {
+            if (!ReadTokenEx(&cursor, connectTo, _countof(connectTo), true)) {
+                wprintf(L"Error: --connect-to requires a host mapping.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-C") == 0 || wcscmp(token, L"--continue-at") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: -C requires an offset.\n");
+                return 1;
+            }
+            continueAt = _wtol(token);
+        } else if (wcscmp(token, L"--create-file-mode") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --create-file-mode requires a mode.\n");
+                return 1;
+            }
+            createFileModeVal = _wtol(token);
+            createFileMode = true;
+        } else if (wcscmp(token, L"--data-ascii") == 0) {
+            if (!ReadTokenEx(&cursor, dataAscii, _countof(dataAscii), true)) {
+                wprintf(L"Error: --data-ascii requires data.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--data-binary") == 0) {
+            if (!ReadTokenEx(&cursor, dataBinary, _countof(dataBinary), true)) {
+                wprintf(L"Error: --data-binary requires data.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--data-urlencode") == 0) {
+            if (!ReadTokenEx(&cursor, dataUrlencode, _countof(dataUrlencode), true)) {
+                wprintf(L"Error: --data-urlencode requires data.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--delegation") == 0) {
+            if (!ReadTokenEx(&cursor, delegation, _countof(delegation), true)) {
+                wprintf(L"Error: --delegation requires a level.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--disable-eprt") == 0) {
+            disableEprt = true;
+        } else if (wcscmp(token, L"--disable-epsv") == 0) {
+            disableEpsv = true;
+        } else if (wcscmp(token, L"--etag-compare") == 0) {
+            if (!ReadTokenEx(&cursor, etagCompare, _countof(etagCompare), true)) {
+                wprintf(L"Error: --etag-compare requires a file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--etag-save") == 0) {
+            if (!ReadTokenEx(&cursor, etagSave, _countof(etagSave), true)) {
+                wprintf(L"Error: --etag-save requires a file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--expect100-timeout") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --expect100-timeout requires a timeout.\n");
+                return 1;
+            }
+            expect100Timeout = _wtol(token);
+        } else if (wcscmp(token, L"--fail-early") == 0) {
+            failEarly = true;
+        } else if (wcscmp(token, L"--fail-with-body") == 0) {
+            failWithBody = true;
+        } else if (wcscmp(token, L"--follow") == 0) {
+            followSpec = true;
+        } else if (wcscmp(token, L"-F") == 0 || wcscmp(token, L"--form") == 0) {
+            if (!ReadTokenEx(&cursor, form, _countof(form), true)) {
+                wprintf(L"Error: -F requires form data.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--form-escape") == 0) {
+            formEscape = true;
+        } else if (wcscmp(token, L"--form-string") == 0) {
+            if (!ReadTokenEx(&cursor, formString, _countof(formString), true)) {
+                wprintf(L"Error: --form-string requires form data.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--haproxy-clientip") == 0) {
+            if (!ReadTokenEx(&cursor, haproxyClientip, _countof(haproxyClientip), true)) {
+                wprintf(L"Error: --haproxy-clientip requires an IP.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--haproxy-protocol") == 0) {
+            haproxyProtocol = true;
+        } else if (wcscmp(token, L"--hostpubmd5") == 0) {
+            if (!ReadTokenEx(&cursor, hostpubmd5, _countof(hostpubmd5), true)) {
+                wprintf(L"Error: --hostpubmd5 requires an MD5 hash.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--interface") == 0) {
+            if (!ReadTokenEx(&cursor, interface, _countof(interface), true)) {
+                wprintf(L"Error: --interface requires an interface.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"-4") == 0 || wcscmp(token, L"--ipv4") == 0) {
+            ipv4 = true;
+        } else if (wcscmp(token, L"-6") == 0 || wcscmp(token, L"--ipv6") == 0) {
+            ipv6 = true;
+        } else if (wcscmp(token, L"--keepalive") == 0) {
+            keepalive = true;
+        } else if (wcscmp(token, L"--keepalive-time") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --keepalive-time requires a time.\n");
+                return 1;
+            }
+            keepaliveTime = _wtol(token);
+        } else if (wcscmp(token, L"--key") == 0) {
+            if (!ReadTokenEx(&cursor, key, _countof(key), true)) {
+                wprintf(L"Error: --key requires a key file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--key-type") == 0) {
+            if (!ReadTokenEx(&cursor, keyType, _countof(keyType), true)) {
+                wprintf(L"Error: --key-type requires a key type.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--krb4") == 0) {
+            if (!ReadTokenEx(&cursor, krb4Level, _countof(krb4Level), true)) {
+                wprintf(L"Error: --krb4 requires a level.\n");
+                return 1;
+            }
+            krb4 = true;
+        } else if (wcscmp(token, L"--libcurl") == 0) {
+            if (!ReadTokenEx(&cursor, libcurlFile, _countof(libcurlFile), true)) {
+                wprintf(L"Error: --libcurl requires a file.\n");
+                return 1;
+            }
+            libcurl = true;
+        } else if (wcscmp(token, L"--limit-rate") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --limit-rate requires a rate.\n");
+                return 1;
+            }
+            limitRateVal = _wtol(token);
+            limitRate = true;
+        } else if (wcscmp(token, L"--local-port") == 0) {
+            if (!ReadTokenEx(&cursor, localPort, _countof(localPort), true)) {
+                wprintf(L"Error: --local-port requires a port.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--location-trusted") == 0) {
+            locationTrusted = true;
+        } else if (wcscmp(token, L"--max-filesize") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --max-filesize requires a size.\n");
+                return 1;
+            }
+            maxFilesize = _wtol(token);
+        } else if (wcscmp(token, L"--max-redirs") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --max-redirs requires a number.\n");
+                return 1;
+            }
+            maxRedirs = _wtol(token);
+        } else if (wcscmp(token, L"--metalink") == 0) {
+            if (!ReadTokenEx(&cursor, metalink, _countof(metalink), true)) {
+                wprintf(L"Error: --metalink requires a file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--negotiate") == 0) {
+            negotiate = true;
+        } else if (wcscmp(token, L"--netrc-optional") == 0) {
+            netrcOptional = true;
+        } else if (wcscmp(token, L"--netrc-file") == 0) {
+            if (!ReadTokenEx(&cursor, netrcFile, _countof(netrcFile), true)) {
+                wprintf(L"Error: --netrc-file requires a file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--next") == 0) {
+            next = true;
+        } else if (wcscmp(token, L"--no-alpn") == 0) {
+            noAlpn = true;
+        } else if (wcscmp(token, L"--no-keepalive") == 0) {
+            noKeepalive = true;
+        } else if (wcscmp(token, L"--no-npn") == 0) {
+            noNpn = true;
+        } else if (wcscmp(token, L"--no-sessionid") == 0) {
+            noSessionid = true;
+        } else if (wcscmp(token, L"--noproxy") == 0) {
+            if (!ReadTokenEx(&cursor, noproxyList, _countof(noproxyList), true)) {
+                wprintf(L"Error: --noproxy requires a no-proxy list.\n");
+                return 1;
+            }
+            noproxy = true;
+        } else if (wcscmp(token, L"--oauth2-bearer") == 0) {
+            if (!ReadTokenEx(&cursor, oauth2Token, _countof(oauth2Token), true)) {
+                wprintf(L"Error: --oauth2-bearer requires a token.\n");
+                return 1;
+            }
+            oauth2Bearer = true;
+        } else if (wcscmp(token, L"--output-dir") == 0) {
+            if (!ReadTokenEx(&cursor, outputDir, _countof(outputDir), true)) {
+                wprintf(L"Error: --output-dir requires a directory.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--path-as-is") == 0) {
+            pathAsIs = true;
+        } else if (wcscmp(token, L"--pinnedpubkey") == 0) {
+            if (!ReadTokenEx(&cursor, pinnedpubkeyList, _countof(pinnedpubkeyList), true)) {
+                wprintf(L"Error: --pinnedpubkey requires a public key.\n");
+                return 1;
+            }
+            pinnedpubkey = true;
+        } else if (wcscmp(token, L"--post301") == 0) {
+            post301 = true;
+        } else if (wcscmp(token, L"--post302") == 0) {
+            post302 = true;
+        } else if (wcscmp(token, L"--post303") == 0) {
+            post303 = true;
+        } else if (wcscmp(token, L"--preproxy") == 0) {
+            if (!ReadTokenEx(&cursor, preproxyUrl, _countof(preproxyUrl), true)) {
+                wprintf(L"Error: --preproxy requires a proxy URL.\n");
+                return 1;
+            }
+            preproxy = true;
+        } else if (wcscmp(token, L"-#") == 0 || wcscmp(token, L"--progress-bar") == 0) {
+            progressBar = true;
+        } else if (wcscmp(token, L"--proto") == 0) {
+            if (!ReadTokenEx(&cursor, protoList, _countof(protoList), true)) {
+                wprintf(L"Error: --proto requires a protocol list.\n");
+                return 1;
+            }
+            proto = true;
+        } else if (wcscmp(token, L"--proto-default") == 0) {
+            if (!ReadTokenEx(&cursor, protoDefaultList, _countof(protoDefaultList), true)) {
+                wprintf(L"Error: --proto-default requires a protocol list.\n");
+                return 1;
+            }
+            protoDefault = true;
+        } else if (wcscmp(token, L"--proto-redir") == 0) {
+            if (!ReadTokenEx(&cursor, protoRedirList, _countof(protoRedirList), true)) {
+                wprintf(L"Error: --proto-redir requires a protocol list.\n");
+                return 1;
+            }
+            protoRedir = true;
+        } else if (wcscmp(token, L"--proxy-anyauth") == 0) {
+            proxyAnyauth = true;
+        } else if (wcscmp(token, L"--proxy-basic") == 0) {
+            proxyBasic = true;
+        } else if (wcscmp(token, L"--proxy-digest") == 0) {
+            proxyDigest = true;
+        } else if (wcscmp(token, L"--proxy-negotiate") == 0) {
+            proxyNegotiate = true;
+        } else if (wcscmp(token, L"--proxy-ntlm") == 0) {
+            proxyNtlm = true;
+        } else if (wcscmp(token, L"--proxy-cacert") == 0) {
+            if (!ReadTokenEx(&cursor, proxyCacert, _countof(proxyCacert), true)) {
+                wprintf(L"Error: --proxy-cacert requires a CA certificate file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-capath") == 0) {
+            if (!ReadTokenEx(&cursor, proxyCapath, _countof(proxyCapath), true)) {
+                wprintf(L"Error: --proxy-capath requires a CA directory.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-cert") == 0) {
+            if (!ReadTokenEx(&cursor, proxyCert, _countof(proxyCert), true)) {
+                wprintf(L"Error: --proxy-cert requires a client certificate file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-cert-type") == 0) {
+            if (!ReadTokenEx(&cursor, proxyCertType, _countof(proxyCertType), true)) {
+                wprintf(L"Error: --proxy-cert-type requires a certificate type.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-ciphers") == 0) {
+            if (!ReadTokenEx(&cursor, proxyCiphers, _countof(proxyCiphers), true)) {
+                wprintf(L"Error: --proxy-ciphers requires a cipher list.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-crlfile") == 0) {
+            if (!ReadTokenEx(&cursor, proxyCrlfile, _countof(proxyCrlfile), true)) {
+                wprintf(L"Error: --proxy-crlfile requires a CRL file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-insecure") == 0) {
+            proxyInsecure = true;
+        } else if (wcscmp(token, L"--proxy-key") == 0) {
+            if (!ReadTokenEx(&cursor, proxyKey, _countof(proxyKey), true)) {
+                wprintf(L"Error: --proxy-key requires a key file.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-key-type") == 0) {
+            if (!ReadTokenEx(&cursor, proxyKeyType, _countof(proxyKeyType), true)) {
+                wprintf(L"Error: --proxy-key-type requires a key type.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-pass") == 0) {
+            if (!ReadTokenEx(&cursor, proxyPass, _countof(proxyPass), true)) {
+                wprintf(L"Error: --proxy-pass requires a password.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-pinnedpubkey") == 0) {
+            if (!ReadTokenEx(&cursor, proxyPinnedpubkey, _countof(proxyPinnedpubkey), true)) {
+                wprintf(L"Error: --proxy-pinnedpubkey requires a public key.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-service-name") == 0) {
+            if (!ReadTokenEx(&cursor, proxyServiceName, _countof(proxyServiceName), true)) {
+                wprintf(L"Error: --proxy-service-name requires a service name.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-ssl-allow-beast") == 0) {
+            proxySslAllowBeast = true;
+        } else if (wcscmp(token, L"--proxy-ssl-auto-client-cert") == 0) {
+            proxySslAutoClientCert = true;
+        } else if (wcscmp(token, L"--proxy-tls13-ciphers") == 0) {
+            if (!ReadTokenEx(&cursor, proxyTls13Ciphers, _countof(proxyTls13Ciphers), true)) {
+                wprintf(L"Error: --proxy-tls13-ciphers requires a cipher list.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-tlsauthtype") == 0) {
+            if (!ReadTokenEx(&cursor, proxyTlsauthtype, _countof(proxyTlsauthtype), true)) {
+                wprintf(L"Error: --proxy-tlsauthtype requires an auth type.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-tlspassword") == 0) {
+            if (!ReadTokenEx(&cursor, proxyTlspassword, _countof(proxyTlspassword), true)) {
+                wprintf(L"Error: --proxy-tlspassword requires a password.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-tlsuser") == 0) {
+            if (!ReadTokenEx(&cursor, proxyTlsuser, _countof(proxyTlsuser), true)) {
+                wprintf(L"Error: --proxy-tlsuser requires a user.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy-tlsv1") == 0) {
+            proxyTlsv1 = true;
+        } else if (wcscmp(token, L"--proxy-tlsv1.1") == 0) {
+            proxyTlsv11 = true;
+        } else if (wcscmp(token, L"--proxy-tlsv1.2") == 0) {
+            proxyTlsv12 = true;
+        } else if (wcscmp(token, L"--proxy-tlsv1.3") == 0) {
+            proxyTlsv13 = true;
+        } else if (wcscmp(token, L"--proxy-user") == 0) {
+            if (!ReadTokenEx(&cursor, proxyUserPwd, _countof(proxyUserPwd), true)) {
+                wprintf(L"Error: --proxy-user requires user:password.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--proxy1.0") == 0) {
+            if (!ReadTokenEx(&cursor, proxy1Url, _countof(proxy1Url), true)) {
+                wprintf(L"Error: --proxy1.0 requires a proxy URL.\n");
+                return 1;
+            }
+            proxy1 = true;
+        } else if (wcscmp(token, L"--random-file") == 0) {
+            if (!ReadTokenEx(&cursor, randomFilePath, _countof(randomFilePath), true)) {
+                wprintf(L"Error: --random-file requires a file.\n");
+                return 1;
+            }
+            randomFile = true;
+        } else if (wcscmp(token, L"--raw") == 0) {
+            raw = true;
+        } else if (wcscmp(token, L"--remote-name-all") == 0) {
+            remoteNameAll = true;
+        } else if (wcscmp(token, L"--request-target") == 0) {
+            if (!ReadTokenEx(&cursor, requestTargetPath, _countof(requestTargetPath), true)) {
+                wprintf(L"Error: --request-target requires a path.\n");
+                return 1;
+            }
+            requestTarget = true;
+        } else if (wcscmp(token, L"--resolve") == 0) {
+            if (!ReadTokenEx(&cursor, resolveList, _countof(resolveList), true)) {
+                wprintf(L"Error: --resolve requires a host:port:address list.\n");
+                return 1;
+            }
+            resolve = true;
+        } else if (wcscmp(token, L"--retry") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --retry requires a retry count.\n");
+                return 1;
+            }
+            retryCount = _wtol(token);
+            retry = true;
+        } else if (wcscmp(token, L"--retry-delay") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --retry-delay requires a delay.\n");
+                return 1;
+            }
+            retryDelay = _wtol(token);
+        } else if (wcscmp(token, L"--retry-max-time") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --retry-max-time requires a time.\n");
+                return 1;
+            }
+            retryMaxTime = _wtol(token);
+        } else if (wcscmp(token, L"--sasl-authzid") == 0) {
+            if (!ReadTokenEx(&cursor, saslAuthzidVal, _countof(saslAuthzidVal), true)) {
+                wprintf(L"Error: --sasl-authzid requires an authzid.\n");
+                return 1;
+            }
+            saslAuthzid = true;
+        } else if (wcscmp(token, L"--sasl-ir") == 0) {
+            saslIr = true;
+        } else if (wcscmp(token, L"--service-name") == 0) {
+            if (!ReadTokenEx(&cursor, serviceNameVal, _countof(serviceNameVal), true)) {
+                wprintf(L"Error: --service-name requires a service name.\n");
+                return 1;
+            }
+            serviceName = true;
+        } else if (wcscmp(token, L"--socks4") == 0) {
+            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
+                wprintf(L"Error: --socks4 requires a proxy.\n");
+                return 1;
+            }
+            socks4 = true;
+        } else if (wcscmp(token, L"--socks4a") == 0) {
+            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
+                wprintf(L"Error: --socks4a requires a proxy.\n");
+                return 1;
+            }
+            socks4a = true;
+        } else if (wcscmp(token, L"--socks5") == 0) {
+            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
+                wprintf(L"Error: --socks5 requires a proxy.\n");
+                return 1;
+            }
+            socks5 = true;
+        } else if (wcscmp(token, L"--socks5-hostname") == 0) {
+            if (!ReadTokenEx(&cursor, socksProxy, _countof(socksProxy), true)) {
+                wprintf(L"Error: --socks5-hostname requires a proxy.\n");
+                return 1;
+            }
+            socks5Hostname = true;
+        } else if (wcscmp(token, L"--socks5-basic") == 0) {
+            socks5Basic = true;
+        } else if (wcscmp(token, L"--socks5-gssapi") == 0) {
+            socks5Gssapi = true;
+        } else if (wcscmp(token, L"--socks5-gssapi-nec") == 0) {
+            if (!ReadTokenEx(&cursor, socks5GssapiNec, _countof(socks5GssapiNec), true)) {
+                wprintf(L"Error: --socks5-gssapi-nec requires a NEC mode.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--socks5-gssapi-service") == 0) {
+            if (!ReadTokenEx(&cursor, socks5GssapiService, _countof(socks5GssapiService), true)) {
+                wprintf(L"Error: --socks5-gssapi-service requires a service name.\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--ssl") == 0) {
+            ssl = true;
+        } else if (wcscmp(token, L"--ssl-allow-beast") == 0) {
+            sslAllowBeast = true;
+        } else if (wcscmp(token, L"--ssl-auto-client-cert") == 0) {
+            sslAutoClientCert = true;
+        } else if (wcscmp(token, L"--ssl-no-revoke") == 0) {
+            sslNoRevoke = true;
+        } else if (wcscmp(token, L"--ssl-revoke-best-effort") == 0) {
+            sslRevokeBestEffort = true;
+        } else if (wcscmp(token, L"--sslv2") == 0) {
+            sslv2_ = true;
+        } else if (wcscmp(token, L"--sslv3") == 0) {
+            sslv3_ = true;
+        } else if (wcscmp(token, L"--stderr") == 0) {
+            if (!ReadTokenEx(&cursor, stderrFile, _countof(stderrFile), true)) {
+                wprintf(L"Error: --stderr requires a file.\n");
+                return 1;
+            }
+            stderrRedirect = true;
+        } else if (wcscmp(token, L"--styled-output") == 0) {
+            styledOutput = true;
+        } else if (wcscmp(token, L"--suppress-connect-headers") == 0) {
+            suppressConnectHeaders = true;
+        } else if (wcscmp(token, L"--tcp-fastopen") == 0) {
+            tcpFastopen = true;
+        } else if (wcscmp(token, L"--tcp-nodelay") == 0) {
+            tcpNodelay = true;
+        } else if (wcscmp(token, L"--telnet") == 0) {
+            if (!ReadTokenEx(&cursor, telnetOptions, _countof(telnetOptions), true)) {
+                wprintf(L"Error: --telnet requires options.\n");
+                return 1;
+            }
+            telnet = true;
+        } else if (wcscmp(token, L"--tftp-blksize") == 0) {
+            if (!ReadTokenEx(&cursor, token, _countof(token), true)) {
+                wprintf(L"Error: --tftp-blksize requires a block size.\n");
+                return 1;
+            }
+            tftpBlksizeVal = _wtol(token);
+            tftpBlksize = true;
+        } else if (wcscmp(token, L"--tftp-no-options") == 0) {
+            tftpNoOptions = true;
+        } else if (wcscmp(token, L"--time-cond") == 0) {
+            if (!ReadTokenEx(&cursor, timeCondVal, _countof(timeCondVal), true)) {
+                wprintf(L"Error: --time-cond requires a time condition.\n");
+                return 1;
+            }
+            timeCond_ = true;
+        } else if (wcscmp(token, L"--tls-max") == 0) {
+            if (!ReadTokenEx(&cursor, tlsMaxVersion, _countof(tlsMaxVersion), true)) {
+                wprintf(L"Error: --tls-max requires a TLS version.\n");
+                return 1;
+            }
+            tlsMax = true;
+        } else if (wcscmp(token, L"--tls13-ciphers") == 0) {
+            if (!ReadTokenEx(&cursor, tls13CiphersList, _countof(tls13CiphersList), true)) {
+                wprintf(L"Error: --tls13-ciphers requires a cipher list.\n");
+                return 1;
+            }
+            tls13Ciphers = true;
+        } else if (wcscmp(token, L"--tlsauthtype") == 0) {
+            if (!ReadTokenEx(&cursor, tlsauthtypeVal, _countof(tlsauthtypeVal), true)) {
+                wprintf(L"Error: --tlsauthtype requires an auth type.\n");
+                return 1;
+            }
+            tlsauthtype = true;
+        } else if (wcscmp(token, L"--tlspassword") == 0) {
+            if (!ReadTokenEx(&cursor, tlspasswordVal, _countof(tlspasswordVal), true)) {
+                wprintf(L"Error: --tlspassword requires a password.\n");
+                return 1;
+            }
+            tlspassword = true;
+        } else if (wcscmp(token, L"--tlsuser") == 0) {
+            if (!ReadTokenEx(&cursor, tlsuserVal, _countof(tlsuserVal), true)) {
+                wprintf(L"Error: --tlsuser requires a user.\n");
+                return 1;
+            }
+            tlsuser = true;
+        } else if (wcscmp(token, L"--tlsv1") == 0) {
+            tlsv1_ = true;
+        } else if (wcscmp(token, L"--tlsv1.1") == 0) {
+            tlsv11_ = true;
+        } else if (wcscmp(token, L"--tlsv1.2") == 0) {
+            tlsv12_ = true;
+        } else if (wcscmp(token, L"--tlsv1.3") == 0) {
+            tlsv13_ = true;
+        } else if (wcscmp(token, L"--tr-encoding") == 0) {
+            trEncoding = true;
+        } else if (wcscmp(token, L"--trace") == 0) {
+            if (!ReadTokenEx(&cursor, traceFile, _countof(traceFile), true)) {
+                wprintf(L"Error: --trace requires a file.\n");
+                return 1;
+            }
+            trace = true;
+        } else if (wcscmp(token, L"--trace-ascii") == 0) {
+            if (!ReadTokenEx(&cursor, traceAsciiFile, _countof(traceAsciiFile), true)) {
+                wprintf(L"Error: --trace-ascii requires a file.\n");
+                return 1;
+            }
+            traceAscii = true;
+        } else if (wcscmp(token, L"--trace-time") == 0) {
+            traceTime = true;
+        } else if (wcscmp(token, L"--unix-socket") == 0) {
+            if (!ReadTokenEx(&cursor, unixSocketPath, _countof(unixSocketPath), true)) {
+                wprintf(L"Error: --unix-socket requires a socket path.\n");
+                return 1;
+            }
+            unixSocket = true;
+        } else if (wcscmp(token, L"--upload") == 0) {
+            if (!ReadTokenEx(&cursor, uploadFlags, _countof(uploadFlags), true)) {
+                wprintf(L"Error: --upload requires flags.\n");
+                return 1;
+            }
+            upload = true;
+        } else if (wcscmp(token, L"--url") == 0) {
+            if (!ReadTokenEx(&cursor, urlVal, _countof(urlVal), true)) {
+                wprintf(L"Error: --url requires a URL.\n");
+                return 1;
+            }
+            urlFlag = true;
+        } else if (wcscmp(token, L"--use-ascii") == 0) {
+            useAscii_ = true;
+        } else if (wcscmp(token, L"--user") == 0) {
+            if (!ReadTokenEx(&cursor, userVal, _countof(userVal), true)) {
+                wprintf(L"Error: --user requires user:password.\n");
+                return 1;
+            }
+            userFlag = true;
+        } else if (wcscmp(token, L"--user-agent") == 0) {
+            if (!ReadTokenEx(&cursor, userAgentVal, _countof(userAgentVal), true)) {
+                wprintf(L"Error: --user-agent requires a user agent.\n");
+                return 1;
+            }
+            userAgentFlag = true;
+        } else if (wcscmp(token, L"--verbose") == 0) {
+            verbose = true;
+            verbose_ = true;
+        } else if (wcscmp(token, L"--version") == 0) {
+            version = true;
+        } else if (wcscmp(token, L"--write-out") == 0) {
+            if (!ReadTokenEx(&cursor, writeOutVal, _countof(writeOutVal), true)) {
+                wprintf(L"Error: --write-out requires a format.\n");
+                return 1;
+            }
+            writeOut_ = true;
+        } else if (wcscmp(token, L"--xattr") == 0) {
+            xattr = true;
+        } else if (wcscmp(token, L"--xml") == 0) {
+            xml = true;
+        } else if (!url[0]) {
+            wcscpy_s(url, _countof(url), token);
+        }
+    }
+
+    if (versionOnly || version) {
+        wprintf(L"curl 8.4.0 (Windows) libcurl/8.4.0 Schannel zlib/1.3 WinIDN\n"
+                L"Release-Date: 2023-10-11\n"
+                L"Protocols: dict file ftp ftps http https imap imaps pop3 pop3s smtp smtps telnet tftp\n"
+                L"Features: AsynchDNS HSTS HTTPS-proxy IDN IPv6 Largefile SSPI SSL threadsafe Unicode\n");
+        return 0;
+    }
+
+    if (helpOnly) {
+        if (helpSubject[0] && _wcsicmp(helpSubject, L"all") == 0) {
+            wprintf(L"Usage: curl [options...] <url>\n"
+                    L"Options:\n"
+                    L"  -X, --request <method>   Specify request method to use\n"
+                    L"  -d, --data <data>        HTTP POST data\n"
+                    L"  -H, --header <header>    Pass custom header(s) to server\n"
+                    L"  -I, --head               Show document info only\n"
+                    L"  -i, --include            Include protocol response headers in the output\n"
+                    L"  -o, --output <file>      Write to file instead of stdout\n"
+                    L"  -O, --remote-name        Write output to file named as remote file\n"
+                    L"  -s, --silent             Silent mode\n"
+                    L"  -v, --verbose            Make the operation more talkative\n"
+                    L"  --no-progress            Suppress progress bar\n"
+                    L"  -k, --insecure           Allow insecure server connections\n"
+                    L"  -A, --user-agent <name>  Send User-Agent <name> to server\n"
+                    L"  -f, --fail               Fail fast on HTTP errors\n"
+                    L"  -S, --show-error         Show error even in silent mode\n"
+                    L"  -L, --location           Follow redirects\n"
+                    L"  -R, --remote-time        Set remote file time on local output\n"
+                    L"  -J, --remote-header-name Use header-provided filename\n"
+                    L"  -m, --max-time <sec>     Maximum transfer time\n"
+                    L"  --connect-timeout <sec>  Maximum connection time\n"
+                    L"  -c, --cookie-jar <file>  Save cookies to file\n"
+                    L"  -b, --cookie <data>      Send cookies from string/file\n"
+                    L"  -D, --dump-header <file> Write headers to file\n"
+                    L"  -e, --referer <URL>      Set Referer header\n"
+                    L"  -r, --range <range>      Retrieve byte range\n"
+                    L"  -u, --user <user:pass>   Server authentication\n"
+                    L"  -x, --proxy <url>        Use proxy\n"
+                    L"  -U, --proxy-user <u:p>   Proxy authentication\n"
+                    L"  -G, --get                Put post data in URL and use GET\n"
+                    L"  -a, --append             Append to target file when uploading\n"
+                    L"  -T, --upload-file <file> Transfer local FILE to destination\n"
+                    L"  -#, --progress-bar       Show progress bar\n"
+                    L"  -w, --write-out <fmt>    Output format after completion\n"
+                    L"  -V, --version            Show version number and quit\n"
+                    L"  -h, --help <subject>     Get help for commands\n");
+        } else {
+            wprintf(L"Usage: curl [options...] <url>\n"
+                    L" -d, --data <data>            HTTP POST data\n"
+                    L" -f, --fail                   Fail fast with no output on HTTP errors\n"
+                    L" -h, --help <subject>         Get help for commands\n"
+                    L" -H, --header <header/@file>  Pass custom header(s) to server\n"
+                    L" -I, --head                   Show document info only\n"
+                    L" -i, --include                Include protocol response headers in the output\n"
+                    L" -k, --insecure               Allow insecure server connections\n"
+                    L" -L, --location               Follow redirects\n"
+                    L" -o, --output <file>          Write to file instead of stdout\n"
+                    L" -O, --remote-name            Write output to file named as remote file\n"
+                    L" -s, --silent                 Silent mode\n"
+                    L" -u, --user <user:password>   Server user and password\n"
+                    L" -A, --user-agent <name>      Send User-Agent <name> to server\n"
+                    L" -v, --verbose                Make the operation more talkative\n"
+                    L" -V, --version                Show version number and quit\n\n"
+                    L"This is not the full help; this menu shows common options.\n"
+                    L"Use 'curl --help all' to list all supported options.\n");
+        }
+        return 0;
+    }
+
+    if (manual) {
+        wprintf(L"Manual not available in this build. Use --help for option list.\n");
+        return 0;
+    }
+
+    if (!url[0] && urlFlag && urlVal[0]) {
+        wcscpy_s(url, _countof(url), urlVal);
+    }
+    if (!userPass[0] && userFlag && userVal[0]) {
+        wcscpy_s(userPass, _countof(userPass), userVal);
+    }
+    if (!url[0]) {
+        fwprintf(stderr, L"curl: try 'curl --help' for more information\n");
+        return 2;
+    }
+
+    bool isHttps = false;
+    const wchar_t *p = url;
+    if (_wcsnicmp(p, L"https://", 8) == 0) {
+        isHttps = true;
+        p += 8;
+    } else if (_wcsnicmp(p, L"http://", 7) == 0) {
+        isHttps = false;
+        p += 7;
+    }
+
+    wchar_t host[512] = {0};
+    WORD port = isHttps ? 443 : 80;
+    wchar_t urlPath[2048] = L"/";
+
+    const wchar_t *slash = wcschr(p, L'/');
+    size_t hostPortLen = slash ? (size_t)(slash - p) : wcslen(p);
+    if (slash) {
+        wcscpy_s(urlPath, _countof(urlPath), slash);
+    }
+
+    wchar_t hostPort[512] = {0};
+    wcsncpy_s(hostPort, _countof(hostPort), p, hostPortLen < _countof(hostPort) ? hostPortLen : _countof(hostPort) - 1);
+    wchar_t *atSign = wcschr(hostPort, L'@');
+    wchar_t *hostStart = atSign ? (atSign + 1) : hostPort;
+    wchar_t *colon = wcschr(hostStart, L':');
+    if (colon) {
+        *colon = L'\0';
+        port = (WORD)_wtoi(colon + 1);
+    }
+    wcscpy_s(host, _countof(host), hostStart);
+
+    if (autoOutName && !outPath[0]) {
+        const wchar_t *lastSlash = wcsrchr(urlPath, L'/');
+        if (lastSlash && *(lastSlash + 1)) {
+            wcscpy_s(outPath, _countof(outPath), lastSlash + 1);
+            wchar_t *q = wcschr(outPath, L'?');
+            if (q) *q = L'\0';
+            wchar_t *h = wcschr(outPath, L'#');
+            if (h) *h = L'\0';
+        }
+        if (!IsSafeRemoteFileName(outPath)) wcscpy_s(outPath, _countof(outPath), L"index.html");
+    }
+
+    HMODULE hInet = LoadLibraryW(L"wininet.dll");
+    if (!hInet) {
+        wprintf(L"Could not load wininet.dll.\n");
+        return 1;
+    }
+    PFN_InternetOpenW pOpen = (PFN_InternetOpenW)(void *)GetProcAddress(hInet, "InternetOpenW");
+    PFN_InternetConnectW pConnect = (PFN_InternetConnectW)(void *)GetProcAddress(hInet, "InternetConnectW");
+    PFN_HttpOpenRequestW pOpenReq = (PFN_HttpOpenRequestW)(void *)GetProcAddress(hInet, "HttpOpenRequestW");
+    PFN_HttpSendRequestW pSendReq = (PFN_HttpSendRequestW)(void *)GetProcAddress(hInet, "HttpSendRequestW");
+    PFN_HttpQueryInfoW pQueryInfo = (PFN_HttpQueryInfoW)(void *)GetProcAddress(hInet, "HttpQueryInfoW");
+    PFN_InternetSetOptionW pSetOpt = (PFN_InternetSetOptionW)(void *)GetProcAddress(hInet, "InternetSetOptionW");
+    PFN_InternetReadFile pRead = (PFN_InternetReadFile)(void *)GetProcAddress(hInet, "InternetReadFile");
+    PFN_InternetCloseHandle pClose = (PFN_InternetCloseHandle)(void *)GetProcAddress(hInet, "InternetCloseHandle");
+
+    if (!pOpen || !pConnect || !pOpenReq || !pSendReq || !pRead || !pClose) {
+        FreeLibrary(hInet);
+        return 1;
+    }
+
+    if (!proxy[0]) {
+        if (proxy1Url[0]) {
+            wcscpy_s(proxy, _countof(proxy), proxy1Url);
+        } else {
+            const wchar_t *envProxy = _wgetenv(isHttps ? L"https_proxy" : L"http_proxy");
+            if (!envProxy) envProxy = _wgetenv(isHttps ? L"HTTPS_PROXY" : L"HTTP_PROXY");
+            if (!envProxy) envProxy = _wgetenv(L"ALL_PROXY");
+            if (!envProxy) envProxy = _wgetenv(L"all_proxy");
+            if (envProxy) {
+                wcscpy_s(proxy, _countof(proxy), envProxy);
+            }
+        }
+    }
+
+    if (socksProxy[0]) {
+        const wchar_t *sp = socksProxy;
+        if (_wcsnicmp(sp, L"socks5://", 9) == 0) sp += 9;
+        else if (_wcsnicmp(sp, L"socks4://", 9) == 0) sp += 9;
+        else if (_wcsnicmp(sp, L"socks://", 8) == 0) sp += 8;
+        swprintf_s(proxy, _countof(proxy), L"socks=%s", sp);
+    } else if (_wcsnicmp(proxy, L"socks5://", 9) == 0) {
+        wchar_t tmp[2048];
+        wcscpy_s(tmp, _countof(tmp), proxy + 9);
+        swprintf_s(proxy, _countof(proxy), L"socks=%s", tmp);
+    } else if (_wcsnicmp(proxy, L"socks://", 8) == 0) {
+        wchar_t tmp[2048];
+        wcscpy_s(tmp, _countof(tmp), proxy + 8);
+        swprintf_s(proxy, _countof(proxy), L"socks=%s", tmp);
+    }
+
+    if (userAgentFlag && userAgentVal[0]) {
+        wcscpy_s(userAgent, _countof(userAgent), userAgentVal);
+    }
+    DWORD accessType = proxy[0] ? 3 /* INTERNET_OPEN_TYPE_PROXY */ : 0 /* INTERNET_OPEN_TYPE_PRECONFIG */;
+    LPVOID hSession = pOpen(userAgent, accessType, proxy[0] ? proxy : NULL, NULL, 0);
+    if (!hSession) {
+        FreeLibrary(hInet);
+        if (!silent) wprintf(L"Failed to initialize HTTP session.\n");
+        return 1;
+    }
+
+    if (verbose) {
+        wprintf(L"* Host %s:%u was resolved.\n", host, port);
+        wprintf(L"*   Trying %s:%u...\n", host, port);
+    }
+
+    LPVOID hConnect = pConnect(hSession, host, port, NULL, NULL, 3, 0, 0);
+    if (!hConnect) {
+        DWORD err = GetLastError();
+        pClose(hSession);
+        FreeLibrary(hInet);
+        if (!silent || showError) {
+            if (err == 12007) {
+                fwprintf(stderr, L"curl: (6) Could not resolve host: %s\n", host);
+            } else if (err == 12029) {
+                fwprintf(stderr, L"curl: (7) Failed to connect to %s port %u: Connection refused\n", host, port);
+            } else {
+                fwprintf(stderr, L"curl: (7) Failed to connect to host: %s (Error %lu)\n", host, err);
+            }
+        }
+        return (err == 12007) ? 6 : 7;
+    }
+
+    if (verbose) {
+        wprintf(L"* Established connection to %s port %u\n", host, port);
+    }
+
+    DWORD reqFlags = 0x80000000u | 0x04000000u;
+    if (isHttps) {
+        reqFlags |= 0x00800000u;
+        if (insecure) {
+            reqFlags |= 0x00001000u | 0x00002000u;
+        }
+    }
+
+    LPVOID hReq = pOpenReq(hConnect, method, urlPath, NULL, NULL, NULL, reqFlags, 0);
+    if (!hReq) {
+        pClose(hConnect);
+        pClose(hSession);
+        FreeLibrary(hInet);
+        if (!silent || showError) fwprintf(stderr, L"curl: (2) Failed to create HTTP request.\n");
+        return 2;
+    }
+
+    if (verbose) {
+        wprintf(L"> %s %s HTTP/1.1\n", method, urlPath);
+        wprintf(L"> Host: %s\n", host);
+        wprintf(L"> User-Agent: %s\n", userAgent);
+        wprintf(L"> Accept: */*\n");
+        if (customHeaders[0]) {
+            wprintf(L"> %s", customHeaders);
+        }
+        wprintf(L"> \n");
+    }
+
+    if (isHttps && insecure && pSetOpt) {
+        DWORD secFlags = 0x00000100u | 0x00001000u | 0x00002000u | 0x00000080u;
+        pSetOpt(hReq, 31, &secFlags, sizeof(secFlags));
+    }
+
+    if (pSetOpt) {
+        /* WinINet sends "Accept-Encoding: gzip, deflate" by default but only
+           decodes the response when INTERNET_OPTION_HTTP_DECODING (65) is set. */
+        BOOL httpDecoding = TRUE;
+        pSetOpt(hReq, 65, &httpDecoding, sizeof(httpDecoding));
+
+        /* Disable automatic redirects so we can handle cross-protocol redirects manually */
+        if (followRedirects) {
+            DWORD redirectPolicy = 1; /* INTERNET_OPTION_REDIRECT_POLICY_NEVER */
+            pSetOpt(hReq, 88, &redirectPolicy, sizeof(redirectPolicy));
+        }
+
+        /* Set timeouts if specified */
+        if (connectTimeout > 0) {
+            DWORD timeoutMs = (DWORD)(connectTimeout * 1000);
+            pSetOpt(hSession, 2, &timeoutMs, sizeof(timeoutMs)); /* INTERNET_OPTION_CONNECT_TIMEOUT */
+        }
+        if (maxTime > 0) {
+            DWORD timeoutMs = (DWORD)(maxTime * 1000);
+            pSetOpt(hSession, 3, &timeoutMs, sizeof(timeoutMs)); /* INTERNET_OPTION_SEND_TIMEOUT */
+            pSetOpt(hSession, 4, &timeoutMs, sizeof(timeoutMs)); /* INTERNET_OPTION_RECEIVE_TIMEOUT */
+        }
+
+        /* Set proxy auth if specified */
+        if (proxyUser[0]) {
+            pSetOpt(hSession, 43, proxyUser, (DWORD)(wcslen(proxyUser) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_PROXY_USERNAME */
+        }
+
+        /* Set authentication if specified */
+        if (userPass[0]) {
+            wchar_t *colon = wcschr(userPass, L':');
+            if (colon) {
+                *colon = L'\0';
+                pSetOpt(hSession, 40, userPass, (DWORD)(wcslen(userPass) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_USERNAME */
+                pSetOpt(hSession, 41, colon + 1, (DWORD)(wcslen(colon + 1) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_PASSWORD */
+                *colon = L':'; /* Restore */
+            }
+        }
+    }
+
+    /* Build request headers */
+    if (referer[0] && wcslen(customHeaders) + wcslen(referer) + 12 < _countof(customHeaders)) {
+        wcscat_s(customHeaders, _countof(customHeaders), L"Referer: ");
+        wcscat_s(customHeaders, _countof(customHeaders), referer);
+        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
+    }
+
+    if (continueAt == -1 && outPath[0]) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(outPath, GetFileExInfoStandard, &fad)) {
+            LARGE_INTEGER sz;
+            sz.HighPart = (LONG)fad.nFileSizeHigh;
+            sz.LowPart = fad.nFileSizeLow;
+            continueAt = sz.QuadPart;
+        } else {
+            continueAt = 0;
+        }
+    }
+    if (continueAt > 0 && !range[0]) {
+        wchar_t rangeHdr[128];
+        swprintf_s(rangeHdr, _countof(rangeHdr), L"Range: bytes=%lld-\r\n", continueAt);
+        if (wcslen(customHeaders) + wcslen(rangeHdr) + 1 < _countof(customHeaders)) {
+            wcscat_s(customHeaders, _countof(customHeaders), rangeHdr);
+            appendMode = true;
+        }
+    }
+
+    if (range[0] && wcslen(customHeaders) + wcslen(range) + 17 < _countof(customHeaders)) {
+        wcscat_s(customHeaders, _countof(customHeaders), L"Range: bytes=");
+        wcscat_s(customHeaders, _countof(customHeaders), range);
+        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
+    }
+    if (cookieData[0] && wcslen(customHeaders) + wcslen(cookieData) + 12 < _countof(customHeaders)) {
+        wcscat_s(customHeaders, _countof(customHeaders), L"Cookie: ");
+        wcscat_s(customHeaders, _countof(customHeaders), cookieData);
+        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
+    }
+    if (compressed && wcslen(customHeaders) + 36 < _countof(customHeaders)) {
+        wcscat_s(customHeaders, _countof(customHeaders), L"Accept-Encoding: gzip, deflate, br\r\n");
+    }
+
+    char *utf8Body = NULL;
+    DWORD bodyLen = 0;
+    if (hasPostData) {
+        int needed = WideCharToMultiByte(CP_UTF8, 0, postDataW, -1, NULL, 0, NULL, NULL);
+        if (needed > 1) {
+            utf8Body = (char *)malloc((size_t)needed);
+            if (utf8Body) {
+                WideCharToMultiByte(CP_UTF8, 0, postDataW, -1, utf8Body, needed, NULL, NULL);
+                bodyLen = (DWORD)(needed - 1);
+            }
+        }
+        if (wcsstr(customHeaders, L"Content-Type:") == NULL && wcsstr(customHeaders, L"content-type:") == NULL) {
+            if (postDataW[0] == L'{' || postDataW[0] == L'[') {
+                if (wcslen(customHeaders) + 33 < _countof(customHeaders)) {
+                    wcscat_s(customHeaders, _countof(customHeaders), L"Content-Type: application/json\r\n");
+                }
+            } else {
+                if (wcslen(customHeaders) + 49 < _countof(customHeaders)) {
+                    wcscat_s(customHeaders, _countof(customHeaders), L"Content-Type: application/x-www-form-urlencoded\r\n");
+                }
+            }
+        }
+    }
+
+    LPCWSTR hdrPtr = customHeaders[0] ? customHeaders : NULL;
+    DWORD hdrLen = customHeaders[0] ? (DWORD)wcslen(customHeaders) : 0;
+
+    /* Handle redirects manually for cross-protocol support */
+    int redirectCount = 0;
+    const int maxRedirects = 50;
+    wchar_t currentUrl[2048];
+    wcscpy_s(currentUrl, _countof(currentUrl), url);
+
+redirect_loop:
+    if (redirectCount > 0) {
+        /* Parse the new URL */
+        p = currentUrl;
+        if (_wcsnicmp(p, L"https://", 8) == 0) {
+            isHttps = true;
+            p += 8;
+        } else if (_wcsnicmp(p, L"http://", 7) == 0) {
+            isHttps = false;
+            p += 7;
+        }
+
+        slash = wcschr(p, L'/');
+        hostPortLen = slash ? (size_t)(slash - p) : wcslen(p);
+        if (slash) {
+            wcscpy_s(urlPath, _countof(urlPath), slash);
+        } else {
+            wcscpy_s(urlPath, _countof(urlPath), L"/");
+        }
+
+        wcsncpy_s(hostPort, _countof(hostPort), p, hostPortLen < _countof(hostPort) ? hostPortLen : _countof(hostPort) - 1);
+        wchar_t *atSignR = wcschr(hostPort, L'@');
+        wchar_t *hostStartR = atSignR ? (atSignR + 1) : hostPort;
+        colon = wcschr(hostStartR, L':');
+        if (colon) {
+            *colon = L'\0';
+            port = (WORD)_wtoi(colon + 1);
+        } else {
+            port = isHttps ? 443 : 80;
+        }
+        wcscpy_s(host, _countof(host), hostStartR);
+
+        /* Close old connection and create new one */
+        if (hReq) { pClose(hReq); hReq = NULL; }
+        if (hConnect) { pClose(hConnect); hConnect = NULL; }
+
+        hConnect = pConnect(hSession, host, port, NULL, NULL, 3, 0, 0);
+        if (!hConnect) {
+            DWORD err = GetLastError();
+            free(utf8Body);
+            utf8Body = NULL;
+            pClose(hSession);
+            FreeLibrary(hInet);
+            if (!silent || showError) {
+                if (err == 12007) {
+                    fwprintf(stderr, L"curl: (6) Could not resolve host: %s\n", host);
+                } else if (err == 12029) {
+                    fwprintf(stderr, L"curl: (7) Failed to connect to %s port %u: Connection refused\n", host, port);
+                } else {
+                    fwprintf(stderr, L"curl: (7) Failed to connect to host: %s (Error %lu)\n", host, err);
+                }
+            }
+            return (err == 12007) ? 6 : 7;
+        }
+
+        reqFlags = 0x80000000u | 0x04000000u;
+        if (isHttps) {
+            reqFlags |= 0x00800000u;
+            if (insecure) {
+                reqFlags |= 0x00001000u | 0x00002000u;
+            }
+        }
+
+        hReq = pOpenReq(hConnect, method, urlPath, NULL, NULL, NULL, reqFlags, 0);
+        if (!hReq) {
+            free(utf8Body);
+            utf8Body = NULL;
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            if (!silent || showError) fwprintf(stderr, L"curl: (2) Failed to create HTTP request.\n");
+            return 2;
+        }
+
+        if (isHttps && insecure && pSetOpt) {
+            DWORD secFlags = 0x00000100u | 0x00001000u | 0x00002000u | 0x00000080u;
+            pSetOpt(hReq, 31, &secFlags, sizeof(secFlags));
+        }
+
+        if (pSetOpt) {
+            BOOL httpDecoding = TRUE;
+            pSetOpt(hReq, 65, &httpDecoding, sizeof(httpDecoding));
+            DWORD redirectPolicy = 1; /* INTERNET_OPTION_REDIRECT_POLICY_NEVER */
+            pSetOpt(hReq, 88, &redirectPolicy, sizeof(redirectPolicy));
+        }
+    }
+
+    if (!pSendReq(hReq, hdrPtr, hdrLen, utf8Body, bodyLen)) {
+        DWORD err = GetLastError();
+        free(utf8Body);
+        utf8Body = NULL;
+        pClose(hReq);
+        pClose(hConnect);
+        pClose(hSession);
+        FreeLibrary(hInet);
+        if (!silent || showError) {
+            if (err == 12007) {
+                fwprintf(stderr, L"curl: (6) Could not resolve host: %s\n", host);
+            } else if (err == 12029) {
+                fwprintf(stderr, L"curl: (7) Failed to connect to %s port %u: Connection refused\n", host, port);
+            } else {
+                fwprintf(stderr, L"curl: (35) Failed to send request to %s (Error %lu)\n", currentUrl, err);
+            }
+        }
+        return (err == 12007) ? 6 : (err == 12029 ? 7 : 35);
+    }
+    free(utf8Body);
+    utf8Body = NULL;
+    bodyLen = 0;
+
+    /* Check for redirect */
+    if (followRedirects && pQueryInfo) {
+        wchar_t statusBuf[64] = {0};
+        DWORD statusLen = sizeof(statusBuf);
+        if (pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) { /* HTTP_QUERY_STATUS_CODE */
+            int statusCode = _wtoi(statusBuf);
+            if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
+                wchar_t location[2048] = {0};
+                DWORD locLen = sizeof(location);
+                if (pQueryInfo(hReq, 33, location, &locLen, NULL)) { /* HTTP_QUERY_LOCATION */
+                    if (redirectCount >= maxRedirects) {
+                        pClose(hReq);
+                        pClose(hConnect);
+                        pClose(hSession);
+                        FreeLibrary(hInet);
+                        if (!silent) wprintf(L"curl: Too many redirects (%d)\n", maxRedirects);
+                        return 47; /* curl's too many redirects exit code */
+                    }
+                    redirectCount++;
+                    if (location[0] == L'/') {
+                        swprintf_s(currentUrl, _countof(currentUrl), L"%s://%s:%u%s",
+                                   isHttps ? L"https" : L"http", host, (unsigned int)port, location);
+                    } else if (_wcsnicmp(location, L"http://", 7) == 0 || _wcsnicmp(location, L"https://", 8) == 0) {
+                        wcscpy_s(currentUrl, _countof(currentUrl), location);
+                    } else {
+                        free(utf8Body);
+                        utf8Body = NULL;
+                        pClose(hReq);
+                        pClose(hConnect);
+                        pClose(hSession);
+                        FreeLibrary(hInet);
+                        if (!silent || showError) fwprintf(stderr, L"curl: (1) Unsupported redirect protocol: %s\n", location);
+                        return 1;
+                    }
+                    if (verbose) {
+                        wprintf(L"* Redirecting to %s\n", currentUrl);
+                    }
+                    goto redirect_loop;
+                }
+            }
+        }
+    }
+
+    if (includeHeaders && pQueryInfo) {
+        wchar_t rawHdrs[8192] = {0};
+        DWORD rawLen = sizeof(rawHdrs);
+        if (pQueryInfo(hReq, 22, rawHdrs, &rawLen, NULL)) {
+            wprintf(L"%s", rawHdrs);
+        }
+    }
+
+    if (verbose && pQueryInfo) {
+        wchar_t statusBuf[256] = {0};
+        DWORD statusLen = sizeof(statusBuf);
+        if (pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) { /* HTTP_QUERY_STATUS_TEXT */
+            wprintf(L"< HTTP/1.1 %s\n", statusBuf);
+        }
+        wchar_t rawHdrs[8192] = {0};
+        DWORD rawLen = sizeof(rawHdrs);
+        if (pQueryInfo(hReq, 22, rawHdrs, &rawLen, NULL)) {
+            /* Print each header line with < prefix */
+            wchar_t *line = rawHdrs;
+            while (*line) {
+                wchar_t *eol = wcschr(line, L'\n');
+                if (eol) *eol = L'\0';
+                if (wcslen(line) > 0) wprintf(L"< %s\n", line);
+                if (!eol) break;
+                line = eol + 1;
+            }
+        }
+        wprintf(L"< \n");
+    }
+
+    if (headOnly) {
+        pClose(hReq);
+        pClose(hConnect);
+        pClose(hSession);
+        FreeLibrary(hInet);
+        return 0;
+    }
+
+    /* Check HTTP status code for -f (fail fast) */
+    if (failOnError && pQueryInfo) {
+        wchar_t statusBuf[64] = {0};
+        DWORD statusLen = sizeof(statusBuf);
+        if (pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) { /* HTTP_QUERY_STATUS_CODE */
+            int statusCode = _wtoi(statusBuf);
+            if (statusCode >= 400) {
+                pClose(hReq);
+                pClose(hConnect);
+                pClose(hSession);
+                FreeLibrary(hInet);
+                if (!silent || showError) {
+                    fwprintf(stderr, L"curl: (22) The requested URL returned error: %d\n", statusCode);
+                }
+                return 22; /* curl's HTTP error exit code */
+            }
+        }
+    }
+
+    /* Dump headers to file if -D specified */
+    if (dumpHeader[0] && pQueryInfo) {
+        FILE *hdrFile = NULL;
+        if (_wfopen_s(&hdrFile, dumpHeader, L"wt, ccs=UTF-8") == 0 && hdrFile) {
+            wchar_t rawHdrs[8192] = {0};
+            DWORD rawLen = sizeof(rawHdrs);
+            if (pQueryInfo(hReq, 22, rawHdrs, &rawLen, NULL)) {
+                fputws(rawHdrs, hdrFile);
+            }
+            fclose(hdrFile);
+        }
+    }
+
+    /* Get content length for progress calculation */
+    size_t contentLength = 0;
+    if (pQueryInfo) {
+        wchar_t clBuf[64] = {0};
+        DWORD clLen = sizeof(clBuf);
+        if (pQueryInfo(hReq, 5, clBuf, &clLen, NULL)) { /* HTTP_QUERY_CONTENT_LENGTH */
+            contentLength = (size_t)_wtoi64(clBuf);
+        }
+    }
+
+    /* Get remote filename from Content-Disposition if -J specified */
+    if (remoteHeaderName && !outPath[0] && pQueryInfo) {
+        wchar_t cdBuf[1024] = {0};
+        DWORD cdLen = sizeof(cdBuf);
+        if (pQueryInfo(hReq, 0x20000000, cdBuf, &cdLen, NULL)) { /* HTTP_QUERY_CONTENT_DISPOSITION */
+            wchar_t *fn = wcsstr(cdBuf, L"filename=");
+            if (fn) {
+                fn += 9;
+                if (*fn == L'\"') fn++;
+                wchar_t *end = wcschr(fn, L'\"');
+                if (!end) end = fn + wcslen(fn);
+                size_t fnLen = (size_t)(end - fn);
+                if (fnLen > 0 && fnLen < _countof(outPath)) {
+                    wcsncpy_s(outPath, _countof(outPath), fn, fnLen);
+                    if (!IsSafeRemoteFileName(outPath)) wcscpy_s(outPath, _countof(outPath), L"index.html");
+                }
+            }
+        }
+    }
+
+    FILE *outFile = NULL;
+    if (outPath[0]) {
+        /* Create directories if --create-dirs specified */
+        if (createDirs) {
+            EnsureParentDirectories(outPath);
+        }
+        if (_wfopen_s(&outFile, outPath, appendMode ? L"ab" : L"wb") != 0 || !outFile) {
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing received data to disk/application: %s\n", outPath);
+            return 23;
+        }
+    }
+
+    /* Progress bar state */
+    DWORD startTime = GetTickCount();
+    DWORD lastProgressTime = 0;
+
+    uint8_t buf[4096];
+    uint8_t carry[4] = {0};
+    size_t carryLen = 0;
+    DWORD bytesRead = 0;
+    size_t totalBytes = 0;
+    while (!g_Interrupted && pRead(hReq, buf + carryLen, (DWORD)(sizeof(buf) - 1 - carryLen), &bytesRead) && bytesRead > 0) {
+        totalBytes += bytesRead;
+        if (outFile) {
+            if (fwrite(buf + carryLen, 1, bytesRead, outFile) != bytesRead) {
+                fclose(outFile);
+                pClose(hReq);
+                pClose(hConnect);
+                pClose(hSession);
+                FreeLibrary(hInet);
+                if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing body to %s\n", outPath);
+                return 23;
+            }
+        } else {
+            /* Write raw bytes to stdout without transcoding - binary safe */
+            if (carryLen > 0) {
+                memcpy(buf, carry, carryLen);
+            }
+            size_t validLen = carryLen + bytesRead;
+            carryLen = 0;
+
+            /* Check for incomplete multi-byte UTF-8 sequence at end of chunk */
+            size_t back = 0;
+            while (back < 3 && back < validLen && (buf[validLen - 1 - back] & 0xC0) == 0x80) {
+                back++;
+            }
+            if (back < validLen && (buf[validLen - 1 - back] & 0x80) != 0) {
+                uint8_t lead = buf[validLen - 1 - back];
+                size_t expected = 0;
+                if ((lead & 0xE0) == 0xC0) expected = 2;
+                else if ((lead & 0xF0) == 0xE0) expected = 3;
+                else if ((lead & 0xF8) == 0xF0) expected = 4;
+                if (expected > 0 && back + 1 < expected) {
+                    carryLen = back + 1;
+                    memcpy(carry, &buf[validLen - carryLen], carryLen);
+                    validLen -= carryLen;
+                }
+            }
+
+            if (validLen > 0) {
+                /* Write raw bytes directly to stdout - no UTF-8 transcoding */
+                fwrite(buf, 1, validLen, stdout);
+            }
+        }
+
+        /* Show progress bar like real curl */
+        if (showProgress && !silent) {
+            DWORD now = GetTickCount();
+            /* Only update if 100ms elapsed OR download is complete (totalBytes > 0 and no more data) */
+            bool shouldUpdate = (now - lastProgressTime >= 100) || (contentLength > 0 && totalBytes >= contentLength);
+            if (shouldUpdate) {
+                DWORD elapsed = now - startTime;
+                if (elapsed == 0) elapsed = 1;
+                size_t speed = (size_t)((totalBytes * 1000ULL) / elapsed);
+
+                if (contentLength > 0) {
+                    int pct = (int)((totalBytes * 100) / contentLength);
+                    fwprintf(stderr, L"\r  %3d%% %10zu  %10zu  %8zu/s  %02d:%02d",
+                            pct, totalBytes, contentLength, speed,
+                            (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
+                } else {
+                    fwprintf(stderr, L"\r  %10zu bytes  %8zu/s  %02d:%02d",
+                            totalBytes, speed,
+                            (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
+                }
+                fflush(stderr);
+                lastProgressTime = now;
+            }
+        }
+    }
+    if (!outFile && carryLen > 0) {
+        /* Write remaining raw bytes without transcoding */
+        fwrite(carry, 1, carryLen, stdout);
+    }
+
+    /* Final progress update */
+    if (showProgress && !silent && totalBytes > 0) {
+        DWORD elapsed = GetTickCount() - startTime;
+        if (elapsed == 0) elapsed = 1;
+        size_t speed = (size_t)((totalBytes * 1000ULL) / elapsed);
+        if (contentLength > 0) {
+            fwprintf(stderr, L"\r  100%% %10zu  %10zu  %8zu/s  %02d:%02d\n",
+                    totalBytes, contentLength, speed,
+                    (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
+        } else {
+            fwprintf(stderr, L"\r  %10zu bytes  %8zu/s  %02d:%02d\n",
+                    totalBytes, speed,
+                    (int)(elapsed / 60000), (int)((elapsed % 60000) / 1000));
+        }
+        fflush(stderr);
+    }
+
+    if (outFile) {
+        fclose(outFile);
+
+        /* Set remote file time if -R specified */
+        if (remoteTime && pQueryInfo) {
+            wchar_t dateBuf[256] = {0};
+            DWORD dateLen = sizeof(dateBuf);
+            if (pQueryInfo(hReq, 9, dateBuf, &dateLen, NULL)) { /* HTTP_QUERY_DATE */
+                /* Parse HTTP date and set file time */
+                SYSTEMTIME st = {0};
+                wchar_t monthStr[16] = {0};
+                /* Simple HTTP date parsing: "Thu, 29 Oct 2026 21:30:37 GMT" */
+                if (swscanf_s(dateBuf, L"%*[^,], %d %15s %d %d:%d:%d",
+                              &st.wDay, monthStr, (unsigned)_countof(monthStr), &st.wYear,
+                              &st.wHour, &st.wMinute, &st.wSecond) >= 6) {
+                    /* Convert month name to number */
+                    const wchar_t *months[] = { L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+                                                L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec" };
+                    for (int m = 0; m < 12; m++) {
+                        if (_wcsnicmp(monthStr, months[m], 3) == 0) {
+                            st.wMonth = (WORD)(m + 1);
+                            break;
+                        }
+                    }
+                    FILETIME ft;
+                    if (SystemTimeToFileTime(&st, &ft)) {
+                        HANDLE hFile = CreateFileW(outPath, FILE_WRITE_ATTRIBUTES, 0, NULL,
+                                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (hFile != INVALID_HANDLE_VALUE) {
+                            SetFileTime(hFile, NULL, NULL, &ft);
+                            CloseHandle(hFile);
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+
+    /* Save cookies to jar if -c specified */
+    if (cookieJar[0] && pQueryInfo) {
+        FILE *jarFile = NULL;
+        if (_wfopen_s(&jarFile, cookieJar, L"at, ccs=UTF-8") == 0 && jarFile) {
+            wchar_t cookieBuf[4096] = {0};
+            DWORD cookieLen = sizeof(cookieBuf);
+            if (pQueryInfo(hReq, 0x20000001, cookieBuf, &cookieLen, NULL)) { /* HTTP_QUERY_SET_COOKIE */
+                fputws(cookieBuf, jarFile);
+                fputwc(L'\n', jarFile);
+            }
+            fclose(jarFile);
+        }
+    }
+
+    /* Write-out format if -w specified */
+    if (writeOut[0]) {
+        DWORD elapsed = GetTickCount() - startTime;
+        if (elapsed == 0) elapsed = 1;
+        size_t speed = (size_t)((totalBytes * 1000ULL) / elapsed);
+
+        /* Simple variable substitution for common curl write-out variables */
+        wchar_t outBuf[4096] = {0};
+        const wchar_t *src = writeOut;
+        wchar_t *dst = outBuf;
+        while (*src && (dst - outBuf) < (ptrdiff_t)(_countof(outBuf) - 64)) {
+            if (*src == L'%' && *(src + 1) == L'{') {
+                const wchar_t *end = wcschr(src + 2, L'}');
+                if (end) {
+                    wchar_t var[64] = {0};
+                    wcsncpy_s(var, _countof(var), src + 2, (size_t)(end - src - 2));
+                    if (wcscmp(var, L"http_code") == 0) {
+                        wchar_t statusBuf[64] = {0};
+                        DWORD statusLen = sizeof(statusBuf);
+                        if (pQueryInfo && pQueryInfo(hReq, 19, statusBuf, &statusLen, NULL)) {
+                            dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%s", statusBuf);
+                        }
+                    } else if (wcscmp(var, L"size_download") == 0) {
+                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%zu", totalBytes);
+                    } else if (wcscmp(var, L"speed_download") == 0) {
+                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%zu", speed);
+                    } else if (wcscmp(var, L"time_total") == 0) {
+                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%.3f", elapsed / 1000.0);
+                    } else if (wcscmp(var, L"url_effective") == 0) {
+                        dst += swprintf_s(dst, _countof(outBuf) - (dst - outBuf), L"%s", url);
+                    }
+                    src = end + 1;
+                    continue;
+                }
+            }
+            *dst++ = *src++;
+        }
+        *dst = L'\0';
+        wprintf(L"%s", outBuf);
+    }
+
+    pClose(hReq);
+    pClose(hConnect);
+    pClose(hSession);
+    FreeLibrary(hInet);
+    return 0;
+}
 
 /* --- cmdc_script_engine.c --- */
 
@@ -23262,7 +23799,13 @@ bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_
             buffer = (char *)malloc(fileSize);
             if (buffer) {
                 DWORD readBytes = 0;
-                ReadFile(hFile, buffer, fileSize, &readBytes, NULL);
+                if (ReadFile(hFile, buffer, fileSize, &readBytes, NULL)) {
+                    fileSize = readBytes;
+                } else {
+                    free(buffer);
+                    buffer = NULL;
+                    fileSize = 0;
+                }
             }
         }
         CloseHandle(hFile);
@@ -23273,7 +23816,8 @@ bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_
     DWORD pid = GetCurrentProcessId();
     swprintf_s(outPipePath, outPipePathCap, L"\\\\.\\pipe\\cmdc_procsub_%lu_%ld", pid, seq);
 
-    /* Owner-only DACL so other local users cannot connect to the predictable pipe name. */
+    /* Owner-only DACL metadata for ProcSubPipeGetDacl; default pipe security for CreateNamedPipeW
+       so restricted/sandboxed tokens can still open the pipe in-process. */
     PSECURITY_DESCRIPTOR sd = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &sd, NULL)) {
         if (buffer) free(buffer);
@@ -23339,26 +23883,30 @@ void CleanupProcessSubstitutions(void) {
         if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
             CancelIoEx(s_ActiveProcSubs[i].hPipe, NULL);
         }
+        bool threadDone = true;
         if (s_ActiveProcSubs[i].hThread) {
             HANDLE hUnblock = CreateFileW(s_ActiveProcSubs[i].pipeName, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
             if (hUnblock != INVALID_HANDLE_VALUE) {
                 CloseHandle(hUnblock);
             }
-            WaitForSingleObject(s_ActiveProcSubs[i].hThread, 500);
+            DWORD waitRes = WaitForSingleObject(s_ActiveProcSubs[i].hThread, 5000);
+            threadDone = (waitRes == WAIT_OBJECT_0);
             CloseHandle(s_ActiveProcSubs[i].hThread);
             s_ActiveProcSubs[i].hThread = NULL;
         }
-        if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(s_ActiveProcSubs[i].hPipe);
-            s_ActiveProcSubs[i].hPipe = INVALID_HANDLE_VALUE;
-        }
-        if (s_ActiveProcSubs[i].outputBuffer) {
-            free(s_ActiveProcSubs[i].outputBuffer);
-            s_ActiveProcSubs[i].outputBuffer = NULL;
-        }
-        if (s_ActiveProcSubs[i].pSd) {
-            LocalFree(s_ActiveProcSubs[i].pSd);
-            s_ActiveProcSubs[i].pSd = NULL;
+        if (threadDone) {
+            if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(s_ActiveProcSubs[i].hPipe);
+                s_ActiveProcSubs[i].hPipe = INVALID_HANDLE_VALUE;
+            }
+            if (s_ActiveProcSubs[i].outputBuffer) {
+                free(s_ActiveProcSubs[i].outputBuffer);
+                s_ActiveProcSubs[i].outputBuffer = NULL;
+            }
+            if (s_ActiveProcSubs[i].pSd) {
+                LocalFree(s_ActiveProcSubs[i].pSd);
+                s_ActiveProcSubs[i].pSd = NULL;
+            }
         }
     }
     s_ActiveProcSubCount = 0;
@@ -23586,14 +24134,14 @@ static bool EvaluateVariableValue(const wchar_t *rawSpec, wchar_t *outBuf, size_
         found = true;
     } else {
         DWORD len = GetEnvironmentVariableW(varName, baseVal, _countof(baseVal));
-        if (len > 0) {
+        if (len > 0 && len < _countof(baseVal)) {
             found = true;
         } else if (_wcsicmp(varName, L"HOME") == 0) {
             len = GetEnvironmentVariableW(L"USERPROFILE", baseVal, _countof(baseVal));
-            if (len > 0) found = true;
+            if (len > 0 && len < _countof(baseVal)) found = true;
         } else if (_wcsicmp(varName, L"USER") == 0) {
             len = GetEnvironmentVariableW(L"USERNAME", baseVal, _countof(baseVal));
-            if (len > 0) found = true;
+            if (len > 0 && len < _countof(baseVal)) found = true;
         }
     }
 
@@ -23932,6 +24480,13 @@ static void ApplyCaseConversion(wchar_t *val, int caseOp, const wchar_t *pattern
 }
 
 void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
+    if (!src || !dst || dstSize == 0) return;
+    static __declspec(thread) int s_ExpandDepth = 0;
+    if (s_ExpandDepth >= 16) {
+        wcsncpy_s(dst, dstSize, src, _TRUNCATE);
+        return;
+    }
+    s_ExpandDepth++;
     size_t di = 0;
     size_t si = 0;
     size_t len = wcslen(src);
@@ -24440,7 +24995,11 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                     if (val[0] == L'\0') {
                         wcscpy_s(val, MAX_CMD_LEN, defaultVal);
                         if (assignDefault) {
-                            SetEnvironmentVariableW(actualName, defaultVal);
+                            if (IsReadonlyVar(actualName)) {
+                                fwprintf(stderr, L"sh: %s: readonly variable\n", actualName);
+                            } else {
+                                SetEnvironmentVariableW(actualName, defaultVal);
+                            }
                         }
                     }
                 } else if (hasAlternative) {
@@ -24484,6 +25043,7 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
         dst[di++] = src[si++];
     }
     dst[di] = L'\0';
+    s_ExpandDepth--;
 }
 
 static wchar_t g_ReadonlyVars[128][128] = {{0}};
@@ -26101,6 +26661,10 @@ int Builtin_Set(wchar_t *args) {
         if (!fgetws(buf, _countof(buf), stdin)) return 1;
         size_t len = wcslen(buf);
         while (len > 0 && (buf[len - 1] == L'\n' || buf[len - 1] == L'\r')) buf[--len] = L'\0';
+        if (IsReadonlyVar(name)) {
+            fwprintf(stderr, L"sh: %s: readonly variable\n", name);
+            return 1;
+        }
         return SetEnvironmentVariableW(name, buf) ? 0 : 1;
     }
     if (_wcsnicmp(args, L"/a", 2) == 0 && iswspace(args[2])) {
@@ -26113,6 +26677,10 @@ int Builtin_Set(wchar_t *args) {
             long long val = 0;
             if (!*name || !EvaluateMathExpr(rhs, &val)) {
                 wprintf(L"Invalid arithmetic expression.\n");
+                return 1;
+            }
+            if (IsReadonlyVar(name)) {
+                fwprintf(stderr, L"sh: %s: readonly variable\n", name);
                 return 1;
             }
             wchar_t numBuf[64];
@@ -26533,7 +27101,7 @@ int Builtin_Getopts(wchar_t *args) {
 
     size_t totalArgs = hasExplicit ? explicitCount : (g_CurrentScript && g_CurrentScript->active ? g_CurrentScript->argCount : 0);
 
-    if ((size_t)optind > totalArgs) {
+    if ((size_t)optind > totalArgs || (!hasExplicit && (size_t)optind >= MAX_SCRIPT_ARGS)) {
         SetEnvironmentVariableW(varName, L"?");
         SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
         return 1;
@@ -26588,7 +27156,7 @@ int Builtin_Getopts(wchar_t *args) {
             SetEnvironmentVariableW(L"OPTIND", optindStr);
             SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
             SetEnvironmentVariableW(varName, chStr);
-        } else if ((size_t)(optind + 1) <= totalArgs) {
+        } else if ((size_t)(optind + 1) <= totalArgs && (hasExplicit || (size_t)(optind + 1) < MAX_SCRIPT_ARGS)) {
             const wchar_t *nextArg = hasExplicit ? nextArgBuf : g_CurrentScript->args[optind + 1];
             SetEnvironmentVariableW(L"OPTARG", nextArg);
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 2);
@@ -26859,8 +27427,8 @@ int Builtin_Call(wchar_t *args, bool defaultPosix) {
             wchar_t *tokCur = subCtx->allArgs;
             wchar_t token[MAX_CMD_LEN];
             while (ReadTokenEx(&tokCur, token, MAX_CMD_LEN, false)) {
-                subCtx->argCount++;
-                if (subCtx->argCount < MAX_SCRIPT_ARGS) {
+                if (subCtx->argCount + 1 < MAX_SCRIPT_ARGS) {
+                    subCtx->argCount++;
                     wcscpy_s(subCtx->args[subCtx->argCount], MAX_CMD_LEN, token);
                 }
             }
@@ -27393,6 +27961,10 @@ int Builtin_Local(wchar_t *args) {
     } else {
         wcscpy_s(name, _countof(name), trimmed);
     }
+    if (IsReadonlyVar(name)) {
+        fwprintf(stderr, L"sh: local: %s: readonly variable\n", name);
+        return 1;
+    }
     if (name[0] && g_CurrentFunctionFrame->localCount < 64) {
         LocalVarBackup *bk = &g_CurrentFunctionFrame->locals[g_CurrentFunctionFrame->localCount++];
         wcscpy_s(bk->name, _countof(bk->name), name);
@@ -27898,8 +28470,8 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
         wchar_t *cursor = g_CurrentScript->allArgs;
         wchar_t token[MAX_CMD_LEN];
         while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, false)) {
-            g_CurrentScript->argCount++;
-            if (g_CurrentScript->argCount < MAX_SCRIPT_ARGS) {
+            if (g_CurrentScript->argCount + 1 < MAX_SCRIPT_ARGS) {
+                g_CurrentScript->argCount++;
                 wcscpy_s(g_CurrentScript->args[g_CurrentScript->argCount], MAX_CMD_LEN, token);
             }
         }
@@ -27923,12 +28495,13 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
     }
     g_FunctionDepth--;
 
-    for (size_t i = 0; i < frame->localCount; i++) {
-        if (frame->locals[i].existed && frame->locals[i].origVal) {
-            SetEnvironmentVariableW(frame->locals[i].name, frame->locals[i].origVal);
-            free(frame->locals[i].origVal);
+    for (size_t i = frame->localCount; i > 0; i--) {
+        LocalVarBackup *bk = &frame->locals[i - 1];
+        if (bk->existed && bk->origVal) {
+            SetEnvironmentVariableW(bk->name, bk->origVal);
+            free(bk->origVal);
         } else {
-            SetEnvironmentVariableW(frame->locals[i].name, NULL);
+            SetEnvironmentVariableW(bk->name, NULL);
         }
     }
     g_CurrentFunctionFrame = frame->prev;
@@ -27947,6 +28520,41 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
     return rc;
 }
 
+static const wchar_t *FindKeywordUnquoted(const wchar_t *str, const wchar_t *kw) {
+    if (!str || !kw || !*kw) return NULL;
+    size_t kwLen = wcslen(kw);
+    bool inSingle = false, inDouble = false;
+    for (const wchar_t *p = str; *p; p++) {
+        if (*p == L'\\' && !inSingle && p[1]) { p++; continue; }
+        if (*p == L'\'' && !inDouble) { inSingle = !inSingle; continue; }
+        if (*p == L'"' && !inSingle) { inDouble = !inDouble; continue; }
+        if (!inSingle && !inDouble && wcsncmp(p, kw, kwLen) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static const wchar_t *FindDoClauseUnquoted(const wchar_t *str) {
+    const wchar_t *p = FindKeywordUnquoted(str, L"; do");
+    if (!p) p = FindKeywordUnquoted(str, L";do");
+    if (!p) p = FindKeywordUnquoted(str, L" do ");
+    return p;
+}
+
+static const wchar_t *FindDoneClauseUnquoted(const wchar_t *str) {
+    const wchar_t *p = FindKeywordUnquoted(str, L"; done");
+    if (!p) p = FindKeywordUnquoted(str, L";done");
+    if (!p) {
+        size_t len = wcslen(str);
+        if (len >= 4 && wcscmp(str + len - 4, L"done") == 0 &&
+            (len == 4 || iswspace(str[len - 5]) || str[len - 5] == L';')) {
+            p = str + len - 4;
+        }
+    }
+    return p;
+}
+
 int Builtin_While(wchar_t *args) {
     if (!args || !*TrimWhitespace(args)) {
         wprintf(L"Usage: while <condition>; do <command>; done\n");
@@ -27957,9 +28565,7 @@ int Builtin_While(wchar_t *args) {
         Builtin_Help(L"while");
         return 0;
     }
-    const wchar_t *doPos = wcsstr(trimArgs, L"; do");
-    if (!doPos) doPos = wcsstr(trimArgs, L";do");
-    if (!doPos) doPos = wcsstr(trimArgs, L" do ");
+    const wchar_t *doPos = FindDoClauseUnquoted(trimArgs);
     if (!doPos) {
         wprintf(L"Syntax error: 'do' expected in while loop\n");
         return 1;
@@ -27973,15 +28579,7 @@ int Builtin_While(wchar_t *args) {
     const wchar_t *afterDo = doPos + (*doPos == L';' ? (doPos[1] == L' ' ? 5 : 4) : 4);
     while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
 
-    const wchar_t *donePos = wcsstr(afterDo, L"; done");
-    if (!donePos) donePos = wcsstr(afterDo, L";done");
-    if (!donePos) {
-        size_t adLen = wcslen(afterDo);
-        if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-            (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-            donePos = afterDo + adLen - 4;
-        }
-    }
+    const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
     if (!donePos) {
         wprintf(L"Syntax error: 'done' expected in while loop\n");
         return 1;
@@ -28005,9 +28603,7 @@ int Builtin_Until(wchar_t *args) {
         Builtin_Help(L"until");
         return 0;
     }
-    const wchar_t *doPos = wcsstr(trimArgs, L"; do");
-    if (!doPos) doPos = wcsstr(trimArgs, L";do");
-    if (!doPos) doPos = wcsstr(trimArgs, L" do ");
+    const wchar_t *doPos = FindDoClauseUnquoted(trimArgs);
     if (!doPos) {
         wprintf(L"Syntax error: 'do' expected in until loop\n");
         return 1;
@@ -28021,15 +28617,7 @@ int Builtin_Until(wchar_t *args) {
     const wchar_t *afterDo = doPos + (*doPos == L';' ? (doPos[1] == L' ' ? 5 : 4) : 4);
     while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
 
-    const wchar_t *donePos = wcsstr(afterDo, L"; done");
-    if (!donePos) donePos = wcsstr(afterDo, L";done");
-    if (!donePos) {
-        size_t adLen = wcslen(afterDo);
-        if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-            (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-            donePos = afterDo + adLen - 4;
-        }
-    }
+    const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
     if (!donePos) {
         wprintf(L"Syntax error: 'done' expected in until loop\n");
         return 1;
@@ -28195,21 +28783,11 @@ int Builtin_For(wchar_t *args) {
                 }
             }
             const wchar_t *afterClose = closeArith + 2;
-            const wchar_t *doPos = wcsstr(afterClose, L"; do");
-            if (!doPos) doPos = wcsstr(afterClose, L";do");
-            if (!doPos) doPos = wcsstr(afterClose, L" do ");
+            const wchar_t *doPos = FindDoClauseUnquoted(afterClose);
             if (doPos) {
                 const wchar_t *afterDo = doPos + (*doPos == L';' ? (doPos[1] == L' ' ? 5 : 4) : 4);
                 while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
-                const wchar_t *donePos = wcsstr(afterDo, L"; done");
-                if (!donePos) donePos = wcsstr(afterDo, L";done");
-                if (!donePos) {
-                    size_t adLen = wcslen(afterDo);
-                    if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-                        (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-                        donePos = afterDo + adLen - 4;
-                    }
-                }
+                const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
                 if (donePos) {
                     wchar_t bodyStr[MAX_CMD_LEN] = {0};
                     size_t bLen = (size_t)(donePos - afterDo);
@@ -28221,9 +28799,7 @@ int Builtin_For(wchar_t *args) {
         }
     }
     if (trimArgs[0] != L'%' && trimArgs[0] != L'/' && trimArgs[0] != L'-') {
-        const wchar_t *doPos = wcsstr(trimArgs, L"; do");
-        if (!doPos) doPos = wcsstr(trimArgs, L";do");
-        if (!doPos) doPos = wcsstr(trimArgs, L" do ");
+        const wchar_t *doPos = FindDoClauseUnquoted(trimArgs);
         if (doPos) {
             wchar_t *pCursor = trimArgs;
             wchar_t varName[64] = {0};
@@ -28234,24 +28810,14 @@ int Builtin_For(wchar_t *args) {
                 wchar_t inTok[16] = {0};
                 wchar_t *savedCursor = pCursor;
                 if (ReadTokenEx(&pCursor, inTok, _countof(inTok), true) && _wcsicmp(inTok, L"in") == 0) {
-                    const wchar_t *dPos = wcsstr(pCursor, L"; do");
-                    if (!dPos) dPos = wcsstr(pCursor, L";do");
-                    if (!dPos) dPos = wcsstr(pCursor, L" do ");
+                    const wchar_t *dPos = FindDoClauseUnquoted(pCursor);
                     if (dPos) {
                         size_t wLen = (size_t)(dPos - pCursor);
                         if (wLen >= _countof(wordsStr)) wLen = _countof(wordsStr) - 1;
                         wcsncpy_s(wordsStr, _countof(wordsStr), pCursor, wLen);
                         const wchar_t *afterDo = dPos + (*dPos == L';' ? (dPos[1] == L' ' ? 5 : 4) : 4);
                         while (*afterDo == L' ' || *afterDo == L'\t') afterDo++;
-                        const wchar_t *donePos = wcsstr(afterDo, L"; done");
-                        if (!donePos) donePos = wcsstr(afterDo, L";done");
-                        if (!donePos) {
-                            size_t adLen = wcslen(afterDo);
-                            if (adLen >= 4 && wcscmp(afterDo + adLen - 4, L"done") == 0 &&
-                                (adLen == 4 || iswspace(afterDo[adLen - 5]) || afterDo[adLen - 5] == L';')) {
-                                donePos = afterDo + adLen - 4;
-                            }
-                        }
+                        const wchar_t *donePos = FindDoneClauseUnquoted(afterDo);
                         if (donePos) {
                             size_t bLen = (size_t)(donePos - afterDo);
                             if (bLen >= _countof(bodyStr)) bLen = _countof(bodyStr) - 1;
@@ -29171,8 +29737,8 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
             wchar_t *cursor = ctx->allArgs;
             wchar_t token[MAX_CMD_LEN];
             while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, false)) {
-                ctx->argCount++;
-                if (ctx->argCount < MAX_SCRIPT_ARGS) {
+                if (ctx->argCount + 1 < MAX_SCRIPT_ARGS) {
+                    ctx->argCount++;
                     wcscpy_s(ctx->args[ctx->argCount], MAX_CMD_LEN, token);
                 }
             }
@@ -29297,8 +29863,7 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
         wchar_t *line = TrimWhitespace(rawLine);
         if (isFirstLine) {
             isFirstLine = false;
-            if (((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) ||
-                ((unsigned int)line[0] == 0xEF && (unsigned int)line[1] == 0xBB && (unsigned int)line[2] == 0xBF)) {
+            if ((unsigned int)line[0] == 0xEF && (unsigned int)line[1] == 0xBB && (unsigned int)line[2] == 0xBF) {
                 line += 3;
                 line = TrimWhitespace(line);
             } else if ((unsigned int)line[0] == 0xFEFF || (unsigned int)line[0] == 0xEFBB) {
@@ -29510,6 +30075,10 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                             wcscpy_s(runAfter, _countof(runAfter), postBrace);
                             lastExitCode = ExecuteCommand(runAfter);
                         }
+                        continue;
+                    } else {
+                        fwprintf(stderr, L"sh: function body too long\n");
+                        lastExitCode = 1;
                         continue;
                     }
                 } else {
@@ -30164,12 +30733,18 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                             fclose(fHd);
 
                             size_t pfxLen = (size_t)(hdOp - line);
-                            if (pfxLen < MAX_CMD_LEN) {
+                            if (pfxLen < MAX_CMD_LEN &&
+                                swprintf_s(heredocCmd + pfxLen, MAX_CMD_LEN - pfxLen, L"< \"%s\" %s", tempHeredocFile, pD) >= 0) {
                                 wcsncpy_s(heredocCmd, MAX_CMD_LEN, line, pfxLen);
-                                swprintf_s(heredocCmd + pfxLen, MAX_CMD_LEN - pfxLen, L"< \"%s\" %s", tempHeredocFile, pD);
                                 line = heredocCmd;
                                 hasHeredoc = true;
+                            } else {
+                                _wremove(tempHeredocFile);
+                                tempHeredocFile[0] = L'\0';
                             }
+                        } else {
+                            _wremove(tempHeredocFile);
+                            tempHeredocFile[0] = L'\0';
                         }
                     }
                 }
@@ -31051,7 +31626,6 @@ static void HighlightSyntaxLine(SyntaxLang lang, const wchar_t *line, size_t lin
             while (i < lineLen) {
                 if (line[i] == L'/' && i + 1 < lineLen && line[i+1] == L'/') break;
                 attrs[i++] = cPreproc;
-                i++;
             }
             continue;
         }
@@ -31245,10 +31819,14 @@ int Builtin_Cedit(wchar_t *args) {
     if (!isConsole) {
         HANDLE hCon = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (hCon != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(hCon, &origCsbi)) {
-            hOut = hCon;
-            isConsole = true;
-            openedConOut = true;
+        if (hCon != INVALID_HANDLE_VALUE) {
+            if (GetConsoleScreenBufferInfo(hCon, &origCsbi)) {
+                hOut = hCon;
+                isConsole = true;
+                openedConOut = true;
+            } else {
+                CloseHandle(hCon);
+            }
         }
     }
 
@@ -31294,14 +31872,17 @@ int Builtin_Cedit(wchar_t *args) {
 
     /* Disable VT input to receive raw scancodes via _getwch */
     DWORD origInMode = 0;
-    GetConsoleMode(hIn, &origInMode);
-    SetConsoleMode(hIn, origInMode & ~0x0200u /* ENABLE_VIRTUAL_TERMINAL_INPUT */);
+    BOOL gotInMode = GetConsoleMode(hIn, &origInMode);
+    if (gotInMode) {
+        SetConsoleMode(hIn, origInMode & ~0x0200u /* ENABLE_VIRTUAL_TERMINAL_INPUT */);
+    }
 
     CONSOLE_SCREEN_BUFFER_INFO csbi;
     GetConsoleScreenBufferInfo(hAltBuffer, &csbi);
 
-    size_t curRow = 0, curCol = 0, topRow = 0;
+    size_t curRow = 0, curCol = 0, topRow = 0, leftCol = 0;
     bool modified = false;
+    bool confirmDiscard = false;
     wchar_t statusMsg[128] = L"Ctrl+S: Save | Ctrl+Q or ESC: Exit";
 
     while (1) {
@@ -31317,40 +31898,45 @@ int Builtin_Cedit(wchar_t *args) {
 
         wchar_t rowBuf[512];
         DWORD written = 0;
+        SHORT capWidth = (winWidth < (SHORT)_countof(rowBuf)) ? winWidth : (SHORT)(_countof(rowBuf) - 1);
+        size_t availWidth = (capWidth > 7) ? (size_t)(capWidth - 7) : 1;
+        if (curCol < leftCol) leftCol = curCol;
+        if (curCol >= leftCol + availWidth) leftCol = curCol - availWidth + 1;
 
         /* Top header - always at row 0 of alt buffer */
-        swprintf_s(rowBuf, _countof(rowBuf), L" CEDIT - %s [%s]%s", filePath, GetSyntaxLangName(lang), modified ? L" [Modified]" : L"");
+        _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L" CEDIT - %s [%s]%s", filePath, GetSyntaxLangName(lang), modified ? L" [Modified]" : L"");
         size_t rlen = wcslen(rowBuf);
-        while (rlen < (size_t)winWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
+        while (rlen < (size_t)capWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
         rowBuf[rlen] = L'\0';
         COORD cTop = { 0, 0 };
-        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)winWidth, cTop, &written);
+        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)capWidth, cTop, &written);
         FillConsoleOutputAttribute(hAltBuffer, BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED, (DWORD)winWidth, cTop, &written);
 
         /* Lines - relative to row 1 of alt buffer */
         for (size_t r = 0; r < editRows; r++) {
             size_t docLine = topRow + r;
             COORD cLine = { 0, (SHORT)(1 + (SHORT)r) };
-            SHORT capWidth = (winWidth < 512) ? winWidth : 512;
             WORD attrBuf[512];
             for (SHORT k = 0; k < capWidth; k++) attrBuf[k] = csbi.wAttributes;
 
             if (docLine < lineArr->count && lineArr->lines[docLine]) {
-                /* Clamp formatted string to visible width to prevent CRT assertion on long lines */
+                /* Clamp formatted string to visible width with horizontal scroll offset */
+                size_t dLen = lineArr->lines[docLine]->length;
+                const wchar_t *visPtr = (leftCol < dLen) ? (lineArr->lines[docLine]->chars + leftCol) : L"";
                 size_t availChars = (capWidth > 7) ? (size_t)(capWidth - 7) : 0;
                 _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L"%4zu | %.*s",
-                             docLine + 1, (int)availChars, lineArr->lines[docLine]->chars);
+                             docLine + 1, (int)availChars, visPtr);
                 /* Gutter color */
                 for (size_t k = 0; k < 7 && k < (size_t)capWidth; k++) {
                     attrBuf[k] = (FOREGROUND_INTENSITY) | (csbi.wAttributes & (BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED | BACKGROUND_INTENSITY));
                 }
-                /* Syntax highlight code - clamp to capWidth to prevent buffer overflow */
-                size_t dLen = lineArr->lines[docLine]->length;
-                size_t renderLen = (dLen > (size_t)capWidth) ? (size_t)capWidth : dLen;
+                /* Syntax highlight code - highlight up to leftCol + availChars (clamped to CEDIT_LINE_CAP) */
+                size_t renderLen = (dLen > leftCol + availChars) ? (leftCol + availChars) : dLen;
+                if (renderLen > CEDIT_LINE_CAP) renderLen = CEDIT_LINE_CAP;
                 WORD synAttrs[CEDIT_LINE_CAP];
                 HighlightSyntaxLine(lang, lineArr->lines[docLine]->chars, renderLen, synAttrs, csbi.wAttributes);
-                for (size_t k = 0; k < renderLen && (7 + k) < (size_t)capWidth; k++) {
-                    attrBuf[7 + k] = synAttrs[k];
+                for (size_t k = 0; (leftCol + k) < renderLen && (7 + k) < (size_t)capWidth; k++) {
+                    attrBuf[7 + k] = synAttrs[leftCol + k];
                 }
             } else {
                 wcscpy_s(rowBuf, _countof(rowBuf), L"   ~ |");
@@ -31366,17 +31952,17 @@ int Builtin_Cedit(wchar_t *args) {
         }
 
         /* Status bar - at bottom row of alt buffer */
-        swprintf_s(rowBuf, _countof(rowBuf), L" Ln %zu/%zu, Col %zu | %s | %s",
-                   curRow + 1, lineArr->count, curCol + 1, GetSyntaxLangName(lang), statusMsg);
+        _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L" Ln %zu/%zu, Col %zu | %s | %s",
+                     curRow + 1, lineArr->count, curCol + 1, GetSyntaxLangName(lang), statusMsg);
         rlen = wcslen(rowBuf);
-        while (rlen < (size_t)winWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
+        while (rlen < (size_t)capWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
         rowBuf[rlen] = L'\0';
         COORD cBot = { 0, (SHORT)(winHeight - 1) };
-        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)winWidth, cBot, &written);
+        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)capWidth, cBot, &written);
         FillConsoleOutputAttribute(hAltBuffer, BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED, (DWORD)winWidth, cBot, &written);
 
-        SHORT screenX = (SHORT)(7 + curCol);
-        if (screenX >= winWidth) screenX = (SHORT)(winWidth - 1);
+        SHORT screenX = (SHORT)(7 + (curCol - leftCol));
+        if (screenX >= capWidth) screenX = (SHORT)(capWidth - 1);
         COORD cCur = { screenX, (SHORT)(1 + (SHORT)(curRow - topRow)) };
         SetConsoleCursorPosition(hAltBuffer, cCur);
 
@@ -31425,22 +32011,23 @@ int Builtin_Cedit(wchar_t *args) {
             continue;
         }
         if (ch == 17 || ch == 27) { /* Ctrl+Q or ESC */
-            if (modified) {
+            if (modified && !confirmDiscard) {
                 wcscpy_s(statusMsg, _countof(statusMsg), L"Unsaved changes! Press Ctrl+Q/ESC again to discard, or Ctrl+S to save.");
-                modified = false;
+                confirmDiscard = true;
                 continue;
             }
             break;
         }
+        confirmDiscard = false;
         if (ch == 6) { /* Ctrl+F: In-file find */
             size_t fLen = 0;
             wchar_t findTerm[128] = {0};
             while (1) {
-                swprintf_s(rowBuf, _countof(rowBuf), L" Find: %s_", findTerm);
+                _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L" Find: %s_", findTerm);
                 rlen = wcslen(rowBuf);
-                while (rlen < (size_t)winWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
+                while (rlen < (size_t)capWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
                 rowBuf[rlen] = L'\0';
-                WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)winWidth, cBot, &written);
+                WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)capWidth, cBot, &written);
                 FillConsoleOutputAttribute(hAltBuffer, BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED, (DWORD)winWidth, cBot, &written);
                 wint_t fKey = _getwch();
                 if (fKey == 27 || fKey == 3) { /* Esc or Ctrl+C */
@@ -31559,7 +32146,9 @@ int Builtin_Cedit(wchar_t *args) {
         SetConsoleActiveScreenBuffer(hOut);
         CloseHandle(hAltBuffer);
     }
-    SetConsoleMode(hIn, origInMode);
+    if (gotInMode) {
+        SetConsoleMode(hIn, origInMode);
+    }
 
     /* Restore cursor position and original text attributes */
     SetConsoleCursorPosition(hOut, origCsbi.dwCursorPosition);
@@ -31743,8 +32332,8 @@ static bool GetGitBranch(wchar_t *outBranch, size_t maxLen) {
                     char *end = gd;
                     while (*end && *end != '\r' && *end != '\n') end++;
                     *end = '\0';
-                    wchar_t wgd[MAX_PATH_LEN];
-                    MultiByteToWideChar(CP_UTF8, 0, gd, -1, wgd, _countof(wgd));
+                    wchar_t wgd[MAX_PATH_LEN] = {0};
+                    if (MultiByteToWideChar(CP_UTF8, 0, gd, -1, wgd, _countof(wgd)) <= 0) return false;
                     if (wgd[1] == L':' || (wgd[0] == L'\\' && wgd[1] == L'\\')) {
                         swprintf_s(headPath, _countof(headPath), L"%s\\HEAD", wgd);
                     } else {
@@ -32343,11 +32932,11 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
 
         wchar_t promptLine[MAX_CMD_LEN + 64];
         if (searchLen == 0) {
-            swprintf_s(promptLine, _countof(promptLine), L"(reverse-i-search)`': ");
+            _snwprintf_s(promptLine, _countof(promptLine), _TRUNCATE, L"(reverse-i-search)`': ");
         } else if (foundMatch) {
-            swprintf_s(promptLine, _countof(promptLine), L"(reverse-i-search)`%s': %s", searchTerm, matchedCmd);
+            _snwprintf_s(promptLine, _countof(promptLine), _TRUNCATE, L"(reverse-i-search)`%s': %s", searchTerm, matchedCmd);
         } else {
-            swprintf_s(promptLine, _countof(promptLine), L"(failed reverse-i-search)`%s': ", searchTerm);
+            _snwprintf_s(promptLine, _countof(promptLine), _TRUNCATE, L"(failed reverse-i-search)`%s': ", searchTerm);
         }
         wprintf(L"%s", promptLine);
         fflush(stdout);
@@ -32561,8 +33150,10 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                         case L'3': if (_kbhit()) (void)_getwch(); ext = 83; break; /* Delete */
                         case L'1':
                             if (_kbhit()) {
-                                (void)_getwch();
-                                if (_kbhit()) {
+                                wint_t s2 = _getwch();
+                                if (s2 == L'~') {
+                                    ext = 71; /* Home */
+                                } else if (s2 == L';' && _kbhit()) {
                                     (void)_getwch();
                                     if (_kbhit()) {
                                         wint_t s5 = _getwch();
@@ -32586,7 +33177,8 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                 if (g_HistoryCount > 0) {
                     if (!hasPrefix && histIdx == g_HistoryCount) {
                         if (curPos > 0) {
-                            wcsncpy_s(prefixFilter, _countof(prefixFilter), outBuf, curPos);
+                            size_t copyLen = curPos < (_countof(prefixFilter) - 1) ? curPos : (_countof(prefixFilter) - 1);
+                            wcsncpy_s(prefixFilter, _countof(prefixFilter), outBuf, copyLen);
                             hasPrefix = true;
                         } else {
                             prefixFilter[0] = L'\0';
@@ -32817,8 +33409,21 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                 continue;
             }
 
-            /* Smart continuation: trailing backslash (POSIX line continuation) */
+            /* Smart continuation: trailing backslash (POSIX line continuation),
+               without hijacking Windows paths like 'cd E:\' or 'cd E:\Github\' */
+            bool isTrailingBackslashCont = false;
             if (len > 0 && outBuf[len - 1] == L'\\') {
+                if (len >= 2 && iswspace(outBuf[len - 2])) {
+                    const wchar_t *t = outBuf;
+                    while (*t && iswspace(*t)) t++;
+                    if (_wcsnicmp(t, L"cd ", 3) != 0 && _wcsnicmp(t, L"chdir ", 6) != 0 &&
+                        _wcsnicmp(t, L"pushd ", 6) != 0 && _wcsnicmp(t, L"dir ", 4) != 0 &&
+                        _wcsnicmp(t, L"ls ", 3) != 0) {
+                        isTrailingBackslashCont = true;
+                    }
+                }
+            }
+            if (isTrailingBackslashCont) {
                 len--;
                 outBuf[len] = L'\0';
                 curPos = len;
@@ -32837,7 +33442,7 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
             int parenDepth = 0;
             int braceDepth = 0;
             for (size_t i = 0; i < len; i++) {
-                if (outBuf[i] == L'^' || (outBuf[i] == L'\\' && i + 1 < len)) {
+                if (outBuf[i] == L'^' && !inDoubleQuote && !inSingleQuote && i + 1 < len) {
                     i++;
                     continue;
                 }
@@ -34022,7 +34627,13 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
             spRet = SearchPathW(NULL, firstTok, L".bat", _countof(resolvedPath), resolvedPath, NULL);
         }
         if (spRet > 0 && spRet < _countof(resolvedPath)) {
-            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti);
+            if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti) < 0) {
+                if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+                if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+                if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+                fwprintf(stderr, L"cmdc: command line too long\n");
+                return 1;
+            }
             pCmd = safeCmd;
         } else {
             for (size_t i = ti; p[i] != L'\0'; i++) {
@@ -34032,34 +34643,41 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
                         wcsncpy_s(candidate, _countof(candidate), p, i);
                         DWORD attr = GetFileAttributesW(candidate);
                         if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candidate, p + i);
-                            pCmd = safeCmd;
+                            if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candidate, p + i) >= 0) {
+                                pCmd = safeCmd;
+                            }
                             break;
                         }
                         wchar_t candExe[MAX_PATH_LEN] = {0};
-                        swprintf_s(candExe, _countof(candExe), L"%s.exe", candidate);
-                        attr = GetFileAttributesW(candExe);
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candExe, p + i);
-                            pCmd = safeCmd;
-                            break;
+                        if (swprintf_s(candExe, _countof(candExe), L"%s.exe", candidate) >= 0) {
+                            attr = GetFileAttributesW(candExe);
+                            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candExe, p + i) >= 0) {
+                                    pCmd = safeCmd;
+                                }
+                                break;
+                            }
                         }
                         /* Try .cmd and .bat for npm, pip, etc. */
                         wchar_t candCmd[MAX_PATH_LEN] = {0};
-                        swprintf_s(candCmd, _countof(candCmd), L"%s.cmd", candidate);
-                        attr = GetFileAttributesW(candCmd);
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candCmd, p + i);
-                            pCmd = safeCmd;
-                            break;
+                        if (swprintf_s(candCmd, _countof(candCmd), L"%s.cmd", candidate) >= 0) {
+                            attr = GetFileAttributesW(candCmd);
+                            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candCmd, p + i) >= 0) {
+                                    pCmd = safeCmd;
+                                }
+                                break;
+                            }
                         }
                         wchar_t candBat[MAX_PATH_LEN] = {0};
-                        swprintf_s(candBat, _countof(candBat), L"%s.bat", candidate);
-                        attr = GetFileAttributesW(candBat);
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candBat, p + i);
-                            pCmd = safeCmd;
-                            break;
+                        if (swprintf_s(candBat, _countof(candBat), L"%s.bat", candidate) >= 0) {
+                            attr = GetFileAttributesW(candBat);
+                            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candBat, p + i) >= 0) {
+                                    pCmd = safeCmd;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -34078,7 +34696,13 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
         wprintf(L"Memory allocation failed for process attributes.\n");
         return 1;
     }
-    InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+        free(attrList);
+        if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+        if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+        if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+        return 1;
+    }
 
     HANDLE inheritHandles[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
     /* Deduplicate: if any two handles are the same, only include unique ones */
@@ -34096,12 +34720,19 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
     if (inheritCount == 2 && inheritHandles[0] == inheritHandles[1]) {
         inheritCount = 1;
     }
-    UpdateProcThreadAttribute(
+    if (!UpdateProcThreadAttribute(
         attrList, 0,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         inheritHandles, (DWORD)(inheritCount * sizeof(HANDLE)),
         NULL, NULL
-    );
+    )) {
+        DeleteProcThreadAttributeList(attrList);
+        free(attrList);
+        if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+        if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+        if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+        return 1;
+    }
 
     STARTUPINFOEXW siEx = { 0 };
     siEx.StartupInfo = si;
@@ -34180,7 +34811,7 @@ int DispatchCommandInternal(wchar_t *cmdLine) {
 /* Dispatch recursion (chained definitions, env-prefix assignments, nested ExecuteCommand) goes through
    DispatchCommandInternalEx; capping it here keeps the stack well inside safe limits even under ASan instrumentation. */
 #define MAX_DISPATCH_DEPTH 16
-static int s_DispatchDepth = 0;
+static __declspec(thread) int s_DispatchDepth = 0;
 static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground);
 
 int DispatchCommandInternalEx(wchar_t *cmdLine, bool inBackground) {
@@ -34202,7 +34833,7 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
     while ((unsigned int)cmdLine[0] == 0xFEFF || (unsigned int)cmdLine[0] == 0xEFBB) {
         cmdLine = TrimWhitespace(cmdLine + 1);
     }
-    if ((unsigned char)cmdLine[0] == 0xEF && (unsigned char)cmdLine[1] == 0xBB && (unsigned char)cmdLine[2] == 0xBF) {
+    if ((unsigned int)cmdLine[0] == 0xEF && (unsigned int)cmdLine[1] == 0xBB && (unsigned int)cmdLine[2] == 0xBF) {
         cmdLine = TrimWhitespace(cmdLine + 3);
     }
 
@@ -34310,7 +34941,10 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
     for (size_t i = 0; i < _countof(g_Aliases); i++) {
         if (g_Aliases[i].used && _wcsicmp(g_Aliases[i].name, verb) == 0) {
             if (args && *args) {
-                swprintf_s(aliasExpanded, _countof(aliasExpanded), L"%s %s", g_Aliases[i].value, args);
+                if (swprintf_s(aliasExpanded, _countof(aliasExpanded), L"%s %s", g_Aliases[i].value, args) < 0) {
+                    fwprintf(stderr, L"cmdc: expanded alias too long\n");
+                    return 1;
+                }
             } else {
                 wcscpy_s(aliasExpanded, _countof(aliasExpanded), g_Aliases[i].value);
             }
@@ -34850,6 +35484,15 @@ static bool ReadRedirectionTarget(wchar_t **pCursor, wchar_t *outTok, size_t max
     return ti > 0;
 }
 
+static INIT_ONCE s_RedirLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION s_RedirLock;
+
+static BOOL CALLBACK InitRedirLock(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&s_RedirLock);
+    return TRUE;
+}
+
 int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     wchar_t *expanded = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
     wchar_t *cleanCmd = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
@@ -34903,6 +35546,8 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     } else {
         ExpandDualVariables(rawSegment, expanded, MAX_CMD_LEN);
         if (g_PosixNounsetError) {
+            free(expanded);
+            free(cleanCmd);
             return 1;
         }
     }
@@ -35005,6 +35650,7 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 wchar_t target[MAX_PATH_LEN] = {0};
                 if (!ReadRedirectionTarget(&p, target, _countof(target))) {
                     wprintf(L"The syntax of the command is incorrect.\n");
+                    if (tempHereStrFile[0]) _wremove(tempHereStrFile);
                     free(expanded);
                     free(cleanCmd);
                     return 1;
@@ -35029,6 +35675,7 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 wchar_t target[MAX_PATH_LEN] = {0};
                 if (!ReadRedirectionTarget(&p, target, _countof(target))) {
                     wprintf(L"The syntax of the command is incorrect.\n");
+                    if (tempHereStrFile[0]) _wremove(tempHereStrFile);
                     free(expanded);
                     free(cleanCmd);
                     return 1;
@@ -35051,23 +35698,33 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     int savedStdin = -1;
     int savedStdout = -1;
     int savedStderr = -1;
+    bool hasRedir = (inFile[0] || outFile[0] || errFile[0] || outToErr || errToOut);
+    if (hasRedir) {
+        InitOnceExecuteOnce(&s_RedirLockOnce, InitRedirLock, NULL, NULL);
+        EnterCriticalSection(&s_RedirLock);
+    }
 
     if (inFile[0]) {
         int inFd = -1;
         const wchar_t *inPath = (_wcsicmp(inFile, L"NUL") == 0) ? L"NUL" : inFile;
         if (_wsopen_s(&inFd, inPath, _O_RDONLY | _O_TEXT, _SH_DENYNO, 0) != 0 || inFd < 0) {
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
             wprintf(L"The system cannot find the file specified: %s\n", inFile);
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
             free(expanded);
             free(cleanCmd);
             return 1;
         }
         fflush(stdin);
         savedStdin = _dup(_fileno(stdin));
-        _dup2(inFd, _fileno(stdin));
+        if (savedStdin >= 0) {
+            _dup2(inFd, _fileno(stdin));
+            HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
+            SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetStdHandle(STD_INPUT_HANDLE, hIn);
+        }
         _close(inFd);
-        HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
-        SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetStdHandle(STD_INPUT_HANDLE, hIn);
     }
 
     if (outFile[0]) {
@@ -35086,44 +35743,80 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 }
                 SetStdHandle(STD_INPUT_HANDLE, hIn);
             }
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
             free(expanded);
             free(cleanCmd);
+            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
             return 1;
         }
         fflush(stdout);
         savedStdout = _dup(_fileno(stdout));
-        _dup2(outFd, _fileno(stdout));
+        if (savedStdout >= 0) {
+            _dup2(outFd, _fileno(stdout));
+            HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
+            SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetStdHandle(STD_OUTPUT_HANDLE, hOut);
+        }
         _close(outFd);
-        HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
-        SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetStdHandle(STD_OUTPUT_HANDLE, hOut);
     }
 
     if (errFile[0]) {
         int errFd = -1;
         const wchar_t *ePath = (_wcsicmp(errFile, L"NUL") == 0) ? L"NUL" : errFile;
         int flags = _O_WRONLY | _O_CREAT | (appendErr ? _O_APPEND : _O_TRUNC) | _O_TEXT;
-        if (_wsopen_s(&errFd, ePath, flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) == 0 && errFd >= 0) {
-            fflush(stderr);
-            savedStderr = _dup(_fileno(stderr));
+        if (_wsopen_s(&errFd, ePath, flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0 || errFd < 0) {
+            wprintf(L"Could not open error file: %s\n", errFile);
+            if (savedStdout != -1) {
+                _dup2(savedStdout, _fileno(stdout));
+                _close(savedStdout);
+                HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
+                if (hOut == INVALID_HANDLE_VALUE || hOut == NULL) {
+                    hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                }
+                SetStdHandle(STD_OUTPUT_HANDLE, hOut);
+            }
+            if (savedStdin != -1) {
+                _dup2(savedStdin, _fileno(stdin));
+                _close(savedStdin);
+                HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
+                if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
+                    hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                }
+                SetStdHandle(STD_INPUT_HANDLE, hIn);
+            }
+            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
+            free(expanded);
+            free(cleanCmd);
+            return 1;
+        }
+        fflush(stderr);
+        savedStderr = _dup(_fileno(stderr));
+        if (savedStderr >= 0) {
             _dup2(errFd, _fileno(stderr));
-            _close(errFd);
             HANDLE hErr = (HANDLE)_get_osfhandle(_fileno(stderr));
             SetHandleInformation(hErr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
             SetStdHandle(STD_ERROR_HANDLE, hErr);
         }
+        _close(errFd);
     }
 
     if (outToErr) {
         fflush(stdout);
         if (savedStdout == -1) savedStdout = _dup(_fileno(stdout));
-        _dup2(_fileno(stderr), _fileno(stdout));
-        SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+        if (savedStdout >= 0) {
+            _dup2(_fileno(stderr), _fileno(stdout));
+            SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+        }
     } else if (errToOut) {
         fflush(stderr);
         if (savedStderr == -1) savedStderr = _dup(_fileno(stderr));
-        _dup2(_fileno(stdout), _fileno(stderr));
-        SetStdHandle(STD_ERROR_HANDLE, GetStdHandle(STD_OUTPUT_HANDLE));
+        if (savedStderr >= 0) {
+            _dup2(_fileno(stdout), _fileno(stderr));
+            SetStdHandle(STD_ERROR_HANDLE, GetStdHandle(STD_OUTPUT_HANDLE));
+        }
     }
 
     bool wasGroup = false;
@@ -35222,6 +35915,9 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
         }
         SetStdHandle(STD_INPUT_HANDLE, hIn);
         clearerr(stdin);
+    }
+    if (hasRedir) {
+        LeaveCriticalSection(&s_RedirLock);
     }
 
     if (tempHereStrFile[0]) {
@@ -35424,7 +36120,16 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
         InitializeProcThreadAttributeList(NULL, 1, 0, &attrSize);
         PPROC_THREAD_ATTRIBUTE_LIST attrList = (PPROC_THREAD_ATTRIBUTE_LIST)malloc(attrSize);
         if (attrList) {
-            InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+                free(attrList);
+                spawnFailed = true;
+                if (openedIn) CloseHandle(hIn);
+                else SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, origInFlags);
+                if (openedOut) CloseHandle(hOut);
+                else SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, origOutFlags);
+                if (openedErr) CloseHandle(si.hStdError);
+                break;
+            }
             HANDLE inheritHandles[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
             /* Deduplicate: if any two handles are the same, only include unique ones */
             size_t inheritCount = 3;
@@ -35510,6 +36215,20 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
             if (pi[k].hThread) CloseHandle(pi[k].hThread);
         }
         lastRc = 1;
+    } else if (inBackground && stageCount > 0) {
+        size_t lastIdx = stageCount - 1;
+        for (size_t k = 0; k < lastIdx; k++) {
+            if (pi[k].hProcess) CloseHandle(pi[k].hProcess);
+            if (pi[k].hThread) CloseHandle(pi[k].hThread);
+        }
+        int jid = JobsAdd(pi[lastIdx].dwProcessId, pi[lastIdx].hProcess, pi[lastIdx].hThread, pipelineCmd, JOB_RUNNING);
+        if (jid > 0) {
+            wprintf(L"[%d] %lu\n", jid, pi[lastIdx].dwProcessId);
+        } else {
+            CloseHandle(pi[lastIdx].hProcess);
+            CloseHandle(pi[lastIdx].hThread);
+        }
+        lastRc = 0;
     } else {
         while (1) {
             DWORD waitRes = WaitForMultipleObjects((DWORD)procCount, hProcesses, TRUE, 50);
@@ -35561,7 +36280,7 @@ typedef enum ChainOp {
     CHAIN_BG
 } ChainOp;
 
-static int s_ExecDepth = 0;
+static __declspec(thread) int s_ExecDepth = 0;
 
 int ExecuteCommand(wchar_t *cmdLine) {
     cmdLine = TrimWhitespace(cmdLine);
@@ -36044,6 +36763,9 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"echo hi | rev",             L"ih",                 MatchExact,    0 },
     { L"echo abc | sed s/b/X/",     L"aXc",                MatchExact,    0 },
     { L"echo abc | grep b",         L"abc",                MatchExact,    0 },
+    { L"echo abc123 | findstr /R \"[0-9][0-9]*\"", L"abc123", MatchExact,    0 },
+    { L"echo aabbcc | tr -ds a b",  L"bcc",                MatchExact,    0 },
+    { L"echo x | awk \"{print 10 - 3 + 2}\"", L"9",        MatchExact,    0 },
     { L"if 1 == 1 echo yes",        L"yes",                MatchExact,    0 },
     { L"true && echo ok",           L"ok",                 MatchExact,    0 },
     { L"false || echo fb",          L"fb",                 MatchExact,    0 },

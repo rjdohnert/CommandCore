@@ -653,7 +653,6 @@ static void HighlightSyntaxLine(SyntaxLang lang, const wchar_t *line, size_t lin
             while (i < lineLen) {
                 if (line[i] == L'/' && i + 1 < lineLen && line[i+1] == L'/') break;
                 attrs[i++] = cPreproc;
-                i++;
             }
             continue;
         }
@@ -847,10 +846,14 @@ int Builtin_Cedit(wchar_t *args) {
     if (!isConsole) {
         HANDLE hCon = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (hCon != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(hCon, &origCsbi)) {
-            hOut = hCon;
-            isConsole = true;
-            openedConOut = true;
+        if (hCon != INVALID_HANDLE_VALUE) {
+            if (GetConsoleScreenBufferInfo(hCon, &origCsbi)) {
+                hOut = hCon;
+                isConsole = true;
+                openedConOut = true;
+            } else {
+                CloseHandle(hCon);
+            }
         }
     }
 
@@ -896,14 +899,17 @@ int Builtin_Cedit(wchar_t *args) {
 
     /* Disable VT input to receive raw scancodes via _getwch */
     DWORD origInMode = 0;
-    GetConsoleMode(hIn, &origInMode);
-    SetConsoleMode(hIn, origInMode & ~0x0200u /* ENABLE_VIRTUAL_TERMINAL_INPUT */);
+    BOOL gotInMode = GetConsoleMode(hIn, &origInMode);
+    if (gotInMode) {
+        SetConsoleMode(hIn, origInMode & ~0x0200u /* ENABLE_VIRTUAL_TERMINAL_INPUT */);
+    }
 
     CONSOLE_SCREEN_BUFFER_INFO csbi;
     GetConsoleScreenBufferInfo(hAltBuffer, &csbi);
 
-    size_t curRow = 0, curCol = 0, topRow = 0;
+    size_t curRow = 0, curCol = 0, topRow = 0, leftCol = 0;
     bool modified = false;
+    bool confirmDiscard = false;
     wchar_t statusMsg[128] = L"Ctrl+S: Save | Ctrl+Q or ESC: Exit";
 
     while (1) {
@@ -919,40 +925,45 @@ int Builtin_Cedit(wchar_t *args) {
 
         wchar_t rowBuf[512];
         DWORD written = 0;
+        SHORT capWidth = (winWidth < (SHORT)_countof(rowBuf)) ? winWidth : (SHORT)(_countof(rowBuf) - 1);
+        size_t availWidth = (capWidth > 7) ? (size_t)(capWidth - 7) : 1;
+        if (curCol < leftCol) leftCol = curCol;
+        if (curCol >= leftCol + availWidth) leftCol = curCol - availWidth + 1;
 
         /* Top header - always at row 0 of alt buffer */
-        swprintf_s(rowBuf, _countof(rowBuf), L" CEDIT - %s [%s]%s", filePath, GetSyntaxLangName(lang), modified ? L" [Modified]" : L"");
+        _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L" CEDIT - %s [%s]%s", filePath, GetSyntaxLangName(lang), modified ? L" [Modified]" : L"");
         size_t rlen = wcslen(rowBuf);
-        while (rlen < (size_t)winWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
+        while (rlen < (size_t)capWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
         rowBuf[rlen] = L'\0';
         COORD cTop = { 0, 0 };
-        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)winWidth, cTop, &written);
+        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)capWidth, cTop, &written);
         FillConsoleOutputAttribute(hAltBuffer, BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED, (DWORD)winWidth, cTop, &written);
 
         /* Lines - relative to row 1 of alt buffer */
         for (size_t r = 0; r < editRows; r++) {
             size_t docLine = topRow + r;
             COORD cLine = { 0, (SHORT)(1 + (SHORT)r) };
-            SHORT capWidth = (winWidth < 512) ? winWidth : 512;
             WORD attrBuf[512];
             for (SHORT k = 0; k < capWidth; k++) attrBuf[k] = csbi.wAttributes;
 
             if (docLine < lineArr->count && lineArr->lines[docLine]) {
-                /* Clamp formatted string to visible width to prevent CRT assertion on long lines */
+                /* Clamp formatted string to visible width with horizontal scroll offset */
+                size_t dLen = lineArr->lines[docLine]->length;
+                const wchar_t *visPtr = (leftCol < dLen) ? (lineArr->lines[docLine]->chars + leftCol) : L"";
                 size_t availChars = (capWidth > 7) ? (size_t)(capWidth - 7) : 0;
                 _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L"%4zu | %.*s",
-                             docLine + 1, (int)availChars, lineArr->lines[docLine]->chars);
+                             docLine + 1, (int)availChars, visPtr);
                 /* Gutter color */
                 for (size_t k = 0; k < 7 && k < (size_t)capWidth; k++) {
                     attrBuf[k] = (FOREGROUND_INTENSITY) | (csbi.wAttributes & (BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED | BACKGROUND_INTENSITY));
                 }
-                /* Syntax highlight code - clamp to capWidth to prevent buffer overflow */
-                size_t dLen = lineArr->lines[docLine]->length;
-                size_t renderLen = (dLen > (size_t)capWidth) ? (size_t)capWidth : dLen;
+                /* Syntax highlight code - highlight up to leftCol + availChars (clamped to CEDIT_LINE_CAP) */
+                size_t renderLen = (dLen > leftCol + availChars) ? (leftCol + availChars) : dLen;
+                if (renderLen > CEDIT_LINE_CAP) renderLen = CEDIT_LINE_CAP;
                 WORD synAttrs[CEDIT_LINE_CAP];
                 HighlightSyntaxLine(lang, lineArr->lines[docLine]->chars, renderLen, synAttrs, csbi.wAttributes);
-                for (size_t k = 0; k < renderLen && (7 + k) < (size_t)capWidth; k++) {
-                    attrBuf[7 + k] = synAttrs[k];
+                for (size_t k = 0; (leftCol + k) < renderLen && (7 + k) < (size_t)capWidth; k++) {
+                    attrBuf[7 + k] = synAttrs[leftCol + k];
                 }
             } else {
                 wcscpy_s(rowBuf, _countof(rowBuf), L"   ~ |");
@@ -968,17 +979,17 @@ int Builtin_Cedit(wchar_t *args) {
         }
 
         /* Status bar - at bottom row of alt buffer */
-        swprintf_s(rowBuf, _countof(rowBuf), L" Ln %zu/%zu, Col %zu | %s | %s",
-                   curRow + 1, lineArr->count, curCol + 1, GetSyntaxLangName(lang), statusMsg);
+        _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L" Ln %zu/%zu, Col %zu | %s | %s",
+                     curRow + 1, lineArr->count, curCol + 1, GetSyntaxLangName(lang), statusMsg);
         rlen = wcslen(rowBuf);
-        while (rlen < (size_t)winWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
+        while (rlen < (size_t)capWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
         rowBuf[rlen] = L'\0';
         COORD cBot = { 0, (SHORT)(winHeight - 1) };
-        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)winWidth, cBot, &written);
+        WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)capWidth, cBot, &written);
         FillConsoleOutputAttribute(hAltBuffer, BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED, (DWORD)winWidth, cBot, &written);
 
-        SHORT screenX = (SHORT)(7 + curCol);
-        if (screenX >= winWidth) screenX = (SHORT)(winWidth - 1);
+        SHORT screenX = (SHORT)(7 + (curCol - leftCol));
+        if (screenX >= capWidth) screenX = (SHORT)(capWidth - 1);
         COORD cCur = { screenX, (SHORT)(1 + (SHORT)(curRow - topRow)) };
         SetConsoleCursorPosition(hAltBuffer, cCur);
 
@@ -1027,22 +1038,23 @@ int Builtin_Cedit(wchar_t *args) {
             continue;
         }
         if (ch == 17 || ch == 27) { /* Ctrl+Q or ESC */
-            if (modified) {
+            if (modified && !confirmDiscard) {
                 wcscpy_s(statusMsg, _countof(statusMsg), L"Unsaved changes! Press Ctrl+Q/ESC again to discard, or Ctrl+S to save.");
-                modified = false;
+                confirmDiscard = true;
                 continue;
             }
             break;
         }
+        confirmDiscard = false;
         if (ch == 6) { /* Ctrl+F: In-file find */
             size_t fLen = 0;
             wchar_t findTerm[128] = {0};
             while (1) {
-                swprintf_s(rowBuf, _countof(rowBuf), L" Find: %s_", findTerm);
+                _snwprintf_s(rowBuf, _countof(rowBuf), _TRUNCATE, L" Find: %s_", findTerm);
                 rlen = wcslen(rowBuf);
-                while (rlen < (size_t)winWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
+                while (rlen < (size_t)capWidth && rlen + 1 < _countof(rowBuf)) rowBuf[rlen++] = L' ';
                 rowBuf[rlen] = L'\0';
-                WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)winWidth, cBot, &written);
+                WriteConsoleOutputCharacterW(hAltBuffer, rowBuf, (DWORD)capWidth, cBot, &written);
                 FillConsoleOutputAttribute(hAltBuffer, BACKGROUND_BLUE | BACKGROUND_GREEN | BACKGROUND_RED, (DWORD)winWidth, cBot, &written);
                 wint_t fKey = _getwch();
                 if (fKey == 27 || fKey == 3) { /* Esc or Ctrl+C */
@@ -1161,7 +1173,9 @@ int Builtin_Cedit(wchar_t *args) {
         SetConsoleActiveScreenBuffer(hOut);
         CloseHandle(hAltBuffer);
     }
-    SetConsoleMode(hIn, origInMode);
+    if (gotInMode) {
+        SetConsoleMode(hIn, origInMode);
+    }
 
     /* Restore cursor position and original text attributes */
     SetConsoleCursorPosition(hOut, origCsbi.dwCursorPosition);
@@ -1345,8 +1359,8 @@ static bool GetGitBranch(wchar_t *outBranch, size_t maxLen) {
                     char *end = gd;
                     while (*end && *end != '\r' && *end != '\n') end++;
                     *end = '\0';
-                    wchar_t wgd[MAX_PATH_LEN];
-                    MultiByteToWideChar(CP_UTF8, 0, gd, -1, wgd, _countof(wgd));
+                    wchar_t wgd[MAX_PATH_LEN] = {0};
+                    if (MultiByteToWideChar(CP_UTF8, 0, gd, -1, wgd, _countof(wgd)) <= 0) return false;
                     if (wgd[1] == L':' || (wgd[0] == L'\\' && wgd[1] == L'\\')) {
                         swprintf_s(headPath, _countof(headPath), L"%s\\HEAD", wgd);
                     } else {
@@ -1945,11 +1959,11 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
 
         wchar_t promptLine[MAX_CMD_LEN + 64];
         if (searchLen == 0) {
-            swprintf_s(promptLine, _countof(promptLine), L"(reverse-i-search)`': ");
+            _snwprintf_s(promptLine, _countof(promptLine), _TRUNCATE, L"(reverse-i-search)`': ");
         } else if (foundMatch) {
-            swprintf_s(promptLine, _countof(promptLine), L"(reverse-i-search)`%s': %s", searchTerm, matchedCmd);
+            _snwprintf_s(promptLine, _countof(promptLine), _TRUNCATE, L"(reverse-i-search)`%s': %s", searchTerm, matchedCmd);
         } else {
-            swprintf_s(promptLine, _countof(promptLine), L"(failed reverse-i-search)`%s': ", searchTerm);
+            _snwprintf_s(promptLine, _countof(promptLine), _TRUNCATE, L"(failed reverse-i-search)`%s': ", searchTerm);
         }
         wprintf(L"%s", promptLine);
         fflush(stdout);
@@ -2163,8 +2177,10 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                         case L'3': if (_kbhit()) (void)_getwch(); ext = 83; break; /* Delete */
                         case L'1':
                             if (_kbhit()) {
-                                (void)_getwch();
-                                if (_kbhit()) {
+                                wint_t s2 = _getwch();
+                                if (s2 == L'~') {
+                                    ext = 71; /* Home */
+                                } else if (s2 == L';' && _kbhit()) {
                                     (void)_getwch();
                                     if (_kbhit()) {
                                         wint_t s5 = _getwch();
@@ -2188,7 +2204,8 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                 if (g_HistoryCount > 0) {
                     if (!hasPrefix && histIdx == g_HistoryCount) {
                         if (curPos > 0) {
-                            wcsncpy_s(prefixFilter, _countof(prefixFilter), outBuf, curPos);
+                            size_t copyLen = curPos < (_countof(prefixFilter) - 1) ? curPos : (_countof(prefixFilter) - 1);
+                            wcsncpy_s(prefixFilter, _countof(prefixFilter), outBuf, copyLen);
                             hasPrefix = true;
                         } else {
                             prefixFilter[0] = L'\0';
@@ -2419,8 +2436,21 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                 continue;
             }
 
-            /* Smart continuation: trailing backslash (POSIX line continuation) */
+            /* Smart continuation: trailing backslash (POSIX line continuation),
+               without hijacking Windows paths like 'cd E:\' or 'cd E:\Github\' */
+            bool isTrailingBackslashCont = false;
             if (len > 0 && outBuf[len - 1] == L'\\') {
+                if (len >= 2 && iswspace(outBuf[len - 2])) {
+                    const wchar_t *t = outBuf;
+                    while (*t && iswspace(*t)) t++;
+                    if (_wcsnicmp(t, L"cd ", 3) != 0 && _wcsnicmp(t, L"chdir ", 6) != 0 &&
+                        _wcsnicmp(t, L"pushd ", 6) != 0 && _wcsnicmp(t, L"dir ", 4) != 0 &&
+                        _wcsnicmp(t, L"ls ", 3) != 0) {
+                        isTrailingBackslashCont = true;
+                    }
+                }
+            }
+            if (isTrailingBackslashCont) {
                 len--;
                 outBuf[len] = L'\0';
                 curPos = len;
@@ -2439,7 +2469,7 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
             int parenDepth = 0;
             int braceDepth = 0;
             for (size_t i = 0; i < len; i++) {
-                if (outBuf[i] == L'^' || (outBuf[i] == L'\\' && i + 1 < len)) {
+                if (outBuf[i] == L'^' && !inDoubleQuote && !inSingleQuote && i + 1 < len) {
                     i++;
                     continue;
                 }

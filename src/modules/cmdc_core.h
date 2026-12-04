@@ -38,7 +38,7 @@
 #include <stdarg.h>
 #include <crtdbg.h>
 
-#define CMDC_VERSION     L"2.6.5-2026"
+#define CMDC_VERSION     L"2.6.6-2026"
 #define MAX_CMD_LEN      8192
 #define MAX_PATH_LEN     4096
 #define MAX_PIPE_STAGES  32

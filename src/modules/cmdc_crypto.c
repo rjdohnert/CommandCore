@@ -256,6 +256,7 @@ int Builtin_Base64(wchar_t *args) {
     }
 
     if (!decode) {
+        int oldInMode = (f == stdin) ? _setmode(_fileno(stdin), _O_BINARY) : -1;
         uint8_t in[3];
         size_t n;
         while ((n = fread(in, 1, 3, f)) > 0) {
@@ -269,6 +270,7 @@ int Builtin_Base64(wchar_t *args) {
                     n > 2 ? (wchar_t)kBase64Alphabet[v & 0x3F] : L'=');
         }
         wprintf(L"\n");
+        if (oldInMode != -1) _setmode(_fileno(stdin), oldInMode);
     } else {
         fflush(stdout);
         int oldMode = _setmode(_fileno(stdout), _O_BINARY);

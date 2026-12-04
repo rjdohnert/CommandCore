@@ -16,6 +16,10 @@
 #define CMDC_DEFLATE_ERR_DATA   -1
 #define CMDC_DEFLATE_ERR_MEM    -2
 
+/* Compresses raw byte buffer using RFC 1951 fixed-Huffman + LZ77 deflate */
+int CmdcDeflateCompress(const uint8_t *in, size_t inLen,
+                        uint8_t **outBuf, size_t *outLen, size_t *outCap);
+
 /* Decompresses raw RFC 1951 deflate byte buffer (stored, fixed, and dynamic Huffman blocks) */
 int CmdcDeflateDecompress(const uint8_t *in, size_t inLen,
                           uint8_t **outBuf, size_t *outLen, size_t *outCap);

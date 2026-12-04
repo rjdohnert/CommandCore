@@ -127,6 +127,8 @@ static bool AppendOutByte(uint8_t **outBuf, size_t *outLen, size_t *outCap, uint
     if (*outLen >= *outCap) {
         if (*outLen >= CMDC_DEFLATE_MAX_OUTPUT) return false;
         size_t newCap = (*outCap == 0) ? 65536 : (*outCap * 2);
+        if (newCap > CMDC_DEFLATE_MAX_OUTPUT) newCap = CMDC_DEFLATE_MAX_OUTPUT;
+        if (newCap <= *outLen) return false;
         uint8_t *newBuf = (uint8_t *)realloc(*outBuf, newCap);
         if (!newBuf) return false;
         *outBuf = newBuf;
@@ -373,6 +375,7 @@ int CmdcZipDecompressStream(FILE *in, uint32_t compSize, uint16_t method, FILE *
 
         uint8_t *decBuf = NULL;
         size_t decLen = 0, decCap = (size_t)compSize * 2 + 1024;
+        if (decCap > CMDC_DEFLATE_MAX_OUTPUT) decCap = CMDC_DEFLATE_MAX_OUTPUT;
         int rc = CmdcDeflateDecompress(compBuf, compSize, &decBuf, &decLen, &decCap);
         free(compBuf);
         if (rc != CMDC_DEFLATE_OK || !decBuf) {
@@ -391,4 +394,158 @@ int CmdcZipDecompressStream(FILE *in, uint32_t compSize, uint16_t method, FILE *
     }
 
     return CMDC_DEFLATE_ERR_DATA;
+}
+
+/* ========================================================================= */
+/* RFC 1951 FIXED-HUFFMAN + LZ77 DEFLATE COMPRESSOR                          */
+/* ========================================================================= */
+
+typedef struct {
+    uint8_t **outBuf;
+    size_t *outLen;
+    size_t *outCap;
+    uint32_t bitBuf;
+    int bitCount;
+    bool oom;
+} BitWriter;
+
+static void BwWriteBits(BitWriter *bw, uint32_t val, int n) {
+    if (bw->oom || n <= 0) return;
+    bw->bitBuf |= (val & ((1u << n) - 1u)) << bw->bitCount;
+    bw->bitCount += n;
+    while (bw->bitCount >= 8) {
+        if (!AppendOutByte(bw->outBuf, bw->outLen, bw->outCap, (uint8_t)(bw->bitBuf & 0xFFu))) {
+            bw->oom = true;
+            return;
+        }
+        bw->bitBuf >>= 8;
+        bw->bitCount -= 8;
+    }
+}
+
+static void BwWriteHuffmanRev(BitWriter *bw, uint32_t code, int len) {
+    uint32_t rev = 0;
+    for (int i = 0; i < len; i++) {
+        rev = (rev << 1) | (code & 1u);
+        code >>= 1;
+    }
+    BwWriteBits(bw, rev, len);
+}
+
+static void BwWriteLitLenSym(BitWriter *bw, int sym) {
+    if (sym <= 143) {
+        BwWriteHuffmanRev(bw, (uint32_t)(0x30 + sym), 8);
+    } else if (sym <= 255) {
+        BwWriteHuffmanRev(bw, (uint32_t)(0x190 + (sym - 144)), 9);
+    } else if (sym <= 279) {
+        BwWriteHuffmanRev(bw, (uint32_t)(sym - 256), 7);
+    } else {
+        BwWriteHuffmanRev(bw, (uint32_t)(0xC0 + (sym - 280)), 8);
+    }
+}
+
+static void BwFlush(BitWriter *bw) {
+    if (!bw->oom && bw->bitCount > 0) {
+        if (!AppendOutByte(bw->outBuf, bw->outLen, bw->outCap, (uint8_t)(bw->bitBuf & 0xFFu))) {
+            bw->oom = true;
+        }
+        bw->bitBuf = 0;
+        bw->bitCount = 0;
+    }
+}
+
+int CmdcDeflateCompress(const uint8_t *in, size_t inLen,
+                        uint8_t **outBuf, size_t *outLen, size_t *outCap) {
+    if (!outBuf || !outLen || !outCap) return CMDC_DEFLATE_ERR_DATA;
+    *outLen = 0;
+    if (!*outBuf && *outCap > 0) {
+        *outBuf = (uint8_t *)malloc(*outCap);
+        if (!*outBuf) return CMDC_DEFLATE_ERR_MEM;
+    }
+
+    BitWriter bw = { outBuf, outLen, outCap, 0, 0, false };
+    /* BFINAL = 1, BTYPE = 01 (Fixed Huffman) */
+    BwWriteBits(&bw, 1, 1);
+    BwWriteBits(&bw, 1, 2);
+
+    if (in && inLen > 0) {
+        enum { HASH_SIZE = 32768, WIN_SIZE = 32768, WIN_MASK = 32767, MAX_CHAIN = 32 };
+        int32_t *head = (int32_t *)malloc(HASH_SIZE * sizeof(int32_t));
+        int32_t *prev = (int32_t *)malloc(WIN_SIZE * sizeof(int32_t));
+        if (!head || !prev) {
+            free(head);
+            free(prev);
+            return CMDC_DEFLATE_ERR_MEM;
+        }
+        for (size_t i = 0; i < HASH_SIZE; i++) head[i] = -1;
+        for (size_t i = 0; i < WIN_SIZE; i++) prev[i] = -1;
+
+        size_t pos = 0;
+        while (pos < inLen && !bw.oom) {
+            size_t bestLen = 0;
+            size_t bestDist = 0;
+
+            if (pos + 3 <= inLen) {
+                uint32_t h = (((uint32_t)in[pos] << 10) ^ ((uint32_t)in[pos + 1] << 5) ^ (uint32_t)in[pos + 2]) & (HASH_SIZE - 1);
+                int32_t cand = head[h];
+                int chain = 0;
+                size_t maxMatch = inLen - pos;
+                if (maxMatch > 258) maxMatch = 258;
+
+                while (cand >= 0 && chain < MAX_CHAIN) {
+                    size_t cpos = (size_t)cand;
+                    if (pos <= cpos || pos - cpos > WIN_SIZE) break;
+                    size_t dist = pos - cpos;
+                    if (in[cpos] == in[pos] && in[cpos + bestLen] == in[pos + bestLen]) {
+                        size_t m = 0;
+                        while (m < maxMatch && in[cpos + m] == in[pos + m]) m++;
+                        if (m >= 3 && m > bestLen) {
+                            bestLen = m;
+                            bestDist = dist;
+                            if (bestLen == maxMatch) break;
+                        }
+                    }
+                    cand = prev[cpos & WIN_MASK];
+                    chain++;
+                }
+
+                prev[pos & WIN_MASK] = head[h];
+                head[h] = (int32_t)pos;
+            }
+
+            if (bestLen >= 3) {
+                int lenIdx = 28;
+                while (lenIdx > 0 && kLenBase[lenIdx] > bestLen) lenIdx--;
+                BwWriteLitLenSym(&bw, 257 + lenIdx);
+                if (kLenExtra[lenIdx] > 0) {
+                    BwWriteBits(&bw, (uint32_t)(bestLen - kLenBase[lenIdx]), kLenExtra[lenIdx]);
+                }
+
+                int distIdx = 29;
+                while (distIdx > 0 && kDistBase[distIdx] > bestDist) distIdx--;
+                BwWriteHuffmanRev(&bw, (uint32_t)distIdx, 5);
+                if (kDistExtra[distIdx] > 0) {
+                    BwWriteBits(&bw, (uint32_t)(bestDist - kDistBase[distIdx]), kDistExtra[distIdx]);
+                }
+
+                for (size_t k = 1; k < bestLen; k++) {
+                    if (pos + k + 3 <= inLen) {
+                        uint32_t h = (((uint32_t)in[pos + k] << 10) ^ ((uint32_t)in[pos + k + 1] << 5) ^ (uint32_t)in[pos + k + 2]) & (HASH_SIZE - 1);
+                        prev[(pos + k) & WIN_MASK] = head[h];
+                        head[h] = (int32_t)(pos + k);
+                    }
+                }
+                pos += bestLen;
+            } else {
+                BwWriteLitLenSym(&bw, in[pos]);
+                pos++;
+            }
+        }
+        free(head);
+        free(prev);
+    }
+
+    BwWriteLitLenSym(&bw, 256); /* End of block */
+    BwFlush(&bw);
+    return bw.oom ? CMDC_DEFLATE_ERR_MEM : CMDC_DEFLATE_OK;
 }

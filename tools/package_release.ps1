@@ -7,7 +7,7 @@ Set-Location $repoRoot
 
 # Detect version dynamically from src/modules/cmdc_core.h
 $coreH = Join-Path $repoRoot "src\modules\cmdc_core.h"
-$version = "2.6.5-2026"
+$version = "2.6.6-2026"
 if (Test-Path $coreH) {
     $content = Get-Content $coreH -Raw
     if ($content -match '#define\s+CMDC_VERSION\s+L?"([^"]+)"') {
