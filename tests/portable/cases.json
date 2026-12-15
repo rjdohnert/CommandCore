@@ -1,0 +1,114 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "quoting-basic",
+      "category": "quoting",
+      "script": "quoting.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "<single quoted>|<double quoted two words>|<escaped value>|<$word>\n",
+      "stderr": ""
+    },
+    {
+      "id": "empty-arguments",
+      "category": "empty_args",
+      "script": "empty_args.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "<>|<two words>|<3>\n",
+      "stderr": ""
+    },
+    {
+      "id": "quoted-at-arguments",
+      "category": "at_args",
+      "script": "at_args.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "[one]\n[]\n[three words]\ncount=3\n",
+      "stderr": ""
+    },
+    {
+      "id": "ifs-splitting",
+      "category": "ifs",
+      "script": "ifs.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "<one>\n<two>\n<three>\n",
+      "stderr": ""
+    },
+    {
+      "id": "pathname-expansion",
+      "category": "globbing",
+      "script": "globbing.sh",
+      "files": ["alpha.txt", "beta.txt", "not-a-match.log"],
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "alpha.txt\nbeta.txt\nliteral=*.txt\n",
+      "stderr": ""
+    },
+    {
+      "id": "variable-export",
+      "category": "variables_export",
+      "script": "variables_export.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "local\nvisible\n",
+      "stderr": ""
+    },
+    {
+      "id": "subshell-isolation",
+      "category": "subshells",
+      "script": "subshells.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "outside\n",
+      "stderr": ""
+    },
+    {
+      "id": "pipeline-status",
+      "category": "pipelines",
+      "script": "pipelines.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "LOWER-CASE\n",
+      "stderr": ""
+    },
+    {
+      "id": "heredoc-expansion",
+      "category": "here_docs",
+      "script": "heredocs.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "plain\nexpanded\n",
+      "stderr": ""
+    },
+    {
+      "id": "function-call",
+      "category": "functions",
+      "script": "functions.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "alpha/beta\n",
+      "stderr": ""
+    },
+    {
+      "id": "loop-break-continue",
+      "category": "loop_control",
+      "script": "loop_control.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "1\n3\ncount=3\n",
+      "stderr": ""
+    },
+    {
+      "id": "last-status",
+      "category": "status",
+      "script": "status.sh",
+      "commandcore": {"support": "supported"},
+      "status": 0,
+      "stdout": "1:0\n",
+      "stderr": ""
+    }
+  ]
+}

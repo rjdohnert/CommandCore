@@ -76,8 +76,8 @@ if ($Compiler -eq "auto") {
 Write-Host "[CommandCore] Selected compiler: $Compiler ($Config build)" -ForegroundColor Cyan
 
 # Compiler flags
-$libs = @("-lws2_32", "-lwininet", "-ladvapi32", "-luser32", "-lshell32")
-$clLibs = @("ws2_32.lib", "wininet.lib", "advapi32.lib", "user32.lib", "shell32.lib")
+$libs = @("-lws2_32", "-ladvapi32")
+$clLibs = @("ws2_32.lib", "advapi32.lib")
 
 if ($Compiler -eq "clang" -or $Compiler -eq "gcc") {
     $cflags = @("-Wall", "-Wextra", "-I$modulesDir")

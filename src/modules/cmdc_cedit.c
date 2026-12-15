@@ -1192,18 +1192,31 @@ int Builtin_Cedit(wchar_t *args) {
 /* COMMAND HISTORY SERVICES                                                  */
 /* ========================================================================= */
 
+void HistoryCleanup(void) {
+    for (size_t i = 0; i < HISTORY_SIZE; i++) {
+        free(g_CommandHistory[i]);
+        g_CommandHistory[i] = NULL;
+    }
+    g_HistoryStart = 0;
+    g_HistoryCount = 0;
+}
+
 void AddHistoryEntry(const wchar_t *cmd) {
     if (!cmd || !*cmd) return;
     if (g_HistoryCount > 0) {
         size_t lastSlot = (g_HistoryStart + g_HistoryCount - 1) % HISTORY_SIZE;
-        if (wcscmp(g_CommandHistory[lastSlot], cmd) == 0) return;
+        if (g_CommandHistory[lastSlot] && wcscmp(g_CommandHistory[lastSlot], cmd) == 0) return;
     }
+    wchar_t *copy = _wcsdup(cmd);
+    if (!copy) return;
     if (g_HistoryCount < HISTORY_SIZE) {
         size_t slot = (g_HistoryStart + g_HistoryCount) % HISTORY_SIZE;
-        wcscpy_s(g_CommandHistory[slot], MAX_CMD_LEN, cmd);
+        free(g_CommandHistory[slot]);
+        g_CommandHistory[slot] = copy;
         g_HistoryCount++;
     } else {
-        wcscpy_s(g_CommandHistory[g_HistoryStart], MAX_CMD_LEN, cmd);
+        free(g_CommandHistory[g_HistoryStart]);
+        g_CommandHistory[g_HistoryStart] = copy;
         g_HistoryStart = (g_HistoryStart + 1) % HISTORY_SIZE;
     }
 }
@@ -1269,6 +1282,7 @@ void SaveHistoryFile(void) {
     if (_wfopen_s(&f, path, L"wt, ccs=UTF-8") != 0 || !f) return;
     for (size_t i = 0; i < g_HistoryCount; i++) {
         size_t slot = (g_HistoryStart + i) % HISTORY_SIZE;
+        if (!g_CommandHistory[slot]) continue;
         wchar_t masked[MAX_CMD_LEN];
         if (IsSensitiveHistoryLine(g_CommandHistory[slot], masked, _countof(masked))) {
             fputws(masked, f);
@@ -1284,8 +1298,7 @@ int Builtin_History(wchar_t *args) {
     if (args) {
         wchar_t *trimmed = TrimWhitespace(args);
         if (_wcsicmp(trimmed, L"-c") == 0 || _wcsicmp(trimmed, L"/c") == 0) {
-            g_HistoryCount = 0;
-            g_HistoryStart = 0;
+            HistoryCleanup();
             SaveHistoryFile();
             wprintf(L"Command history cleared.\n");
             return 0;
@@ -1294,11 +1307,15 @@ int Builtin_History(wchar_t *args) {
             long long entryNum = 0;
             if (ParseSignedInteger(TrimWhitespace(trimmed + 3), &entryNum) && entryNum >= 1 && (size_t)entryNum <= g_HistoryCount) {
                 size_t delIdx = (size_t)entryNum - 1;
+                size_t delSlot = (g_HistoryStart + delIdx) % HISTORY_SIZE;
+                free(g_CommandHistory[delSlot]);
                 for (size_t i = delIdx; i + 1 < g_HistoryCount; i++) {
                     size_t s1 = (g_HistoryStart + i) % HISTORY_SIZE;
                     size_t s2 = (g_HistoryStart + i + 1) % HISTORY_SIZE;
-                    wcscpy_s(g_CommandHistory[s1], MAX_CMD_LEN, g_CommandHistory[s2]);
+                    g_CommandHistory[s1] = g_CommandHistory[s2];
                 }
+                size_t lastSlot = (g_HistoryStart + g_HistoryCount - 1) % HISTORY_SIZE;
+                g_CommandHistory[lastSlot] = NULL;
                 g_HistoryCount--;
                 SaveHistoryFile();
                 return 0;
@@ -1312,7 +1329,9 @@ int Builtin_History(wchar_t *args) {
             size_t start = (g_HistoryCount > (size_t)n) ? (g_HistoryCount - (size_t)n) : 0;
             for (size_t i = start; i < g_HistoryCount; i++) {
                 size_t slot = (g_HistoryStart + i) % HISTORY_SIZE;
-                wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+                if (g_CommandHistory[slot]) {
+                    wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+                }
             }
             return 0;
         }
@@ -1320,7 +1339,9 @@ int Builtin_History(wchar_t *args) {
 
     for (size_t i = 0; i < g_HistoryCount; i++) {
         size_t slot = (g_HistoryStart + i) % HISTORY_SIZE;
-        wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+        if (g_CommandHistory[slot]) {
+            wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+        }
     }
     return 0;
 }
@@ -1996,7 +2017,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
                 bool nextFound = false;
                 for (size_t i = searchHistIdx; i > 0; i--) {
                     size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                    if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                    if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                         searchHistIdx = i - 1;
                         wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                         foundMatch = true;
@@ -2008,7 +2029,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
                     /* Wrap around from top */
                     for (size_t i = g_HistoryCount; i > searchHistIdx + 1; i--) {
                         size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                        if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                        if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                             searchHistIdx = i - 1;
                             wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                             foundMatch = true;
@@ -2052,7 +2073,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
                 if (searchLen > 0) {
                     for (size_t i = g_HistoryCount; i > 0; i--) {
                         size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                        if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                        if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                             searchHistIdx = i - 1;
                             wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                             foundMatch = true;
@@ -2096,7 +2117,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
             foundMatch = false;
             for (size_t i = g_HistoryCount; i > 0; i--) {
                 size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                     searchHistIdx = i - 1;
                     wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                     foundMatch = true;
@@ -2217,7 +2238,7 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     while (cand > 0) {
                         cand--;
                         size_t slot = (g_HistoryStart + cand) % HISTORY_SIZE;
-                        if (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0) {
+                        if (g_CommandHistory[slot] && (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0)) {
                             histIdx = cand;
                             found = true;
                             break;
@@ -2226,7 +2247,9 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     if (found) {
                         if (!useConsole) ClearVisualLine(curPos, len);
                         size_t slot = (g_HistoryStart + histIdx) % HISTORY_SIZE;
-                        wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        if (g_CommandHistory[slot]) {
+                            wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        }
                         len = wcslen(outBuf);
                         curPos = len;
                         if (useConsole) {
@@ -2244,7 +2267,7 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     while (cand + 1 < g_HistoryCount) {
                         cand++;
                         size_t slot = (g_HistoryStart + cand) % HISTORY_SIZE;
-                        if (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0) {
+                        if (g_CommandHistory[slot] && (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0)) {
                             histIdx = cand;
                             found = true;
                             break;
@@ -2253,7 +2276,9 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     if (!useConsole) ClearVisualLine(curPos, len);
                     if (found) {
                         size_t slot = (g_HistoryStart + histIdx) % HISTORY_SIZE;
-                        wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        if (g_CommandHistory[slot]) {
+                            wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        }
                         len = wcslen(outBuf);
                         curPos = len;
                     } else {

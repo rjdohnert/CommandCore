@@ -11,12 +11,15 @@
 #define CMDC_CORE_UTILS_H
 
 #include "cmdc_core.h"
+#include "cmdc_posix_portable.h"
+#include "cmdc_path_cache.h"
 
 bool ParsePathPair(wchar_t *args, wchar_t *source, wchar_t *destination);
 bool ParseUnsignedCount(const wchar_t *text, unsigned long long *value);
 bool MatchWildcard(const wchar_t *pat, const wchar_t *str);
 void EnsureExtendedPathPrefix(wchar_t *path, size_t maxLen);
 void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize);
+bool ExpandPosixCommandWords(const wchar_t *src, wchar_t *dst, size_t dstSize);
 
 /* ========================================================================= */
 /* DYNAMIC STRING BUILDER                                                   */

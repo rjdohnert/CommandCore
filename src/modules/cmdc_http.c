@@ -9,6 +9,7 @@
 
 #include "cmdc_sys_net.h"
 #include "cmdc_core_utils.h"
+#include "cmdc_crypto.h"
 
 typedef LPVOID (WINAPI *PFN_InternetOpenW)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef LPVOID (WINAPI *PFN_InternetConnectW)(LPVOID, LPCWSTR, WORD, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR);
@@ -18,6 +19,318 @@ typedef BOOL   (WINAPI *PFN_HttpQueryInfoW)(LPVOID, DWORD, LPVOID, LPDWORD, LPDW
 typedef BOOL   (WINAPI *PFN_InternetSetOptionW)(LPVOID, DWORD, LPVOID, DWORD);
 typedef BOOL   (WINAPI *PFN_InternetReadFile)(LPVOID, LPVOID, DWORD, LPDWORD);
 typedef BOOL   (WINAPI *PFN_InternetCloseHandle)(LPVOID);
+
+static void ApplyRequestCredentials(PFN_InternetSetOptionW setOption,
+                                    LPVOID request, wchar_t *userPass) {
+    if (!setOption || !request || !userPass || !*userPass) return;
+    wchar_t *colon = wcschr(userPass, L':');
+    if (!colon) return;
+    *colon = L'\0';
+    setOption(request, 40, userPass,
+              (DWORD)(wcslen(userPass) + 1) * sizeof(wchar_t));
+    setOption(request, 41, colon + 1,
+              (DWORD)(wcslen(colon + 1) + 1) * sizeof(wchar_t));
+    *colon = L':';
+}
+
+static void BytesToHexLower(const uint8_t *bytes, size_t len, char *outHex) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        outHex[i * 2 + 0] = hex[(bytes[i] >> 4) & 0x0F];
+        outHex[i * 2 + 1] = hex[bytes[i] & 0x0F];
+    }
+    outHex[len * 2] = '\0';
+}
+
+/* Computes AWS Signature Version 4 headers using pure-C SHA-256 & HMAC-SHA256. */
+static bool ApplyAwsSigV4Headers(const wchar_t *sigv4Spec, const wchar_t *methodW,
+                                  const wchar_t *hostW, WORD port, const wchar_t *urlPathW,
+                                  const char *body, DWORD bodyLen,
+                                  const wchar_t *userPassW,
+                                  wchar_t *customHeaders, size_t headersCap) {
+    if (!sigv4Spec || !*sigv4Spec || !methodW || !hostW || !urlPathW || !customHeaders) return false;
+
+    /* Parse aws:amz:<region>:<service> or <region>:<service> */
+    char specA[256] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, sigv4Spec, -1, specA, (int)sizeof(specA), NULL, NULL);
+    const char *region = NULL;
+    const char *service = NULL;
+    char *parts[4] = {0};
+    int partCount = 0;
+    char *p = specA;
+    while (p && partCount < 4) {
+        parts[partCount++] = p;
+        char *c = strchr(p, ':');
+        if (c) { *c = '\0'; p = c + 1; } else { p = NULL; }
+    }
+    if (partCount >= 4) {
+        region = parts[2];
+        service = parts[3];
+    } else if (partCount == 2) {
+        region = parts[0];
+        service = parts[1];
+    } else {
+        return false;
+    }
+    if (!region || !*region || !service || !*service) return false;
+
+    /* Read credentials from -u ACCESS:SECRET or environment variables */
+    char accessKey[256] = {0};
+    char secretKey[512] = {0};
+    char sessionToken[2048] = {0};
+    if (userPassW && *userPassW) {
+        char upA[768] = {0};
+        WideCharToMultiByte(CP_UTF8, 0, userPassW, -1, upA, (int)sizeof(upA), NULL, NULL);
+        char *colon = strchr(upA, ':');
+        if (colon) {
+            *colon = '\0';
+            strncpy_s(accessKey, sizeof(accessKey), upA, _TRUNCATE);
+            strncpy_s(secretKey, sizeof(secretKey), colon + 1, _TRUNCATE);
+        }
+    }
+    if (!accessKey[0]) GetEnvironmentVariableA("AWS_ACCESS_KEY_ID", accessKey, (DWORD)sizeof(accessKey));
+    if (!secretKey[0]) GetEnvironmentVariableA("AWS_SECRET_ACCESS_KEY", secretKey, (DWORD)sizeof(secretKey));
+    GetEnvironmentVariableA("AWS_SESSION_TOKEN", sessionToken, (DWORD)sizeof(sessionToken));
+    if (!accessKey[0] || !secretKey[0]) {
+        fwprintf(stderr, L"curl: --aws-sigv4 requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or -u ACCESS:SECRET)\n");
+        return false;
+    }
+
+    SYSTEMTIME st;
+    GetSystemTime(&st);
+    char amzDate[32], dateStamp[16];
+    _snprintf_s(amzDate, sizeof(amzDate), _TRUNCATE, "%04d%02d%02dT%02d%02d%02dZ",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    _snprintf_s(dateStamp, sizeof(dateStamp), _TRUNCATE, "%04d%02d%02d",
+                st.wYear, st.wMonth, st.wDay);
+
+    uint8_t payloadHash[32];
+    CmdcSha256(body ? (const uint8_t *)body : (const uint8_t *)"", body ? (size_t)bodyLen : 0, payloadHash);
+    char payloadHex[65];
+    BytesToHexLower(payloadHash, 32, payloadHex);
+
+    char methodA[32] = {0}, hostA[512] = {0}, fullPathA[2048] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, methodW, -1, methodA, (int)sizeof(methodA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, hostW, -1, hostA, (int)sizeof(hostA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, urlPathW, -1, fullPathA, (int)sizeof(fullPathA), NULL, NULL);
+
+    char hostHdr[544];
+    if (port != 80 && port != 443) {
+        _snprintf_s(hostHdr, sizeof(hostHdr), _TRUNCATE, "%s:%u", hostA, (unsigned)port);
+    } else {
+        strncpy_s(hostHdr, sizeof(hostHdr), hostA, _TRUNCATE);
+    }
+
+    char *qmark = strchr(fullPathA, '?');
+    const char *canonUri = fullPathA[0] ? fullPathA : "/";
+    const char *canonQuery = "";
+    if (qmark) {
+        *qmark = '\0';
+        canonQuery = qmark + 1;
+    }
+
+    char canonHeaders[3072];
+    char signedHeaders[128];
+    if (sessionToken[0]) {
+        _snprintf_s(canonHeaders, sizeof(canonHeaders), _TRUNCATE,
+                    "host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\nx-amz-security-token:%s\n",
+                    hostHdr, payloadHex, amzDate, sessionToken);
+        strcpy_s(signedHeaders, sizeof(signedHeaders), "host;x-amz-content-sha256;x-amz-date;x-amz-security-token");
+    } else {
+        _snprintf_s(canonHeaders, sizeof(canonHeaders), _TRUNCATE,
+                    "host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
+                    hostHdr, payloadHex, amzDate);
+        strcpy_s(signedHeaders, sizeof(signedHeaders), "host;x-amz-content-sha256;x-amz-date");
+    }
+
+    char canonReq[4096];
+    _snprintf_s(canonReq, sizeof(canonReq), _TRUNCATE, "%s\n%s\n%s\n%s\n%s\n%s",
+                methodA, canonUri, canonQuery, canonHeaders, signedHeaders, payloadHex);
+    uint8_t canonReqHash[32];
+    CmdcSha256((const uint8_t *)canonReq, strlen(canonReq), canonReqHash);
+    char canonReqHex[65];
+    BytesToHexLower(canonReqHash, 32, canonReqHex);
+
+    char scope[256];
+    _snprintf_s(scope, sizeof(scope), _TRUNCATE, "%s/%s/%s/aws4_request", dateStamp, region, service);
+    char strToSign[512];
+    _snprintf_s(strToSign, sizeof(strToSign), _TRUNCATE, "AWS4-HMAC-SHA256\n%s\n%s\n%s",
+                amzDate, scope, canonReqHex);
+
+    char aws4Secret[520];
+    _snprintf_s(aws4Secret, sizeof(aws4Secret), _TRUNCATE, "AWS4%s", secretKey);
+    uint8_t kDate[32], kRegion[32], kService[32], kSigning[32], sig[32];
+    CmdcHmacSha256((const uint8_t *)aws4Secret, strlen(aws4Secret), (const uint8_t *)dateStamp, strlen(dateStamp), kDate);
+    CmdcHmacSha256(kDate, 32, (const uint8_t *)region, strlen(region), kRegion);
+    CmdcHmacSha256(kRegion, 32, (const uint8_t *)service, strlen(service), kService);
+    CmdcHmacSha256(kService, 32, (const uint8_t *)"aws4_request", 12, kSigning);
+    CmdcHmacSha256(kSigning, 32, (const uint8_t *)strToSign, strlen(strToSign), sig);
+    SecureZeroMemory(aws4Secret, sizeof(aws4Secret));
+    SecureZeroMemory(secretKey, sizeof(secretKey));
+
+    char sigHex[65];
+    BytesToHexLower(sig, 32, sigHex);
+
+    char authLineA[4096];
+    _snprintf_s(authLineA, sizeof(authLineA), _TRUNCATE,
+                "X-Amz-Date: %s\r\nX-Amz-Content-Sha256: %s\r\n%s%s%s"
+                "Authorization: AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s\r\n",
+                amzDate, payloadHex,
+                sessionToken[0] ? "X-Amz-Security-Token: " : "",
+                sessionToken[0] ? sessionToken : "",
+                sessionToken[0] ? "\r\n" : "",
+                accessKey, scope, signedHeaders, sigHex);
+
+    wchar_t authLineW[4096] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, authLineA, -1, authLineW, (int)_countof(authLineW));
+    if (wcslen(customHeaders) + wcslen(authLineW) + 1 < headersCap) {
+        wcscat_s(customHeaders, headersCap, authLineW);
+        return true;
+    }
+    return false;
+}
+
+/* Executes an HTTP/1.1 request over a Windows named pipe (e.g. Docker Engine). */
+static int ExecuteNamedPipeHttpRequest(const wchar_t *socketPath, const wchar_t *methodW,
+                                       const wchar_t *hostW, const wchar_t *urlPathW,
+                                       const wchar_t *customHeadersW, const char *body, DWORD bodyLen,
+                                       const wchar_t *outPath, bool includeHeaders,
+                                       bool headOnly, bool failOnError, bool silent) {
+    wchar_t pipePath[MAX_PATH_LEN] = {0};
+    if (_wcsicmp(socketPath, L"/var/run/docker.sock") == 0 ||
+        _wcsnicmp(socketPath, L"npipe:////./pipe/", 17) == 0) {
+        if (_wcsnicmp(socketPath, L"npipe:////./pipe/", 17) == 0) {
+            swprintf_s(pipePath, _countof(pipePath), L"\\\\.\\pipe\\%s", socketPath + 17);
+        } else {
+            wcscpy_s(pipePath, _countof(pipePath), L"\\\\.\\pipe\\docker_engine");
+        }
+    } else {
+        wcscpy_s(pipePath, _countof(pipePath), socketPath);
+    }
+
+    HANDLE hPipe = CreateFileW(pipePath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hPipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+        if (WaitNamedPipeW(pipePath, 5000)) {
+            hPipe = CreateFileW(pipePath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        }
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        if (!silent) fwprintf(stderr, L"curl: failed to connect to pipe '%s' (error %lu)\n", pipePath, GetLastError());
+        return 7;
+    }
+
+    char methodA[32] = {0}, hostA[512] = {0}, pathA[2048] = {0}, hdrsA[4096] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, methodW, -1, methodA, (int)sizeof(methodA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, hostW[0] ? hostW : L"localhost", -1, hostA, (int)sizeof(hostA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, urlPathW[0] ? urlPathW : L"/", -1, pathA, (int)sizeof(pathA), NULL, NULL);
+    if (customHeadersW && *customHeadersW) {
+        WideCharToMultiByte(CP_UTF8, 0, customHeadersW, -1, hdrsA, (int)sizeof(hdrsA), NULL, NULL);
+    }
+
+    char reqHead[8192];
+    int reqHeadLen = _snprintf_s(reqHead, sizeof(reqHead), _TRUNCATE,
+                                 "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s%s\r\n",
+                                 methodA, pathA, hostA,
+                                 bodyLen > 0 ? "" : "",
+                                 hdrsA);
+    if (bodyLen > 0) {
+        char clLine[64];
+        _snprintf_s(clLine, sizeof(clLine), _TRUNCATE, "Content-Length: %lu\r\n", (unsigned long)bodyLen);
+        reqHeadLen = _snprintf_s(reqHead, sizeof(reqHead), _TRUNCATE,
+                                 "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s%s\r\n",
+                                 methodA, pathA, hostA, clLine, hdrsA);
+    }
+
+    DWORD written = 0;
+    if (reqHeadLen <= 0 || !WriteFile(hPipe, reqHead, (DWORD)reqHeadLen, &written, NULL) ||
+        (bodyLen > 0 && body && !WriteFile(hPipe, body, bodyLen, &written, NULL))) {
+        CloseHandle(hPipe);
+        if (!silent) fwprintf(stderr, L"curl: write failed on pipe '%s'\n", pipePath);
+        return 55;
+    }
+
+    size_t cap = 65536, total = 0;
+    char *resp = (char *)malloc(cap);
+    if (!resp) { CloseHandle(hPipe); return 1; }
+    DWORD nRead = 0;
+    char buf[8192];
+    while (ReadFile(hPipe, buf, sizeof(buf), &nRead, NULL) && nRead > 0) {
+        if (total + nRead + 1 > cap) {
+            size_t newCap = cap * 2;
+            while (newCap < total + nRead + 1) newCap *= 2;
+            char *tmp = (char *)realloc(resp, newCap);
+            if (!tmp) { free(resp); CloseHandle(hPipe); return 1; }
+            resp = tmp;
+            cap = newCap;
+        }
+        memcpy(resp + total, buf, nRead);
+        total += nRead;
+    }
+    resp[total] = '\0';
+    CloseHandle(hPipe);
+
+    char *hdrEnd = strstr(resp, "\r\n\r\n");
+    size_t hdrBytes = hdrEnd ? (size_t)(hdrEnd - resp + 4) : total;
+    const char *respBody = hdrEnd ? (hdrEnd + 4) : "";
+    size_t respBodyLen = hdrEnd ? (total - hdrBytes) : 0;
+
+    int statusCode = 200;
+    const char *sp = strchr(resp, ' ');
+    if (sp) statusCode = atoi(sp + 1);
+    if (failOnError && statusCode >= 400) {
+        free(resp);
+        if (!silent) fwprintf(stderr, L"curl: (22) The requested URL returned error: %d\n", statusCode);
+        return 22;
+    }
+
+    FILE *outF = NULL;
+    if (outPath && *outPath) {
+        if (_wfopen_s(&outF, outPath, L"wb") != 0 || !outF) {
+            free(resp);
+            return 23;
+        }
+    } else {
+        outF = stdout;
+    }
+
+    if (includeHeaders || headOnly) {
+        fwrite(resp, 1, hdrBytes, outF);
+    }
+    if (!headOnly && respBodyLen > 0) {
+        /* Handle chunked transfer encoding if present */
+        bool isChunked = false;
+        for (size_t i = 0; i + 17 < hdrBytes; i++) {
+            if (_strnicmp(resp + i, "Transfer-Encoding:", 18) == 0) {
+                const char *eol = strstr(resp + i, "\r\n");
+                size_t lineLen = eol ? (size_t)(eol - (resp + i)) : (hdrBytes - i);
+                for (size_t j = 0; j + 6 < lineLen; j++) {
+                    if (_strnicmp(resp + i + j, "chunked", 7) == 0) { isChunked = true; break; }
+                }
+            }
+        }
+        if (isChunked) {
+            const char *cp = respBody;
+            const char *cend = respBody + respBodyLen;
+            while (cp < cend) {
+                char *next = NULL;
+                unsigned long chunkSz = strtoul(cp, &next, 16);
+                if (!next || next == cp) break;
+                const char *crlf = strstr(next, "\r\n");
+                if (!crlf) break;
+                cp = crlf + 2;
+                if (chunkSz == 0 || cp + chunkSz > cend) break;
+                fwrite(cp, 1, chunkSz, outF);
+                cp += chunkSz + 2;
+            }
+        } else {
+            fwrite(respBody, 1, respBodyLen, outF);
+        }
+    }
+
+    if (outPath && *outPath) fclose(outF);
+    free(resp);
+    return 0;
+}
 
 /* Rejects names that could escape the target directory or address a Windows device. */
 static bool IsSafeRemoteFileName(const wchar_t *name) {
@@ -41,6 +354,69 @@ static bool IsSafeRemoteFileName(const wchar_t *name) {
     return true;
 }
 
+static void FilterRedirectHeaders(const wchar_t *source, wchar_t *out, size_t outCap) {
+    out[0] = L'\0';
+    const wchar_t *line = source;
+    while (line && *line) {
+        const wchar_t *end = wcsstr(line, L"\r\n");
+        size_t lineLen = end ? (size_t)(end - line) : wcslen(line);
+        bool sensitive =
+            (lineLen >= 14 && _wcsnicmp(line, L"Authorization:", 14) == 0) ||
+            (lineLen >= 20 && _wcsnicmp(line, L"Proxy-Authorization:", 20) == 0) ||
+            (lineLen >= 7 && _wcsnicmp(line, L"Cookie:", 7) == 0);
+        if (!sensitive) {
+            size_t used = wcslen(out);
+            size_t needed = lineLen + (end ? 2 : 0);
+            if (used + needed + 1 <= outCap) {
+                wmemcpy(out + used, line, lineLen);
+                used += lineLen;
+                if (end) {
+                    out[used++] = L'\r';
+                    out[used++] = L'\n';
+                }
+                out[used] = L'\0';
+            }
+        }
+        if (!end) break;
+        line = end + 2;
+    }
+}
+
+static bool IsSupportedHttpOption(const wchar_t *option, bool *takesValue) {
+    static const wchar_t *withValue[] = {
+        L"-o", L"--output", L"-X", L"--request", L"-d", L"--data", L"--data-raw",
+        L"-H", L"--header", L"-m", L"--max-time", L"--connect-timeout", L"-c",
+        L"--cookie-jar", L"-b", L"--cookie", L"-D", L"--dump-header", L"-e",
+        L"--referer", L"-r", L"--range", L"-u", L"--user", L"-x", L"--proxy",
+        L"-U", L"--proxy-user", L"-A", L"--user-agent", L"-w", L"--write-out",
+        L"-T", L"--upload-file", L"-C", L"--continue-at",
+        L"--help", L"-h", L"--url", L"--unix-socket", L"--aws-sigv4",
+        L"--oauth2-bearer"
+    };
+    static const wchar_t *withoutValue[] = {
+        L"-O", L"--remote-name", L"-I", L"--head", L"-i", L"--include", L"-s",
+        L"--silent", L"-sS", L"-v", L"--verbose", L"--no-progress", L"-k",
+        L"--insecure", L"-L", L"--location", L"-f", L"--fail", L"-S",
+        L"--show-error", L"-R", L"--remote-time", L"-J", L"--remote-header-name",
+        L"-G", L"--get", L"-a", L"--append", L"-#", L"--progress-bar",
+        L"-V", L"--version", L"--create-dirs", L"--compressed", L"--k8s-incluster"
+    };
+    for (size_t i = 0; i < _countof(withValue); i++) {
+        if (wcscmp(option, withValue[i]) == 0) {
+            *takesValue = true;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < _countof(withoutValue); i++) {
+        if (wcscmp(option, withoutValue[i]) == 0) {
+            *takesValue = false;
+            return true;
+        }
+    }
+    *takesValue = false;
+    return false;
+}
+
 int Builtin_Http(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_CMD_LEN];
@@ -61,7 +437,7 @@ int Builtin_Http(wchar_t *args) {
     bool showProgress = false;
     bool failOnError = false; /* -f: fail fast on HTTP errors */
     bool showError = false;   /* -S: show error even in silent mode */
-    bool followRedirects = true; /* -L: follow redirects (default true for WinINet) */
+    bool followRedirects = false; /* -L: follow redirects */
     bool remoteTime = false;  /* -R: set remote file time */
     bool remoteHeaderName = false; /* -J: use header-provided filename */
     long maxTime = 0;         /* -m: max transfer time in seconds */
@@ -190,6 +566,8 @@ int Builtin_Http(wchar_t *args) {
     wchar_t noproxyList[1024] = {0};
     bool oauth2Bearer = false;             /* --oauth2-bearer */
     wchar_t oauth2Token[512] = {0};
+    wchar_t awsSigv4Spec[256] = {0};        /* --aws-sigv4 */
+    bool k8sIncluster = false;             /* --k8s-incluster */
     wchar_t outputDir[MAX_PATH_LEN] = {0}; /* --output-dir */
     bool pathAsIs = false;                 /* --path-as-is */
     bool pinnedpubkey = false;             /* --pinnedpubkey */
@@ -311,6 +689,25 @@ int Builtin_Http(wchar_t *args) {
     bool xattr = false;                      /* --xattr */
     bool xml = false;                        /* --xml */
 
+    wchar_t *preflight = args;
+    wchar_t preflightToken[MAX_CMD_LEN];
+    bool skipOptionValue = false;
+    while (ReadTokenEx(&preflight, preflightToken, _countof(preflightToken), true)) {
+        if (skipOptionValue) {
+            skipOptionValue = false;
+            continue;
+        }
+        if (preflightToken[0] == L'-' && preflightToken[1] != L'\0') {
+            bool takesValue = false;
+            if (!IsSupportedHttpOption(preflightToken, &takesValue)) {
+                fwprintf(stderr, L"curl: option '%s' is not supported by the CommandCore HTTP backend\n",
+                         preflightToken);
+                return 2;
+            }
+            skipOptionValue = takesValue;
+        }
+    }
+
     /* Suppress unused variable warnings for parsed-but-not-yet-implemented options */
     (void)anyAuth; (void)basicAuth; (void)certStatus; (void)continueAt; (void)createFileMode;
     (void)createFileModeVal; (void)crlf; (void)digestAuth; (void)disableCurlrc; (void)disableEprt;
@@ -323,7 +720,7 @@ int Builtin_Http(wchar_t *args) {
     (void)limitRateVal; (void)listOnly; (void)locationTrusted; (void)manual; (void)maxFilesize;
     (void)maxRedirs; (void)negotiate; (void)negotiateAuth; (void)netrc; (void)netrcOptional;
     (void)next; (void)noAlpn; (void)noBuffer; (void)noKeepalive; (void)noNpn; (void)noproxy;
-    (void)noSessionid; (void)ntlmAuth; (void)oauth2Bearer; (void)parallel; (void)parallelMax;
+    (void)noSessionid; (void)ntlmAuth; (void)parallel; (void)parallelMax;
     (void)pathAsIs; (void)pinnedpubkey; (void)post301; (void)post302; (void)post303;
     (void)preproxy; (void)progressBar; (void)proto; (void)protoDefault; (void)protoRedir;
     (void)proxy1; (void)proxyAnyauth; (void)proxyBasic; (void)proxyDigest; (void)proxyInsecure;
@@ -339,7 +736,7 @@ int Builtin_Http(wchar_t *args) {
     (void)tftpBlksizeVal; (void)tftpNoOptions; (void)timeCond_; (void)tls13Ciphers; (void)tlsauthtype;
     (void)tlsMax; (void)tlspassword; (void)tlsuser; (void)tlsv1; (void)tlsv1_; (void)tlsv11;
     (void)tlsv11_; (void)tlsv12; (void)tlsv12_; (void)tlsv13; (void)tlsv13_; (void)trace;
-    (void)traceAscii; (void)traceTime; (void)trEncoding; (void)unixSocket; (void)upload;
+    (void)traceAscii; (void)traceTime; (void)trEncoding; (void)upload;
     (void)urlFlag; (void)useAscii; (void)useAscii_; (void)useGet; (void)userFlag; (void)verbose_;
     (void)version; (void)versionOnly; (void)writeOut_; (void)xattr; (void)xml;
 
@@ -382,9 +779,12 @@ int Builtin_Http(wchar_t *args) {
             if (!methodExplicit) wcscpy_s(method, _countof(method), L"HEAD");
         } else if (wcscmp(token, L"-i") == 0 || wcscmp(token, L"--include") == 0) {
             includeHeaders = true;
-        } else if (wcscmp(token, L"-s") == 0 || wcscmp(token, L"--silent") == 0 || wcscmp(token, L"-sS") == 0) {
+        } else if (wcscmp(token, L"-s") == 0 ||
+                   wcscmp(token, L"--silent") == 0 ||
+                   wcscmp(token, L"-sS") == 0) {
             silent = true;
             showProgress = false;
+            if (wcscmp(token, L"-sS") == 0) showError = true;
         } else if (wcscmp(token, L"-v") == 0 || wcscmp(token, L"--verbose") == 0) {
             verbose = true;
         } else if (wcscmp(token, L"--no-progress") == 0) {
@@ -475,6 +875,7 @@ int Builtin_Http(wchar_t *args) {
                 wprintf(L"Error: -T requires an upload filename.\n");
                 return 1;
             }
+            if (!methodExplicit) wcscpy_s(method, _countof(method), L"PUT");
         } else if (wcscmp(token, L"-l") == 0 || wcscmp(token, L"--list-only") == 0) {
             listOnly = true;
         } else if (wcscmp(token, L"-B") == 0 || wcscmp(token, L"--use-ascii") == 0) {
@@ -884,6 +1285,13 @@ int Builtin_Http(wchar_t *args) {
                 return 1;
             }
             noproxy = true;
+        } else if (wcscmp(token, L"--aws-sigv4") == 0) {
+            if (!ReadTokenEx(&cursor, awsSigv4Spec, _countof(awsSigv4Spec), true)) {
+                wprintf(L"Error: --aws-sigv4 requires a provider spec (e.g. aws:amz:us-east-1:s3).\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--k8s-incluster") == 0) {
+            k8sIncluster = true;
         } else if (wcscmp(token, L"--oauth2-bearer") == 0) {
             if (!ReadTokenEx(&cursor, oauth2Token, _countof(oauth2Token), true)) {
                 wprintf(L"Error: --oauth2-bearer requires a token.\n");
@@ -1294,10 +1702,8 @@ int Builtin_Http(wchar_t *args) {
     }
 
     if (versionOnly || version) {
-        wprintf(L"curl 8.4.0 (Windows) libcurl/8.4.0 Schannel zlib/1.3 WinIDN\n"
-                L"Release-Date: 2023-10-11\n"
-                L"Protocols: dict file ftp ftps http https imap imaps pop3 pop3s smtp smtps telnet tftp\n"
-                L"Features: AsynchDNS HSTS HTTPS-proxy IDN IPv6 Largefile SSPI SSL threadsafe Unicode\n");
+        wprintf(L"CommandCore curl-compatible HTTP client %s\n"
+                L"Protocols: http https (WinINet backend)\n", CMDC_VERSION);
         return 0;
     }
 
@@ -1367,15 +1773,68 @@ int Builtin_Http(wchar_t *args) {
         return 0;
     }
 
+    if (upload || parallel || retry || parallelMax != 0 || tlsv1 || tlsv11 || tlsv12 || tlsv13 ||
+        sslv2 || sslv3 || tlsauthtype || tlsMax || anyAuth || digestAuth || ntlmAuth ||
+        negotiateAuth || basicAuth) {
+        fwprintf(stderr, L"curl: one or more requested options are not supported by the CommandCore HTTP backend\n");
+        return 2;
+    }
+
     if (!url[0] && urlFlag && urlVal[0]) {
         wcscpy_s(url, _countof(url), urlVal);
     }
     if (!userPass[0] && userFlag && userVal[0]) {
         wcscpy_s(userPass, _countof(userPass), userVal);
     }
+    if (k8sIncluster) {
+        wchar_t saTokenPath[MAX_PATH_LEN] = L"\\var\\run\\secrets\\kubernetes.io\\serviceaccount\\token";
+        const wchar_t *sysDrive = _wgetenv(L"SystemDrive");
+        wchar_t altSaPath[MAX_PATH_LEN] = {0};
+        if (sysDrive && *sysDrive) {
+            swprintf_s(altSaPath, _countof(altSaPath), L"%s\\var\\run\\secrets\\kubernetes.io\\serviceaccount\\token", sysDrive);
+        }
+        FILE *tf = NULL;
+        if (_wfopen_s(&tf, saTokenPath, L"rt") != 0 || !tf) {
+            if (altSaPath[0]) _wfopen_s(&tf, altSaPath, L"rt");
+        }
+        if (tf) {
+            char tokA[2048] = {0};
+            size_t tn = fread(tokA, 1, sizeof(tokA) - 1, tf);
+            fclose(tf);
+            while (tn > 0 && (tokA[tn - 1] == '\r' || tokA[tn - 1] == '\n' || tokA[tn - 1] == ' ')) {
+                tokA[--tn] = '\0';
+            }
+            if (tn > 0) {
+                MultiByteToWideChar(CP_UTF8, 0, tokA, -1, oauth2Token, (int)_countof(oauth2Token));
+                oauth2Bearer = true;
+            }
+        }
+        if (url[0] == L'/') {
+            const wchar_t *kHost = _wgetenv(L"KUBERNETES_SERVICE_HOST");
+            const wchar_t *kPort = _wgetenv(L"KUBERNETES_SERVICE_PORT");
+            if (kHost && *kHost) {
+                wchar_t fullK8s[2048];
+                swprintf_s(fullK8s, _countof(fullK8s), L"https://%s:%s%s",
+                           kHost, (kPort && *kPort) ? kPort : L"443", url);
+                wcscpy_s(url, _countof(url), fullK8s);
+            }
+        }
+    }
     if (!url[0]) {
         fwprintf(stderr, L"curl: try 'curl --help' for more information\n");
         return 2;
+    }
+    if (useGet && hasPostData) {
+        size_t urlLen = wcslen(url);
+        size_t dataLen = wcslen(postDataW);
+        if (urlLen + dataLen + 2 >= _countof(url)) {
+            fwprintf(stderr, L"curl: URL is too long after applying -G\n");
+            return 3;
+        }
+        wcscat_s(url, _countof(url), wcschr(url, L'?') ? L"&" : L"?");
+        wcscat_s(url, _countof(url), postDataW);
+        wcscpy_s(method, _countof(method), L"GET");
+        hasPostData = false;
     }
 
     bool isHttps = false;
@@ -1473,6 +1932,11 @@ int Builtin_Http(wchar_t *args) {
     if (userAgentFlag && userAgentVal[0]) {
         wcscpy_s(userAgent, _countof(userAgent), userAgentVal);
     }
+    wchar_t credentialHost[512] = {0};
+    wcscpy_s(credentialHost, _countof(credentialHost), host);
+    WORD credentialPort = port;
+    bool credentialHttps = isHttps;
+
     DWORD accessType = proxy[0] ? 3 /* INTERNET_OPEN_TYPE_PROXY */ : 0 /* INTERNET_OPEN_TYPE_PRECONFIG */;
     LPVOID hSession = pOpen(userAgent, accessType, proxy[0] ? proxy : NULL, NULL, 0);
     if (!hSession) {
@@ -1569,15 +2033,7 @@ int Builtin_Http(wchar_t *args) {
         }
 
         /* Set authentication if specified */
-        if (userPass[0]) {
-            wchar_t *colon = wcschr(userPass, L':');
-            if (colon) {
-                *colon = L'\0';
-                pSetOpt(hSession, 40, userPass, (DWORD)(wcslen(userPass) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_USERNAME */
-                pSetOpt(hSession, 41, colon + 1, (DWORD)(wcslen(colon + 1) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_PASSWORD */
-                *colon = L':'; /* Restore */
-            }
-        }
+        ApplyRequestCredentials(pSetOpt, hReq, userPass);
     }
 
     /* Build request headers */
@@ -1617,6 +2073,12 @@ int Builtin_Http(wchar_t *args) {
         wcscat_s(customHeaders, _countof(customHeaders), cookieData);
         wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
     }
+    if (oauth2Bearer && oauth2Token[0] &&
+        wcslen(customHeaders) + wcslen(oauth2Token) + 25 < _countof(customHeaders)) {
+        wcscat_s(customHeaders, _countof(customHeaders), L"Authorization: Bearer ");
+        wcscat_s(customHeaders, _countof(customHeaders), oauth2Token);
+        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
+    }
     if (compressed && wcslen(customHeaders) + 36 < _countof(customHeaders)) {
         wcscat_s(customHeaders, _countof(customHeaders), L"Accept-Encoding: gzip, deflate, br\r\n");
     }
@@ -1644,9 +2106,93 @@ int Builtin_Http(wchar_t *args) {
             }
         }
     }
+    if (uploadFile[0]) {
+        if (hasPostData) {
+            free(utf8Body);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr,
+                     L"curl: cannot combine --upload-file with request data\n");
+            return 2;
+        }
+        FILE *upload = NULL;
+        if (_wfopen_s(&upload, uploadFile, L"rb") != 0 || !upload) {
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr, L"curl: cannot open upload file: %s\n", uploadFile);
+            return 26;
+        }
+        if (_fseeki64(upload, 0, SEEK_END) != 0) {
+            fclose(upload);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            return 26;
+        }
+        long long uploadSize = _ftelli64(upload);
+        if (uploadSize < 0 || (unsigned long long)uploadSize > MAXDWORD ||
+            _fseeki64(upload, 0, SEEK_SET) != 0) {
+            fclose(upload);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr, L"curl: upload file is too large\n");
+            return 63;
+        }
+        utf8Body = (char *)malloc(uploadSize ? (size_t)uploadSize : 1);
+        if (!utf8Body ||
+            fread(utf8Body, 1, (size_t)uploadSize, upload) !=
+                (size_t)uploadSize) {
+            free(utf8Body);
+            fclose(upload);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr, L"curl: failed to read upload file\n");
+            return 26;
+        }
+        fclose(upload);
+        bodyLen = (DWORD)uploadSize;
+        hasPostData = true;
+    }
 
-    LPCWSTR hdrPtr = customHeaders[0] ? customHeaders : NULL;
-    DWORD hdrLen = customHeaders[0] ? (DWORD)wcslen(customHeaders) : 0;
+    if (awsSigv4Spec[0]) {
+        if (!ApplyAwsSigV4Headers(awsSigv4Spec, method, host, port, urlPath,
+                                  utf8Body, bodyLen, userPass,
+                                  customHeaders, _countof(customHeaders))) {
+            free(utf8Body);
+            if (hReq) pClose(hReq);
+            if (hConnect) pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            return 1;
+        }
+    }
+
+    if (unixSocket && unixSocketPath[0]) {
+        int pipeRc = ExecuteNamedPipeHttpRequest(unixSocketPath, method, host, urlPath,
+                                                 customHeaders, utf8Body, bodyLen,
+                                                 outPath, includeHeaders, headOnly,
+                                                 failOnError, silent);
+        free(utf8Body);
+        if (hReq) pClose(hReq);
+        if (hConnect) pClose(hConnect);
+        pClose(hSession);
+        FreeLibrary(hInet);
+        return pipeRc;
+    }
+
+    wchar_t requestHeaders[4096] = {0};
+    wcscpy_s(requestHeaders, _countof(requestHeaders), customHeaders);
+    LPCWSTR hdrPtr = requestHeaders[0] ? requestHeaders : NULL;
+    DWORD hdrLen = requestHeaders[0] ? (DWORD)wcslen(requestHeaders) : 0;
 
     /* Handle redirects manually for cross-protocol support */
     int redirectCount = 0;
@@ -1738,6 +2284,10 @@ redirect_loop:
             pSetOpt(hReq, 65, &httpDecoding, sizeof(httpDecoding));
             DWORD redirectPolicy = 1; /* INTERNET_OPTION_REDIRECT_POLICY_NEVER */
             pSetOpt(hReq, 88, &redirectPolicy, sizeof(redirectPolicy));
+            if (credentialHttps == isHttps && credentialPort == port &&
+                _wcsicmp(credentialHost, host) == 0) {
+                ApplyRequestCredentials(pSetOpt, hReq, userPass);
+            }
         }
     }
 
@@ -1760,10 +2310,6 @@ redirect_loop:
         }
         return (err == 12007) ? 6 : (err == 12029 ? 7 : 35);
     }
-    free(utf8Body);
-    utf8Body = NULL;
-    bodyLen = 0;
-
     /* Check for redirect */
     if (followRedirects && pQueryInfo) {
         wchar_t statusBuf[64] = {0};
@@ -1778,10 +2324,31 @@ redirect_loop:
                         pClose(hReq);
                         pClose(hConnect);
                         pClose(hSession);
+                        free(utf8Body);
                         FreeLibrary(hInet);
                         if (!silent) wprintf(L"curl: Too many redirects (%d)\n", maxRedirects);
                         return 47; /* curl's too many redirects exit code */
                     }
+                    bool oldHttps = isHttps;
+                    wchar_t oldHost[512];
+                    WORD oldPort = port;
+                    wcscpy_s(oldHost, _countof(oldHost), host);
+                    bool isAbsoluteRedirect =
+                        _wcsnicmp(location, L"http://", 7) == 0 ||
+                        _wcsnicmp(location, L"https://", 8) == 0;
+                    bool newHttps = _wcsnicmp(location, L"https://", 8) == 0;
+                    if (oldHttps && isAbsoluteRedirect && !newHttps) {
+                        pClose(hReq);
+                        pClose(hConnect);
+                        pClose(hSession);
+                        free(utf8Body);
+                        FreeLibrary(hInet);
+                        if (!silent || showError) {
+                            fwprintf(stderr, L"curl: (47) Refusing HTTPS-to-HTTP redirect\n");
+                        }
+                        return 47;
+                    }
+
                     redirectCount++;
                     if (location[0] == L'/') {
                         swprintf_s(currentUrl, _countof(currentUrl), L"%s://%s:%u%s",
@@ -1797,6 +2364,35 @@ redirect_loop:
                         FreeLibrary(hInet);
                         if (!silent || showError) fwprintf(stderr, L"curl: (1) Unsupported redirect protocol: %s\n", location);
                         return 1;
+                    }
+                    const wchar_t *originP = currentUrl;
+                    if (_wcsnicmp(originP, L"https://", 8) == 0) originP += 8;
+                    else if (_wcsnicmp(originP, L"http://", 7) == 0) originP += 7;
+                    const wchar_t *originSlash = wcschr(originP, L'/');
+                    size_t originHostLen = originSlash ? (size_t)(originSlash - originP) : wcslen(originP);
+                    wchar_t originHostPort[512] = {0};
+                    wcsncpy_s(originHostPort, _countof(originHostPort), originP,
+                              originHostLen < _countof(originHostPort) ? originHostLen : _countof(originHostPort) - 1);
+                    wchar_t *originAt = wcschr(originHostPort, L'@');
+                    wchar_t *originHost = originAt ? originAt + 1 : originHostPort;
+                    wchar_t *originColon = wcschr(originHost, L':');
+                    WORD newPort = newHttps || (!isAbsoluteRedirect && oldHttps) ? 443 : 80;
+                    if (originColon) {
+                        *originColon = L'\0';
+                        newPort = (WORD)_wtoi(originColon + 1);
+                    }
+                    bool originChanged = oldHttps != (newHttps || (!isAbsoluteRedirect && oldHttps)) ||
+                                         _wcsicmp(oldHost, originHost) != 0 || oldPort != newPort;
+                    if (originChanged) {
+                        FilterRedirectHeaders(customHeaders, requestHeaders, _countof(requestHeaders));
+                        hdrPtr = requestHeaders[0] ? requestHeaders : NULL;
+                        hdrLen = requestHeaders[0] ? (DWORD)wcslen(requestHeaders) : 0;
+                    }
+                    if (!methodExplicit &&
+                        (statusCode == 303 ||
+                         ((statusCode == 301 || statusCode == 302) && _wcsicmp(method, L"POST") == 0))) {
+                        wcscpy_s(method, _countof(method), L"GET");
+                        bodyLen = 0;
                     }
                     if (verbose) {
                         wprintf(L"* Redirecting to %s\n", currentUrl);
@@ -1841,6 +2437,7 @@ redirect_loop:
         pClose(hReq);
         pClose(hConnect);
         pClose(hSession);
+        free(utf8Body);
         FreeLibrary(hInet);
         return 0;
     }
@@ -1855,6 +2452,7 @@ redirect_loop:
                 pClose(hReq);
                 pClose(hConnect);
                 pClose(hSession);
+                free(utf8Body);
                 FreeLibrary(hInet);
                 if (!silent || showError) {
                     fwprintf(stderr, L"curl: (22) The requested URL returned error: %d\n", statusCode);
@@ -1917,6 +2515,7 @@ redirect_loop:
             pClose(hReq);
             pClose(hConnect);
             pClose(hSession);
+            free(utf8Body);
             FreeLibrary(hInet);
             if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing received data to disk/application: %s\n", outPath);
             return 23;
@@ -1932,7 +2531,14 @@ redirect_loop:
     size_t carryLen = 0;
     DWORD bytesRead = 0;
     size_t totalBytes = 0;
-    while (!g_Interrupted && pRead(hReq, buf + carryLen, (DWORD)(sizeof(buf) - 1 - carryLen), &bytesRead) && bytesRead > 0) {
+    DWORD readError = ERROR_SUCCESS;
+    while (!g_Interrupted) {
+        bytesRead = 0;
+        if (!pRead(hReq, buf + carryLen, (DWORD)(sizeof(buf) - 1 - carryLen), &bytesRead)) {
+            readError = GetLastError();
+            break;
+        }
+        if (bytesRead == 0) break;
         totalBytes += bytesRead;
         if (outFile) {
             if (fwrite(buf + carryLen, 1, bytesRead, outFile) != bytesRead) {
@@ -1940,6 +2546,7 @@ redirect_loop:
                 pClose(hReq);
                 pClose(hConnect);
                 pClose(hSession);
+                free(utf8Body);
                 FreeLibrary(hInet);
                 if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing body to %s\n", outPath);
                 return 23;
@@ -2004,6 +2611,22 @@ redirect_loop:
     if (!outFile && carryLen > 0) {
         /* Write remaining raw bytes without transcoding */
         fwrite(carry, 1, carryLen, stdout);
+    }
+    if (readError != ERROR_SUCCESS) {
+        if (outFile) {
+            fclose(outFile);
+            outFile = NULL;
+            DeleteFileW(outPath);
+        }
+        pClose(hReq);
+        pClose(hConnect);
+        pClose(hSession);
+        free(utf8Body);
+        FreeLibrary(hInet);
+        if (!silent || showError) {
+            fwprintf(stderr, L"curl: (56) Failure receiving network data (Error %lu)\n", readError);
+        }
+        return 56;
     }
 
     /* Final progress update */
@@ -2120,6 +2743,7 @@ redirect_loop:
     pClose(hReq);
     pClose(hConnect);
     pClose(hSession);
+    free(utf8Body);
     FreeLibrary(hInet);
     return 0;
 }

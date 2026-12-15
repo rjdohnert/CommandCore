@@ -13,6 +13,7 @@
 #include "cmdc_core.h"
 
 void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize);
+void ExpandBatchPercentVariables(const wchar_t *src, wchar_t *dst, size_t dstSize);
 bool EvaluateMathExpr(const wchar_t *expr, long long *outResult);
 bool EvaluateFloatExpr(const wchar_t *expr, double *outResult);
 
@@ -34,6 +35,7 @@ int Builtin_Setx(wchar_t *args);
 int Builtin_Setlocal(wchar_t *args);
 int Builtin_Endlocal(void);
 int Builtin_Unset(wchar_t *args);
+int Builtin_Export(wchar_t *args);
 int Builtin_Alias(wchar_t *args);
 int Builtin_Unalias(wchar_t *args);
 int Builtin_Doskey(wchar_t *args);
@@ -68,6 +70,16 @@ bool ParseAndExecuteArrayAssign(const wchar_t *line);
 int ExecutePosixForArith(const wchar_t *initExpr, const wchar_t *condExpr, const wchar_t *stepExpr, const wchar_t *loopBody);
 int ExecuteScript(const wchar_t *filepath, const wchar_t *scriptArgs, bool isPosix);
 int ExecuteScriptFromMemory(const wchar_t *memScript, bool isPosix);
+bool ShellGetVariable(const wchar_t *name, wchar_t *outValue, size_t outSize);
+bool ShellVariableExists(const wchar_t *name);
+bool ShellVariableIsExported(const wchar_t *name);
+bool ShellSetVariable(const wchar_t *name, const wchar_t *value, bool forceExport);
+void ShellMarkExported(const wchar_t *name);
+void ShellUnsetVariable(const wchar_t *name);
+void *ShellSaveVariableState(void);
+void ShellRestoreVariableState(void *savedState);
+LPWCH ShellCreateProcessEnvironment(void);
+void ShellDestroyProcessEnvironment(LPWCH environment);
 
 /* Shell Function & POSIX Loop Architecture */
 typedef struct ShellFunction {

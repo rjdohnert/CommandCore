@@ -140,6 +140,81 @@ static void Sha256Transform(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+void CmdcSha256(const uint8_t *data, size_t len, uint8_t outDigest[32]) {
+    uint32_t state[8] = {
+        0x6a09e667UL, 0xbb67ae85UL, 0x3c6ef372UL, 0xa54ff53aUL,
+        0x510e527fUL, 0x9b05688cUL, 0x1f83d9abUL, 0x5be0cd19UL
+    };
+    uint8_t block[64];
+    size_t bufLen = 0;
+    uint64_t totalBits = (uint64_t)len * 8ULL;
+    for (size_t i = 0; i < len; i++) {
+        block[bufLen++] = data[i];
+        if (bufLen == 64) {
+            Sha256Transform(state, block);
+            bufLen = 0;
+        }
+    }
+    block[bufLen++] = 0x80;
+    if (bufLen > 56) {
+        while (bufLen < 64) block[bufLen++] = 0;
+        Sha256Transform(state, block);
+        bufLen = 0;
+    }
+    while (bufLen < 56) block[bufLen++] = 0;
+    for (int i = 7; i >= 0; i--) {
+        block[bufLen++] = (uint8_t)((totalBits >> (i * 8)) & 0xFF);
+    }
+    Sha256Transform(state, block);
+    for (int i = 0; i < 8; i++) {
+        outDigest[i * 4 + 0] = (uint8_t)((state[i] >> 24) & 0xFF);
+        outDigest[i * 4 + 1] = (uint8_t)((state[i] >> 16) & 0xFF);
+        outDigest[i * 4 + 2] = (uint8_t)((state[i] >> 8) & 0xFF);
+        outDigest[i * 4 + 3] = (uint8_t)(state[i] & 0xFF);
+    }
+}
+
+void CmdcHmacSha256(const uint8_t *key, size_t keyLen,
+                    const uint8_t *data, size_t dataLen,
+                    uint8_t outMac[32]) {
+    uint8_t kPad[64];
+    memset(kPad, 0, sizeof(kPad));
+    if (key && keyLen > 64) {
+        CmdcSha256(key, keyLen, kPad);
+    } else if (key && keyLen > 0) {
+        memcpy(kPad, key, keyLen);
+    }
+
+    uint8_t innerInit[64];
+    uint8_t outerInit[64];
+    for (size_t i = 0; i < 64; i++) {
+        innerInit[i] = kPad[i] ^ 0x36;
+        outerInit[i] = kPad[i] ^ 0x5c;
+    }
+
+    uint8_t *innerBuf = (uint8_t *)malloc(64 + dataLen);
+    if (!innerBuf) {
+        memset(outMac, 0, 32);
+        return;
+    }
+    memcpy(innerBuf, innerInit, 64);
+    if (data && dataLen > 0) memcpy(innerBuf + 64, data, dataLen);
+
+    uint8_t innerHash[32];
+    CmdcSha256(innerBuf, 64 + dataLen, innerHash);
+    SecureZeroMemory(innerBuf, 64 + dataLen);
+    free(innerBuf);
+
+    uint8_t outerBuf[64 + 32];
+    memcpy(outerBuf, outerInit, 64);
+    memcpy(outerBuf + 64, innerHash, 32);
+    CmdcSha256(outerBuf, sizeof(outerBuf), outMac);
+    SecureZeroMemory(kPad, sizeof(kPad));
+    SecureZeroMemory(innerInit, sizeof(innerInit));
+    SecureZeroMemory(outerInit, sizeof(outerInit));
+    SecureZeroMemory(outerBuf, sizeof(outerBuf));
+}
+
 int Builtin_Sha256(wchar_t *args) {
     wchar_t target[MAX_PATH_LEN];
     if (!ParseSinglePath(args, target, MAX_PATH_LEN)) {
@@ -276,17 +351,33 @@ int Builtin_Base64(wchar_t *args) {
         int oldMode = _setmode(_fileno(stdout), _O_BINARY);
         int vals[4];
         int pad = 0, count = 0, ch;
+        bool invalid = false;
         while ((ch = fgetc(f)) != EOF) {
             if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') continue;
             if (ch == '=') {
+                if (count < 2 || pad >= 2) {
+                    invalid = true;
+                    break;
+                }
                 vals[count++] = 0;
                 pad++;
             } else {
                 int v = Base64CharVal(ch);
-                if (v < 0) continue;
+                if (v < 0 || pad > 0) {
+                    invalid = true;
+                    break;
+                }
                 vals[count++] = v;
             }
             if (count == 4) {
+                if (pad == 2 && vals[2] != 0) {
+                    invalid = true;
+                    break;
+                }
+                if (pad == 1 && (vals[3] != 0)) {
+                    invalid = true;
+                    break;
+                }
                 uint32_t triple = ((uint32_t)vals[0] << 18) | ((uint32_t)vals[1] << 12) |
                                   ((uint32_t)vals[2] << 6) | (uint32_t)vals[3];
                 fputc((int)((triple >> 16) & 0xFF), stdout);
@@ -296,16 +387,14 @@ int Builtin_Base64(wchar_t *args) {
                 pad = 0;
             }
         }
-        if (count == 2) {
-            uint32_t triple = ((uint32_t)vals[0] << 18) | ((uint32_t)vals[1] << 12);
-            fputc((int)((triple >> 16) & 0xFF), stdout);
-        } else if (count == 3) {
-            uint32_t triple = ((uint32_t)vals[0] << 18) | ((uint32_t)vals[1] << 12) | ((uint32_t)vals[2] << 6);
-            fputc((int)((triple >> 16) & 0xFF), stdout);
-            fputc((int)((triple >> 8) & 0xFF), stdout);
-        }
+        if (count != 0) invalid = true;
         fflush(stdout);
         if (oldMode != -1) _setmode(_fileno(stdout), oldMode);
+        if (invalid) {
+            fwprintf(stderr, L"base64: invalid input\n");
+            if (f != stdin) fclose(f);
+            return 1;
+        }
     }
 
     if (f != stdin) fclose(f);

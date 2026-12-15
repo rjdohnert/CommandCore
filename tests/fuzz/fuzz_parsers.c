@@ -18,6 +18,9 @@
 
 #include "../../src/modules/cmdc_core.h"
 #include "../../src/modules/cmdc_core_utils.h"
+#include "../../src/modules/cmdc_deflate.h"
+#include "../../src/modules/cmdc_archive.h"
+#include "../../src/modules/cmdc_script_engine.h"
 #include "../../src/modules/cmdc_text_filters.h"
 #include "../../src/modules/cmdc_sys_net.h"
 
@@ -81,6 +84,28 @@ int FuzzTestParsers(const uint8_t *data, size_t size) {
     /* 4. Fuzz AWK parser */
     swprintf_s(arg, _countof(arg), L"{ %s } \"%s\"", wideBuf, s_FuzzTempFile);
     Builtin_Awk(arg);
+
+    /* 5. Fuzz RFC 1951 DEFLATE decompressor */
+    uint8_t *defOut = NULL;
+    size_t defLen = 0, defCap = 0;
+    CmdcDeflateDecompress(data, size, &defOut, &defLen, &defCap);
+    free(defOut);
+
+    /* 6. Fuzz archive path-safety validator & list-only TAR/ZIP parsers */
+    IsPathSafeForExtraction(L"C:\\Temp\\fuzz_base", wideBuf);
+    swprintf_s(arg, _countof(arg), L"-tf \"%s\"", s_FuzzTempFile);
+    Builtin_Tar(arg);
+    swprintf_s(arg, _countof(arg), L"-l \"%s\"", s_FuzzTempFile);
+    Builtin_Unzip(arg);
+
+    /* 7. Fuzz script math expression and BRE regex compilers */
+    long long mathOut = 0;
+    EvaluateMathExpr(wideBuf, &mathOut);
+    RegexProgram *reProg = RegexCompile(wideBuf);
+    if (reProg) {
+        RegexSearch(reProg, L"sample fuzz target 123");
+        RegexFree(reProg);
+    }
 
     free(wideBuf);
     return 0;

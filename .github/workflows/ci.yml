@@ -1,0 +1,72 @@
+name: CommandCore CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  portable-posix-core:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Test portable POSIX core
+        run: sh tests/portable/run_tests.sh
+
+      - name: Test portable POSIX runtime
+        run: sh tests/portable/run_runtime_tests.sh
+
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Release (amalgamation + modular verification)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Target all -Config Release
+
+      - name: Run built-in self-tests (Release)
+        shell: pwsh
+        run: |
+          .\bin\cmdc.exe --selftest
+
+      - name: Run differential POSIX conformance suite
+        shell: pwsh
+        run: |
+          .\tests\portable\run_differential.ps1 -CommandCore .\bin\cmdc.exe
+
+      - name: Run POSIX utility conformance suite
+        shell: pwsh
+        run: |
+          .\tests\posix_utilities.ps1 -Cmdc .\bin\cmdc.exe
+
+      - name: Run path cache tests and benchmark
+        shell: pwsh
+        run: |
+          .\tests\run_path_cache_tests.ps1
+
+      - name: Run signal mailbox tests
+        shell: pwsh
+        run: |
+          .\tests\run_signal_mailbox_tests.ps1
+
+      - name: Run parser & archive fuzz harness
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\tests\fuzz\run_fuzz.ps1
+
+      - name: Build Debug with ASan & UBSan (Clang)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Target modular -Config Debug -Sanitize -Compiler clang
+
+      - name: Run built-in self-tests (ASan + UBSan)
+        shell: pwsh
+        run: |
+          .\bin\cmdc.exe --selftest

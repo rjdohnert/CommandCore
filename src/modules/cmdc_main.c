@@ -14,6 +14,7 @@
 #include "cmdc_cedit.h"
 #include "cmdc_ansi_fallback.h"
 #include "cmdc_selftest.h"
+#include "cmdc_worker.h"
 
 /* Safe console signal trap */
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
@@ -89,6 +90,41 @@ static bool AppendBounded(wchar_t *dst, size_t cap, const wchar_t *src) {
     return true;
 }
 
+static bool AppendCommandLineArgument(wchar_t *dst, size_t cap,
+                                      const wchar_t *argument) {
+    if (!argument) return false;
+    bool quote = wcspbrk(argument, L" \t\"") != NULL ||
+                 argument[0] == L'\0';
+    if (!quote) return AppendBounded(dst, cap, argument);
+    if (!AppendBounded(dst, cap, L"\"")) return false;
+
+    const wchar_t *cursor = argument;
+    while (*cursor) {
+        size_t slashes = 0;
+        while (cursor[slashes] == L'\\') slashes++;
+        if (cursor[slashes] == L'\"') {
+            for (size_t i = 0; i < slashes * 2 + 1; i++) {
+                if (!AppendBounded(dst, cap, L"\\")) return false;
+            }
+            if (!AppendBounded(dst, cap, L"\"")) return false;
+            cursor += slashes + 1;
+        } else if (cursor[slashes] == L'\0') {
+            for (size_t i = 0; i < slashes * 2; i++) {
+                if (!AppendBounded(dst, cap, L"\\")) return false;
+            }
+            cursor += slashes;
+        } else {
+            for (size_t i = 0; i < slashes; i++) {
+                if (!AppendBounded(dst, cap, L"\\")) return false;
+            }
+            wchar_t character[2] = {cursor[slashes], L'\0'};
+            if (!AppendBounded(dst, cap, character)) return false;
+            cursor += slashes + 1;
+        }
+    }
+    return AppendBounded(dst, cap, L"\"");
+}
+
 static int CommandLineTooLong(void) {
     wprintf(L"cmdc: command line too long (limit is %d characters)\n", MAX_CMD_LEN - 1);
     return 1;
@@ -97,9 +133,9 @@ static int CommandLineTooLong(void) {
 static const wchar_t *ExtractCommandAfterSwitch(const wchar_t *cmdLine);
 
 static bool CollectSwitchCommand(wchar_t *out, size_t cap, int argc, wchar_t **argv, int *argIdx) {
-    if (*argIdx < argc && argc - *argIdx == 1) return AppendBounded(out, cap, argv[*argIdx]);
     const wchar_t *raw = ExtractCommandAfterSwitch(GetCommandLineW());
     if (raw && *raw) return AppendBounded(out, cap, raw);
+    if (*argIdx < argc && argc - *argIdx == 1) return AppendBounded(out, cap, argv[*argIdx]);
     for (; *argIdx < argc; (*argIdx)++) {
         if (out[0] && !AppendBounded(out, cap, L" ")) return false;
         if (!AppendBounded(out, cap, argv[*argIdx])) return false;
@@ -261,6 +297,14 @@ static void CmdcPureCallHandler(void) {
 
 #ifndef CMDC_NO_MAIN
 int wmain(int argc, wchar_t *argv[]) {
+    if (argc == 2 && wcscmp(argv[1], L"--internal-worker") == 0) {
+        setlocale(LC_ALL, ".UTF-8");
+        setvbuf(stdin, NULL, _IONBF, 0);
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+        return CmdcWorkerMain();
+    }
+
     /* Register resilient CRT error handlers to prevent DoS aborts on malformed input */
     _set_invalid_parameter_handler(CmdcInvalidParameterHandler);
     _set_purecall_handler(CmdcPureCallHandler);
@@ -334,6 +378,10 @@ int wmain(int argc, wchar_t *argv[]) {
         } else if (_wcsicmp(arg, L"/d") == 0 || _wcsicmp(arg, L"-d") == 0) {
             disableAutoRun = true;
             argIdx++;
+        } else if (_wcsicmp(arg, L"--privileged") == 0) {
+            g_PrivilegedMode = true;
+            disableAutoRun = true;
+            argIdx++;
         } else if (_wcsicmp(arg, L"/s") == 0 || _wcsicmp(arg, L"-s") == 0) {
             argIdx++;
         } else if (_wcsicmp(arg, L"/v:on") == 0 || _wcsicmp(arg, L"-v:on") == 0) {
@@ -357,11 +405,9 @@ int wmain(int argc, wchar_t *argv[]) {
             if (!AppendBounded(scriptTarget, _countof(scriptTarget), arg)) return CommandLineTooLong();
             argIdx++;
             for (; argIdx < argc; argIdx++) {
-                bool needsQuotes = wcspbrk(argv[argIdx], L" \t") != NULL && argv[argIdx][0] != L'"';
                 if ((scriptArgs[0] && !AppendBounded(scriptArgs, MAX_CMD_LEN, L" ")) ||
-                    (needsQuotes && !AppendBounded(scriptArgs, MAX_CMD_LEN, L"\"")) ||
-                    !AppendBounded(scriptArgs, MAX_CMD_LEN, argv[argIdx]) ||
-                    (needsQuotes && !AppendBounded(scriptArgs, MAX_CMD_LEN, L"\""))) {
+                    !AppendCommandLineArgument(scriptArgs, MAX_CMD_LEN,
+                                               argv[argIdx])) {
                     return CommandLineTooLong();
                 }
             }
@@ -372,10 +418,11 @@ int wmain(int argc, wchar_t *argv[]) {
     }
 
     if (runAndExit) {
-        if (!disableAutoRun) {
+        if (!disableAutoRun && !g_PrivilegedMode) {
             EnsureAndRunProfile();
         }
         int exitCode = ExecuteCommand(commandToRun);
+        CmdcWorkerShutdown();
         JobsCleanup();
         return exitCode;
     }
@@ -395,6 +442,7 @@ int wmain(int argc, wchar_t *argv[]) {
                 rc = ExecuteScript(scriptTarget, scriptArgs, false);
             }
             JobsCleanup();
+            CmdcWorkerShutdown();
             return rc;
         }
 
@@ -406,6 +454,7 @@ int wmain(int argc, wchar_t *argv[]) {
             return CommandLineTooLong();
         }
         int exitCode = ExecuteCommand(directCmd);
+        CmdcWorkerShutdown();
         JobsCleanup();
         return exitCode;
     }
@@ -444,7 +493,9 @@ int wmain(int argc, wchar_t *argv[]) {
     }
 
     JobsCleanup();
+    CmdcWorkerShutdown();
     SaveHistoryFile();
+    HistoryCleanup();
     return g_LastExitCode;
 }
 #endif /* !CMDC_NO_MAIN */

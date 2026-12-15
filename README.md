@@ -24,7 +24,7 @@ CommandCore is a native x64 Win32 binary with **no external runtime dependencies
 ## Quick Start & Installation
 
 ### 1. Download & Extract
-Download `CommandCore-v2.6.6-2026-windows-x64.zip` from the Releases page and extract it to a folder.
+Download `CommandCore-v2.6.7-2026-windows-x64.zip` from the Releases page and extract it to a folder.
 
 ### 2. Install
 

@@ -16,7 +16,8 @@ The codebase is authored as modular `.c`/`.h` pairs under `src/modules/` and ama
 | `cmdc_deflate.c/.h` | Standalone RFC 1951 deflate decompressor (`CmdcDeflateDecompress`), fixed-Huffman + LZ77 deflate compressor (`CmdcDeflateCompress`), GZIP/ZIP stream helpers, and IEEE 802.3 CRC-32 (`CmdcCrc32`). |
 | `cmdc_crypto.c/.h` | RFC 1321 MD5 (`md5`), FIPS 180-4 SHA-256 (`sha256`), `crc32`, RFC 4648 `base64`, and `BCryptGenRandom`-seeded `uuidgen` / `random`. |
 | `cmdc_archive.c/.h` | Path-traversal-hardened `tar` (USTAR), `zip`/`unzip` (stored + deflated), and `gzip`/`gunzip` engines (`IsPathSafeForExtraction`, `maxExtractBytes` limits). |
-| `cmdc_fs_ops.c/.h` | Filesystem built-ins (`dir`, `xdir`, `copy`, `xcopy`, `move`, `del`, `xdel`, `md`, `rd`, `ren`, `tree`, `du`, `touch`, `robocopy`, `filesync`, `ln`, `chmod`, `stat`, etc.). |
+| `cmdc_fs_ops.c/.h` | Core filesystem built-ins (`dir`, `ls`, `cd`, `copy`, `move`, `del`, `md`, `rd`, `ren`, `tree`, `df`, `du`, `touch`, `ln`, `chmod`, `stat`, etc.). |
+| `cmdc_fs_advanced.c/.h` | Advanced filesystem & search utilities (`robocopy`, `filesync`, `xdir`, `xdel`, `where`, `find`, `deltree`, `replace`, `vinfo`, `subst`, `truename`). |
 | `cmdc_text_filters.c/.h` | Stream/text utilities (`type`, `cat`, `head`, `tail`, `findstr`, `grep`, `wc`, `sort`, `uniq`, `cut`, `tr`, `tee`, `diff`/`cmp`, `xxd`, `strings`, `sed`, `seq`, `nl`, `rev`, `printf`, `dos2unix`/`unix2dos`, `split`, `more`, `strip`, `awk`, `column`, `ts`, `envsubst`). |
 | `cmdc_sys_net.c/.h` | System, process, job-control, and network utilities (`ps`, `kill`, `whoami`, `sysinfo`, `mem`, `dns`, `ipconfig`, `ping`, `netstat`, `arp`, `reg`, `services`, `json`, `ini`, `jobs`, `fg`, `bg`, `suspend`, `wait`, `detach`, `debug`, `sudo`, `open`). |
 | `cmdc_http.c` | Dynamic WinINet-based HTTP/HTTPS `curl` client (`Builtin_Http`), supporting custom headers, POST bodies, cookies, SOCKS/HTTP proxies, and redirect resolution. |

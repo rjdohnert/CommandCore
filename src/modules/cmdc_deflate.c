@@ -121,7 +121,7 @@ static int DecodeSymbol(BitReader *br, const HuffmanTree *tree) {
 }
 
 /* Maximum in-memory decompressed size per entry, to limit zip-bomb expansion. */
-#define CMDC_DEFLATE_MAX_OUTPUT ((size_t)256 * 1024 * 1024)
+#define CMDC_DEFLATE_MAX_OUTPUT ((size_t)1024 * 1024 * 1024)
 
 static bool AppendOutByte(uint8_t **outBuf, size_t *outLen, size_t *outCap, uint8_t b) {
     if (*outLen >= *outCap) {

@@ -8,9 +8,11 @@
  */
 
 #include "cmdc_sys_net.h"
+#include "cmdc_signal_mailbox.h"
 #include "cmdc_core_utils.h"
 #include "cmdc_script_engine.h"
 #include "cmdc_dispatcher.h"
+#include "cmdc_terminal.h"
 #include <conio.h>
 
 static bool g_KeysOn = true;
@@ -264,18 +266,119 @@ int Builtin_Ps(wchar_t *args) {
     return 0;
 }
 
-/* Windows has no signal delivery; TERM and KILL both map to TerminateProcess. */
-static bool IsKillSignalSupported(const wchar_t *name) {
-    if (_wcsnicmp(name, L"SIG", 3) == 0) name += 3;
-    return _wcsicmp(name, L"TERM") == 0 || _wcsicmp(name, L"KILL") == 0 ||
-           wcscmp(name, L"15") == 0 || wcscmp(name, L"9") == 0;
+typedef struct {
+    int number;
+    const wchar_t *name;
+    const wchar_t *alias;
+} PosixSignal;
+
+static const PosixSignal k_PosixSignals[] = {
+    {1, L"HUP", NULL},    {2, L"INT", NULL},     {3, L"QUIT", NULL},
+    {4, L"ILL", NULL},    {5, L"TRAP", NULL},    {6, L"ABRT", L"IOT"},
+    {7, L"BUS", NULL},    {8, L"FPE", NULL},     {CMDC_SIG_KILL, L"KILL", NULL},
+    {10, L"USR1", NULL},  {11, L"SEGV", NULL},   {12, L"USR2", NULL},
+    {13, L"PIPE", NULL},  {14, L"ALRM", NULL},   {CMDC_SIG_TERM, L"TERM", NULL},
+    {17, L"CHLD", L"CLD"}, {CMDC_SIG_CONT, L"CONT", NULL},
+    {CMDC_SIG_STOP, L"STOP", NULL}, {CMDC_SIG_TSTP, L"TSTP", NULL},
+    {21, L"TTIN", NULL},   {22, L"TTOU", NULL},
+};
+
+static const PosixSignal *FindKillSignal(const wchar_t *text) {
+    if (!text || !*text) return NULL;
+    if (_wcsnicmp(text, L"SIG", 3) == 0) text += 3;
+    if (_wcsicmp(text, L"ABRT") == 0) text = L"ABRT";
+    if (_wcsicmp(text, L"EXIT") == 0) {
+        static const PosixSignal exitSignal = {0, L"EXIT", NULL};
+        return &exitSignal;
+    }
+    if (iswdigit(*text)) {
+        unsigned long long number = 0;
+        if (!ParseUnsignedCount(text, &number)) return NULL;
+        if (number >= 128ULL) number -= 128ULL;
+        if (number == 0) {
+            static const PosixSignal zeroSignal = {0, L"EXIT", NULL};
+            return &zeroSignal;
+        }
+        for (size_t i = 0; i < _countof(k_PosixSignals); i++) {
+            if ((unsigned long long)k_PosixSignals[i].number == number) return &k_PosixSignals[i];
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < _countof(k_PosixSignals); i++) {
+        if (_wcsicmp(text, k_PosixSignals[i].name) == 0 ||
+            (k_PosixSignals[i].alias && _wcsicmp(text, k_PosixSignals[i].alias) == 0)) {
+            return &k_PosixSignals[i];
+        }
+    }
+    return NULL;
 }
+
+static int KillOpenPid(DWORD pid, int signal) {
+    if (pid == 0) {
+        wprintf(L"kill: PID 0 is not supported on Windows\n");
+        return 1;
+    }
+    if (signal == CMDC_SIG_CONT || signal == CMDC_SIG_STOP ||
+        signal == CMDC_SIG_TSTP) {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) {
+            wprintf(L"kill: (%lu) - Could not enumerate threads (Error %lu)\n", pid, GetLastError());
+            return 1;
+        }
+        THREADENTRY32 thread = {0};
+        thread.dwSize = sizeof(thread);
+        DWORD affected = 0;
+        if (Thread32First(snapshot, &thread)) {
+            do {
+                if (thread.th32OwnerProcessID != pid) continue;
+                HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, thread.th32ThreadID);
+                if (!hThread) continue;
+                if ((signal == CMDC_SIG_CONT ? ResumeThread(hThread) : SuspendThread(hThread)) != (DWORD)-1) affected++;
+                CloseHandle(hThread);
+            } while (Thread32Next(snapshot, &thread));
+        }
+        CloseHandle(snapshot);
+        if (affected == 0) {
+            wprintf(L"kill: (%lu) - No such process or permission denied\n", pid);
+            return 1;
+        }
+        return 0;
+    }
+    HANDLE process = OpenProcess(signal == CMDC_SIG_CHECK
+        ? PROCESS_QUERY_LIMITED_INFORMATION
+        : PROCESS_TERMINATE, FALSE, pid);
+    if (!process) {
+        DWORD error = GetLastError();
+        wprintf(L"kill: (%lu) - %s\n", pid,
+                error == ERROR_INVALID_PARAMETER ? L"No such process" : L"Permission denied");
+        return 1;
+    }
+    if (signal != CMDC_SIG_CHECK) {
+        DWORD exitStatus = (DWORD)CmdcSignalExitStatus((unsigned int)signal);
+        if (!TerminateProcess(process, exitStatus)) {
+            DWORD error = GetLastError();
+            CloseHandle(process);
+            wprintf(L"kill: (%lu) - Could not terminate process (Error %lu)\n", pid, error);
+            return 1;
+        }
+    }
+    CloseHandle(process);
+    return 0;
+}
+
+static void JobsLock(void);
+static void JobsUnlock(void);
+static int ParseJobSpec(wchar_t *args);
+static bool JobsNotifySignal(int jobId, int signal);
 
 int Builtin_Kill(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
-    wchar_t target[MAX_PATH_LEN] = {0};
+    wchar_t targets[64][MAX_PATH_LEN];
+    size_t targetCount = 0;
     bool listSignals = false;
+    bool endOfOptions = false;
+    int signal = CMDC_SIG_TERM;
 
     while (ReadPathToken(&cursor, token, MAX_PATH_LEN)) {
         if (_wcsicmp(token, L"/f") == 0 || _wcsicmp(token, L"-f") == 0 ||
@@ -286,89 +389,170 @@ int Builtin_Kill(wchar_t *args) {
             listSignals = true;
             continue;
         }
-        if (wcscmp(token, L"-s") == 0) {
-            if (!ReadPathToken(&cursor, token, MAX_PATH_LEN) || !IsKillSignalSupported(token)) {
-                wprintf(L"kill: -s requires TERM or KILL on Windows.\n");
-                return 1;
-            }
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
             continue;
         }
-        if (token[0] == L'-' && token[1]) {
-            if (!IsKillSignalSupported(token + 1)) {
-                wprintf(L"kill: signal '%s' is not supported on Windows (use TERM or KILL).\n", token + 1);
-                return 1;
+        if (!endOfOptions && _wcsnicmp(token, L"--signal=", 9) == 0) {
+            const PosixSignal *found = FindKillSignal(token + 9);
+            if (!found) {
+                wprintf(L"kill: '%s': invalid signal specification\n", token + 9);
+                return 2;
             }
+            signal = found->number;
             continue;
         }
-        wcscpy_s(target, MAX_PATH_LEN, token);
+        if (!endOfOptions && (wcscmp(token, L"-s") == 0 || wcscmp(token, L"--signal") == 0)) {
+            if (!ReadPathToken(&cursor, token, MAX_PATH_LEN)) {
+                wprintf(L"kill: option requires an argument -- 's'\n");
+                return 2;
+            }
+            const PosixSignal *found = FindKillSignal(token);
+            if (!found) {
+                wprintf(L"kill: '%s': invalid signal specification\n", token);
+                return 2;
+            }
+            signal = found->number;
+            continue;
+        }
+        if (!endOfOptions && token[0] == L'-' && token[1]) {
+            const PosixSignal *found = FindKillSignal(token + 1);
+            if (!found) {
+                wprintf(L"kill: '%s': invalid signal specification\n", token + 1);
+                return 2;
+            }
+            signal = found->number;
+            continue;
+        }
+        if (targetCount >= _countof(targets)) {
+            wprintf(L"kill: too many process arguments\n");
+            return 1;
+        }
+        wcscpy_s(targets[targetCount++], MAX_PATH_LEN, token);
     }
 
     if (listSignals) {
-        if (!target[0]) {
-            wprintf(L"KILL TERM\n");
-            return 0;
-        }
-        if (wcscmp(target, L"9") == 0) {
-            wprintf(L"KILL\n");
-            return 0;
-        }
-        if (wcscmp(target, L"15") == 0) {
-            wprintf(L"TERM\n");
-            return 0;
-        }
-        wprintf(L"kill: unsupported signal number '%s' on Windows.\n", target);
-        return 1;
-    }
-
-    if (!target[0]) {
-        wprintf(L"Usage: kill [-l] [-s TERM|KILL | -TERM | -KILL | -9] <pid | process_name>\n");
-        return 1;
-    }
-
-    unsigned long long pidVal = 0;
-    if (ParseUnsignedCount(target, &pidVal)) {
-        if (pidVal > 0xFFFFFFFFULL) {
-            wprintf(L"kill: PID %llu is out of range.\n", pidVal);
-            return 1;
-        }
-        HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pidVal);
-        if (!hProc) {
-            wprintf(L"Could not open process PID %llu (Error %lu).\n", pidVal, GetLastError());
-            return 1;
-        }
-        BOOL ok = TerminateProcess(hProc, 1);
-        CloseHandle(hProc);
-        if (!ok) {
-            wprintf(L"Could not terminate PID %llu (Error %lu).\n", pidVal, GetLastError());
-            return 1;
-        }
-        wprintf(L"Terminated process PID %llu.\n", pidVal);
-        return 0;
-    }
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 1;
-    PROCESSENTRY32W pe = {0};
-    pe.dwSize = sizeof(pe);
-    DWORD killed = 0;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, target) == 0) {
-                HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                if (hProc) {
-                    if (TerminateProcess(hProc, 1)) killed++;
-                    CloseHandle(hProc);
-                }
+        if (targetCount == 0) {
+            for (size_t i = 0; i < _countof(k_PosixSignals); i++) {
+                if (i) wprintf(L" ");
+                wprintf(L"%s", k_PosixSignals[i].name);
             }
-        } while (Process32NextW(snap, &pe));
+            wprintf(L"\n");
+            return 0;
+        }
+        int status = 0;
+        for (size_t i = 0; i < targetCount; i++) {
+            const PosixSignal *found = FindKillSignal(targets[i]);
+            if (!found) {
+                wprintf(L"kill: %s: invalid signal specification\n", targets[i]);
+                status = 1;
+                continue;
+            }
+            wprintf(L"%s%s", found->name, i + 1 < targetCount ? L" " : L"");
+        }
+        wprintf(L"\n");
+        return status;
     }
-    CloseHandle(snap);
-    if (killed == 0) {
-        wprintf(L"No matching process '%s' could be terminated.\n", target);
-        return 1;
+
+    if (targetCount == 0) {
+        wprintf(L"Usage: kill [-s signal | -signal] [-l [signal ...]] pid ...\n");
+        return 2;
     }
-    wprintf(L"Terminated %lu instance(s) of %s.\n", killed, target);
-    return 0;
+
+    int status = 0;
+    for (size_t i = 0; i < targetCount; i++) {
+        if (targets[i][0] == L'%') {
+            int jobId = ParseJobSpec(targets[i]);
+            JobEntry *job = NULL;
+            for (int attempt = 0; attempt < 10 && !job; attempt++) {
+                JobsLock();
+                job = JobsFind(jobId);
+                JobsUnlock();
+                if (!job && attempt < 9) Sleep(10);
+            }
+            if (!job) {
+                wprintf(L"kill: %s: no such job\n", targets[i]);
+                status = 1;
+                continue;
+            }
+            JobsLock();
+            job = JobsFind(jobId);
+            if (!job) {
+                JobsUnlock();
+                wprintf(L"kill: %s: no such job\n", targets[i]);
+                status = 1;
+                continue;
+            }
+            DWORD pid = job->pid;
+            HANDLE thread = job->hThread;
+            bool threadOnly = job->hProcess == NULL;
+            JobsUnlock();
+            bool delivered = false;
+            if (!threadOnly && pid != 0) {
+                if (KillOpenPid(pid, signal) == 0) {
+                    delivered = true;
+                } else {
+                    status = 1;
+                }
+            } else if (signal == CMDC_SIG_CHECK) {
+                delivered = thread != NULL;
+                if (!delivered) status = 1;
+            } else if (signal == CMDC_SIG_CONT && thread) {
+                delivered = ResumeThread(thread) != (DWORD)-1;
+                if (!delivered) status = 1;
+            } else if ((signal == CMDC_SIG_STOP || signal == CMDC_SIG_TSTP) &&
+                       thread) {
+                delivered = SuspendThread(thread) != (DWORD)-1;
+                if (!delivered) status = 1;
+            } else if (!thread ||
+                       !TerminateThread(
+                           thread,
+                           (DWORD)CmdcSignalExitStatus((unsigned int)signal))) {
+                wprintf(L"kill: %s: could not terminate job\n", targets[i]);
+                status = 1;
+            } else {
+                delivered = true;
+            }
+            if (delivered && signal != CMDC_SIG_CHECK) {
+                JobsNotifySignal(jobId, signal);
+            }
+            continue;
+        }
+        unsigned long long pidValue = 0;
+        if (ParseUnsignedCount(targets[i], &pidValue)) {
+            if (pidValue == 0 || pidValue > 0xFFFFFFFFULL) {
+                wprintf(L"kill: (%s) - No such process\n", targets[i]);
+                status = 1;
+            } else if (KillOpenPid((DWORD)pidValue, signal) != 0) {
+                status = 1;
+            }
+            continue;
+        }
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) {
+            wprintf(L"kill: could not enumerate processes (Error %lu)\n", GetLastError());
+            status = 1;
+            continue;
+        }
+        PROCESSENTRY32W entry = {0};
+        entry.dwSize = sizeof(entry);
+        DWORD matched = 0;
+        if (Process32FirstW(snap, &entry)) {
+            do {
+                if (_wcsicmp(entry.szExeFile, targets[i]) == 0) {
+                    matched++;
+                    if (KillOpenPid(entry.th32ProcessID, signal) != 0) status = 1;
+                }
+            } while (Process32NextW(snap, &entry));
+        }
+        CloseHandle(snap);
+        if (matched == 0) {
+            wprintf(L"kill: %s: No such process\n", targets[i]);
+            status = 1;
+        }
+    }
+    return status;
 }
 
 int Builtin_Whoami(void) {
@@ -1593,11 +1777,15 @@ int Builtin_Services(wchar_t *args) {
                     entries[i].lpServiceName,
                     entries[i].lpDisplayName);
         }
+    } else {
+        DWORD err = GetLastError();
+        wprintf(L"Could not enumerate services (error %lu).\n", err);
     }
+    bool success = bSuccess && buf;
     free(buf);
     pCloseSC(hScm);
     FreeLibrary(hAdv);
-    return 0;
+    return success ? 0 : 1;
 }
 
 int Builtin_Read(wchar_t *args) {
@@ -3156,12 +3344,51 @@ static void JobsUnlock(void) {
     ReleaseSRWLockExclusive(&g_JobsLock);
 }
 
+static void JobsDiscardLocked(JobEntry *job) {
+    if (!job) return;
+    if (job->hProcess) CloseHandle(job->hProcess);
+    if (job->hThread) CloseHandle(job->hThread);
+    CmdcSignalMailboxDestroy(job->signalMailbox);
+    memset(job, 0, sizeof(*job));
+}
+
+static bool JobsNotifySignal(int jobId, int signal) {
+    if (signal <= 0) return false;
+    JobsLock();
+    JobEntry *job = JobsFind(jobId);
+    if (!job) {
+        JobsUnlock();
+        return false;
+    }
+
+    bool posted = CmdcSignalMailboxPost(job->signalMailbox,
+                                        (unsigned int)signal,
+                                        CMDC_SIGNAL_COALESCE);
+    if (signal == CMDC_SIG_STOP || signal == CMDC_SIG_TSTP) {
+        CmdcSignalMailboxDiscard(job->signalMailbox, CMDC_SIG_CONT);
+        job->status = JOB_STOPPED;
+    } else if (signal == CMDC_SIG_CONT) {
+        CmdcSignalMailboxDiscard(job->signalMailbox, CMDC_SIG_STOP);
+        CmdcSignalMailboxDiscard(job->signalMailbox, CMDC_SIG_TSTP);
+        job->status = JOB_RUNNING;
+    } else if (!job->hProcess && signal != CMDC_SIG_CHECK) {
+        job->status = JOB_DONE;
+        job->exitCode = CmdcSignalExitStatus((unsigned int)signal);
+    }
+    JobsUnlock();
+    return posted;
+}
+
 void JobsInit(void) {
     JobsLock();
+    for (size_t i = 0; i < MAX_JOBS; i++) {
+        if (g_Jobs[i].id != 0) JobsDiscardLocked(&g_Jobs[i]);
+    }
     memset(g_Jobs, 0, sizeof(g_Jobs));
     g_JobCount = 0;
     g_CurrentJobId = 0;
     JobsUnlock();
+    CmdcTerminalShutdown();
 }
 
 int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobStatus status) {
@@ -3182,9 +3409,8 @@ int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobS
         /* Evict any completed job that has been notified */
         for (size_t i = 0; i < MAX_JOBS; i++) {
             if (g_Jobs[i].status == JOB_DONE && g_Jobs[i].notified) {
-                if (g_Jobs[i].hProcess) CloseHandle(g_Jobs[i].hProcess);
-                if (g_Jobs[i].hThread) CloseHandle(g_Jobs[i].hThread);
-                memset(&g_Jobs[i], 0, sizeof(JobEntry));
+                JobsDiscardLocked(&g_Jobs[i]);
+                if (g_JobCount > 0) g_JobCount--;
                 slot = i;
                 break;
             }
@@ -3195,6 +3421,11 @@ int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobS
         return -1;
     }
 
+    CmdcSignalMailbox *mailbox = CmdcSignalMailboxCreate();
+    if (!mailbox) {
+        JobsUnlock();
+        return -1;
+    }
     g_Jobs[slot].id = nextId;
     g_Jobs[slot].pid = pid;
     g_Jobs[slot].hProcess = hProcess;
@@ -3203,6 +3434,7 @@ int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobS
     g_Jobs[slot].status = status;
     g_Jobs[slot].exitCode = 0;
     g_Jobs[slot].notified = false;
+    g_Jobs[slot].signalMailbox = mailbox;
 
     g_JobCount++;
     g_CurrentJobId = nextId;
@@ -3234,6 +3466,14 @@ JobEntry *JobsFindByPid(DWORD pid) {
         if (g_Jobs[i].id != 0 && g_Jobs[i].pid == pid) return &g_Jobs[i];
     }
     return NULL;
+}
+
+static void JobsRecomputeCurrent(void) {
+    int current = 0;
+    for (size_t i = 0; i < MAX_JOBS; i++) {
+        if (g_Jobs[i].id > current) current = g_Jobs[i].id;
+    }
+    g_CurrentJobId = current;
 }
 
 void JobsUpdateStatus(void) {
@@ -3283,8 +3523,8 @@ void JobsNotifyDone(void) {
                 CloseHandle(g_Jobs[i].hThread);
                 g_Jobs[i].hThread = NULL;
             }
-            memset(&g_Jobs[i], 0, sizeof(JobEntry));
-            if (g_JobCount > 0) g_JobCount--;
+            CmdcSignalMailboxDestroy(g_Jobs[i].signalMailbox);
+            g_Jobs[i].signalMailbox = NULL;
         }
     }
     JobsUnlock();
@@ -3297,9 +3537,7 @@ void JobsCleanup(void) {
             if (g_Jobs[i].status != JOB_DONE && g_Jobs[i].hProcess) {
                 TerminateProcess(g_Jobs[i].hProcess, 1);
             }
-            if (g_Jobs[i].hProcess) CloseHandle(g_Jobs[i].hProcess);
-            if (g_Jobs[i].hThread) CloseHandle(g_Jobs[i].hThread);
-            memset(&g_Jobs[i], 0, sizeof(JobEntry));
+            JobsDiscardLocked(&g_Jobs[i]);
         }
     }
     g_JobCount = 0;
@@ -3318,14 +3556,19 @@ int Builtin_Jobs(wchar_t *args) {
             if (g_Jobs[i].status == JOB_STOPPED) statusStr = L"Stopped";
             else if (g_Jobs[i].status == JOB_DONE) statusStr = L"Done";
 
-            wprintf(L"[%d]%c  %-10s (PID: %lu)  %s\n",
-                    g_Jobs[i].id, marker, statusStr, g_Jobs[i].pid, g_Jobs[i].command);
+            if (g_Jobs[i].status == JOB_DONE) {
+                wprintf(L"[%d]%c  Done(%d)       (PID: %lu)  %s\n",
+                        g_Jobs[i].id, marker, g_Jobs[i].exitCode, g_Jobs[i].pid, g_Jobs[i].command);
+            } else {
+                wprintf(L"[%d]%c  %-10s (PID: %lu)  %s\n",
+                        g_Jobs[i].id, marker, statusStr, g_Jobs[i].pid, g_Jobs[i].command);
+            }
             if (g_Jobs[i].status == JOB_DONE) {
                 g_Jobs[i].notified = true;
                 if (g_Jobs[i].hProcess) { CloseHandle(g_Jobs[i].hProcess); g_Jobs[i].hProcess = NULL; }
                 if (g_Jobs[i].hThread) { CloseHandle(g_Jobs[i].hThread); g_Jobs[i].hThread = NULL; }
-                memset(&g_Jobs[i], 0, sizeof(JobEntry));
-                if (g_JobCount > 0) g_JobCount--;
+                CmdcSignalMailboxDestroy(g_Jobs[i].signalMailbox);
+                g_Jobs[i].signalMailbox = NULL;
             }
         }
     }
@@ -3374,11 +3617,10 @@ int Builtin_Fg(wchar_t *args) {
     if (job->status == JOB_DONE) {
         wprintf(L"[%d] Done (%d)  %s\n", job->id, job->exitCode, job->command);
         job->notified = true;
-        if (job->hProcess) CloseHandle(job->hProcess);
-        if (job->hThread) CloseHandle(job->hThread);
         int ec = job->exitCode;
-        memset(job, 0, sizeof(JobEntry));
+        JobsDiscardLocked(job);
         if (g_JobCount > 0) g_JobCount--;
+        JobsRecomputeCurrent();
         JobsUnlock();
         g_LastExitCode = ec;
         return ec;
@@ -3386,11 +3628,23 @@ int Builtin_Fg(wchar_t *args) {
 
     /* Print job command to console just like bash fg */
     wprintf(L"%s\n", job->command);
+    CmdcTerminalForeground(job->pid);
 
     /* If stopped, resume its thread */
-    if (job->status == JOB_STOPPED && job->hThread) {
-        ResumeThread(job->hThread);
+    if (job->status == JOB_STOPPED) {
+        bool resumed = false;
+        if (job->hProcess) {
+            resumed = KillOpenPid(job->pid, CMDC_SIG_CONT) == 0;
+        } else if (job->hThread) {
+            resumed = ResumeThread(job->hThread) != (DWORD)-1;
+        }
+        if (!resumed) {
+            JobsUnlock();
+            wprintf(L"fg: %d: could not resume job\n", targetId);
+            return 1;
+        }
         job->status = JOB_RUNNING;
+        CmdcSignalMailboxClear(job->signalMailbox);
     }
 
     /* Bring to foreground and wait (release lock while blocking) */
@@ -3399,32 +3653,57 @@ int Builtin_Fg(wchar_t *args) {
     HANDLE hProc = job->hProcess;
     HANDLE hThr = job->hThread;
     HANDLE waitHandle = hProc ? hProc : hThr;
+    CmdcSignalMailbox *mailbox = job->signalMailbox;
+    bool keepStoppedJob = false;
     JobsUnlock();
 
-    while (!g_Interrupted && waitHandle) {
-        DWORD waitRes = WaitForSingleObject(waitHandle, 100);
-        if (waitRes == WAIT_OBJECT_0) {
+    for (;;) {
+        unsigned int deliveredSignal = 0;
+        CmdcSignalWaitResult waitResult = CmdcSignalMailboxWait(
+            mailbox, waitHandle, &g_Interrupted, INFINITE, &deliveredSignal);
+        if (waitResult == CMDC_SIGNAL_WAIT_COMPLETE) {
             if (hProc) GetExitCodeProcess(hProc, &exitCode);
             else if (hThr) GetExitCodeThread(hThr, &exitCode);
             break;
         }
+        if (waitResult == CMDC_SIGNAL_WAIT_INTERRUPTED) {
+            g_Interrupted = TRUE;
+            break;
+        }
+        if (waitResult == CMDC_SIGNAL_WAIT_SIGNAL) {
+            if (deliveredSignal == CMDC_SIG_STOP ||
+                deliveredSignal == CMDC_SIG_TSTP) {
+                exitCode = (DWORD)CmdcSignalExitStatus(deliveredSignal);
+                keepStoppedJob = true;
+                break;
+            }
+            if (deliveredSignal == CMDC_SIG_CONT) continue;
+            continue;
+        }
+        if (waitResult == CMDC_SIGNAL_WAIT_ERROR) {
+            exitCode = 1;
+            break;
+        }
     }
 
-    if (g_Interrupted && hProc) {
+    if (g_Interrupted && (hProc || hThr)) {
         /* Ctrl+C sends interrupt to process */
-        TerminateProcess(hProc, 1);
-        exitCode = 1;
+        if (hProc) TerminateProcess(hProc, 130);
+        else TerminateThread(hThr, 130);
+        exitCode = 130;
     }
 
     JobsLock();
     job = JobsFind(targetId);
     if (job) {
-        if (job->hProcess) CloseHandle(job->hProcess);
-        if (job->hThread) CloseHandle(job->hThread);
-        job->hProcess = NULL;
-        job->hThread = NULL;
-        memset(job, 0, sizeof(JobEntry));
-        if (g_JobCount > 0) g_JobCount--;
+        if (keepStoppedJob) {
+            job->status = JOB_STOPPED;
+            job->exitCode = 0;
+        } else {
+            JobsDiscardLocked(job);
+            if (g_JobCount > 0) g_JobCount--;
+            JobsRecomputeCurrent();
+        }
     }
     JobsUnlock();
 
@@ -3448,10 +3727,21 @@ int Builtin_Suspend(wchar_t *args) {
         wprintf(L"suspend: %d: no such active job\n", targetId);
         return 1;
     }
-    if (job->hThread) {
-        SuspendThread(job->hThread);
+    bool suspended = false;
+    if (job->hProcess) {
+        suspended = KillOpenPid(job->pid, CMDC_SIG_STOP) == 0;
+    } else if (job->hThread) {
+        suspended = SuspendThread(job->hThread) != (DWORD)-1;
+    }
+    if (!suspended) {
+        JobsUnlock();
+        wprintf(L"suspend: %d: could not stop job\n", targetId);
+        return 1;
     }
     job->status = JOB_STOPPED;
+    CmdcTerminalBackground(job->pid);
+    CmdcSignalMailboxPost(job->signalMailbox, CMDC_SIG_STOP,
+                          CMDC_SIGNAL_COALESCE);
     wprintf(L"[%d]+ Stopped  %s\n", job->id, job->command);
     JobsUnlock();
     return 0;
@@ -3478,10 +3768,24 @@ int Builtin_Bg(wchar_t *args) {
         wprintf(L"bg: job has already completed\n");
         return 1;
     }
+    CmdcTerminalBackground(job->pid);
 
-    if (job->status == JOB_STOPPED && job->hThread) {
-        ResumeThread(job->hThread);
+    if (job->status == JOB_STOPPED) {
+        bool resumed = false;
+        if (job->hProcess) {
+            resumed = KillOpenPid(job->pid, CMDC_SIG_CONT) == 0;
+        } else if (job->hThread) {
+            resumed = ResumeThread(job->hThread) != (DWORD)-1;
+        }
+        if (!resumed) {
+            JobsUnlock();
+            wprintf(L"bg: %d: could not resume job\n", targetId);
+            return 1;
+        }
         job->status = JOB_RUNNING;
+        CmdcSignalMailboxClear(job->signalMailbox);
+        CmdcSignalMailboxPost(job->signalMailbox, CMDC_SIG_CONT,
+                              CMDC_SIGNAL_COALESCE);
     }
 
     wprintf(L"[%d]+ %s &\n", job->id, job->command);
@@ -3492,17 +3796,20 @@ int Builtin_Bg(wchar_t *args) {
 int Builtin_Wait(wchar_t *args) {
     JobsUpdateStatus();
     if (!args || !*TrimWhitespace(args)) {
-        /* Wait for all active background jobs */
+        /* POSIX wait without operands waits for all current jobs and succeeds. */
         while (1) {
             HANDLE hWait = NULL;
             bool isProc = false;
             int waitId = 0;
+            CmdcSignalMailbox *mailbox = NULL;
             JobsLock();
             for (size_t i = 0; i < MAX_JOBS; i++) {
-                if (g_Jobs[i].id != 0 && g_Jobs[i].status == JOB_RUNNING) {
+                if (g_Jobs[i].id != 0 && g_Jobs[i].status == JOB_RUNNING &&
+                    (g_Jobs[i].hProcess || g_Jobs[i].hThread)) {
                     hWait = g_Jobs[i].hProcess ? g_Jobs[i].hProcess : g_Jobs[i].hThread;
                     isProc = (g_Jobs[i].hProcess != NULL);
                     waitId = g_Jobs[i].id;
+                    mailbox = g_Jobs[i].signalMailbox;
                     break;
                 }
             }
@@ -3510,7 +3817,18 @@ int Builtin_Wait(wchar_t *args) {
             if (!hWait) break;
 
             DWORD ec = 0;
-            WaitForSingleObject(hWait, INFINITE);
+            unsigned int deliveredSignal = 0;
+            CmdcSignalWaitResult waitResult = CmdcSignalMailboxWait(
+                mailbox, hWait, &g_Interrupted, INFINITE, &deliveredSignal);
+            if (waitResult == CMDC_SIGNAL_WAIT_INTERRUPTED) {
+                g_LastExitCode = 130;
+                return 130;
+            }
+            if (waitResult == CMDC_SIGNAL_WAIT_SIGNAL) continue;
+            if (waitResult != CMDC_SIGNAL_WAIT_COMPLETE) {
+                g_LastExitCode = 1;
+                return 1;
+            }
             if (isProc) GetExitCodeProcess(hWait, &ec);
             else GetExitCodeThread(hWait, &ec);
             JobsLock();
@@ -3518,12 +3836,22 @@ int Builtin_Wait(wchar_t *args) {
             if (j) {
                 j->status = JOB_DONE;
                 j->exitCode = (int)ec;
+                j->notified = true;
             }
             JobsUnlock();
-            g_LastExitCode = (int)ec;
         }
-        JobsNotifyDone();
-        return g_LastExitCode;
+        JobsLock();
+        for (size_t i = 0; i < MAX_JOBS; i++) {
+            if (g_Jobs[i].id == 0) continue;
+            if (g_Jobs[i].status == JOB_DONE) {
+                JobsDiscardLocked(&g_Jobs[i]);
+                if (g_JobCount > 0) g_JobCount--;
+            }
+        }
+        JobsRecomputeCurrent();
+        JobsUnlock();
+        g_LastExitCode = 0;
+        return 0;
     }
 
     wchar_t *cursor = args;
@@ -3538,20 +3866,52 @@ int Builtin_Wait(wchar_t *args) {
             targetPid = (DWORD)_wtoll(token);
         }
 
+        if (targetId > 0) {
+            for (int attempt = 0; attempt < 10; attempt++) {
+                JobsLock();
+                bool found = JobsFind(targetId) != NULL;
+                JobsUnlock();
+                if (found) break;
+                if (attempt < 9) Sleep(10);
+            }
+        }
+
         JobsLock();
         JobEntry *job = NULL;
         if (targetId > 0) job = JobsFind(targetId);
         else if (targetPid > 0) job = JobsFindByPid(targetPid);
 
         if (job) {
-            if (job->status == JOB_RUNNING) {
+            if (job->status != JOB_DONE) {
                 HANDLE hWait = job->hProcess ? job->hProcess : job->hThread;
                 bool isProc = (job->hProcess != NULL);
                 int jid = job->id;
+                CmdcSignalMailbox *mailbox = job->signalMailbox;
                 JobsUnlock();
                 if (hWait) {
                     DWORD ec = 0;
-                    WaitForSingleObject(hWait, INFINITE);
+                    unsigned int deliveredSignal = 0;
+                    CmdcSignalWaitResult waitResult = CMDC_SIGNAL_WAIT_SIGNAL;
+                    while (waitResult == CMDC_SIGNAL_WAIT_SIGNAL &&
+                           deliveredSignal != CMDC_SIG_STOP &&
+                           deliveredSignal != CMDC_SIG_TSTP) {
+                        deliveredSignal = 0;
+                        waitResult = CmdcSignalMailboxWait(
+                            mailbox, hWait, &g_Interrupted, INFINITE,
+                            &deliveredSignal);
+                    }
+                    if (waitResult == CMDC_SIGNAL_WAIT_INTERRUPTED) {
+                        lastRet = 130;
+                        continue;
+                    }
+                    if (waitResult == CMDC_SIGNAL_WAIT_SIGNAL) {
+                        lastRet = CmdcSignalExitStatus(deliveredSignal);
+                        continue;
+                    }
+                    if (waitResult != CMDC_SIGNAL_WAIT_COMPLETE) {
+                        lastRet = 1;
+                        continue;
+                    }
                     if (isProc) GetExitCodeProcess(hWait, &ec);
                     else GetExitCodeThread(hWait, &ec);
                     JobsLock();
@@ -3562,32 +3922,36 @@ int Builtin_Wait(wchar_t *args) {
                     }
                     JobsUnlock();
                     lastRet = (int)ec;
+                    JobsLock();
+                    JobEntry *done = JobsFind(jid);
+                    if (done) {
+                        JobsDiscardLocked(done);
+                        if (g_JobCount > 0) g_JobCount--;
+                        if (g_CurrentJobId == jid) JobsRecomputeCurrent();
+                    }
+                    JobsUnlock();
+                } else {
+                    lastRet = 127;
                 }
             } else {
                 lastRet = job->exitCode;
+                int jid = job->id;
+                JobsDiscardLocked(job);
+                if (g_JobCount > 0) g_JobCount--;
+                if (g_CurrentJobId == jid) JobsRecomputeCurrent();
                 JobsUnlock();
             }
         } else {
             JobsUnlock();
             if (targetPid > 0) {
-            HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
-            if (hProc) {
-                WaitForSingleObject(hProc, INFINITE);
-                DWORD ec = 0;
-                GetExitCodeProcess(hProc, &ec);
-                CloseHandle(hProc);
-                lastRet = (int)ec;
-            } else {
                 wprintf(L"wait: pid %lu is not a child of this shell\n", targetPid);
                 lastRet = 127;
-            }
             } else {
                 wprintf(L"wait: %s: no such job\n", token);
                 lastRet = 127;
             }
         }
     }
-    JobsNotifyDone();
     g_LastExitCode = lastRet;
     return lastRet;
 }
@@ -3850,8 +4214,18 @@ int Builtin_Msgbox(wchar_t *args) {
         msg = text2;
     }
 
+    typedef int (WINAPI *PFN_MessageBoxW)(HWND, LPCWSTR, LPCWSTR, UINT);
+    HMODULE hUser32 = LoadLibraryW(L"user32.dll");
+    PFN_MessageBoxW pMessageBoxW = hUser32 ? (PFN_MessageBoxW)(void *)GetProcAddress(hUser32, "MessageBoxW") : NULL;
+    if (!pMessageBoxW) {
+        if (hUser32) FreeLibrary(hUser32);
+        wprintf(L"[%s] %s\n", title, msg);
+        g_LastExitCode = IDOK;
+        return IDOK;
+    }
     HWND hWnd = GetConsoleWindow();
-    int btn = MessageBoxW(hWnd, msg, title, uType | MB_TASKMODAL);
+    int btn = pMessageBoxW(hWnd, msg, title, uType | MB_TASKMODAL);
+    FreeLibrary(hUser32);
     g_LastExitCode = btn;
     return btn;
 }
@@ -4246,24 +4620,40 @@ int Builtin_Sudo(wchar_t *args) {
 
     wchar_t params[MAX_CMD_LEN * 2] = {0};
     if (*cmd) {
-        swprintf_s(params, _countof(params), L"/c %s", cmd);
+        if (swprintf_s(params, _countof(params),
+                       L"/d --privileged /c %s", cmd) < 0) {
+            wprintf(L"sudo: command line too long.\n");
+            return 1;
+        }
+    } else {
+        wcscpy_s(params, _countof(params), L"/d --privileged");
+    }
+
+    typedef BOOL (WINAPI *PFN_ShellExecuteExW)(SHELLEXECUTEINFOW *);
+    HMODULE hShell32 = LoadLibraryW(L"shell32.dll");
+    PFN_ShellExecuteExW pShellExecEx = hShell32 ? (PFN_ShellExecuteExW)(void *)GetProcAddress(hShell32, "ShellExecuteExW") : NULL;
+    if (!pShellExecEx) {
+        if (hShell32) FreeLibrary(hShell32);
+        wprintf(L"sudo: shell32.dll is not available in this headless environment.\n");
+        return 1;
     }
 
     SHELLEXECUTEINFOW sei = {0};
     sei.cbSize = sizeof(sei);
     sei.lpVerb = L"runas";
     sei.lpFile = cmdcExe;
-    sei.lpParameters = *cmd ? params : NULL;
+    sei.lpParameters = params;
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.nShow = SW_SHOWNORMAL;
 
-    if (!ShellExecuteExW(&sei)) {
+    if (!pShellExecEx(&sei)) {
         DWORD err = GetLastError();
         if (err == ERROR_CANCELLED) {
             wprintf(L"sudo: elevation canceled by user.\n");
         } else {
             wprintf(L"sudo: failed to elevate (error %lu).\n", err);
         }
+        FreeLibrary(hShell32);
         return 1;
     }
 
@@ -4273,6 +4663,7 @@ int Builtin_Sudo(wchar_t *args) {
         GetExitCodeProcess(sei.hProcess, &exitCode);
         CloseHandle(sei.hProcess);
     }
+    FreeLibrary(hShell32);
     return (int)exitCode;
 }
 
@@ -4306,15 +4697,1455 @@ int Builtin_Open(wchar_t *args) {
         }
     }
 
-    HINSTANCE hInst = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+    typedef HINSTANCE (WINAPI *PFN_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+    HMODULE hShell32 = LoadLibraryW(L"shell32.dll");
+    PFN_ShellExecuteW pShellExec = hShell32 ? (PFN_ShellExecuteW)(void *)GetProcAddress(hShell32, "ShellExecuteW") : NULL;
+    if (!pShellExec) {
+        if (hShell32) FreeLibrary(hShell32);
+        wprintf(L"open: shell32.dll is not available in this headless environment.\n");
+        return 1;
+    }
+
+    HINSTANCE hInst = pShellExec(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
     if ((INT_PTR)hInst <= 32) {
         /* Fallback to explore if directory or folder */
-        hInst = ShellExecuteW(NULL, L"explore", target, NULL, NULL, SW_SHOWNORMAL);
+        hInst = pShellExec(NULL, L"explore", target, NULL, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)hInst <= 32) {
             wprintf(L"open: cannot open '%s' (code %Id)\n", target, (INT_PTR)hInst);
+            FreeLibrary(hShell32);
             return 1;
         }
     }
+    FreeLibrary(hShell32);
     return 0;
+}
+
+/* ========================================================================= */
+/* TASKLIST & TASKKILL - Windows CMD-Compatible Process Management           */
+/* ========================================================================= */
+
+typedef enum {
+    TF_STATUS = 0,
+    TF_IMAGENAME,
+    TF_PID,
+    TF_SESSION,
+    TF_SESSIONNAME,
+    TF_CPUTIME,
+    TF_MEMUSAGE,
+    TF_USERNAME,
+    TF_SERVICES,
+    TF_WINDOWTITLE,
+    TF_MODULES
+} TaskFilterField;
+
+typedef enum {
+    TO_EQ = 0,
+    TO_NE,
+    TO_GT,
+    TO_LT,
+    TO_GE,
+    TO_LE
+} TaskFilterOp;
+
+typedef struct TaskFilter {
+    TaskFilterField field;
+    TaskFilterOp op;
+    wchar_t valueStr[256];
+    unsigned long long valueNum;
+} TaskFilter;
+
+#define MAX_TASK_FILTERS 32
+#define TASK_NEED_MEM      0x01u
+#define TASK_NEED_TIME     0x02u
+#define TASK_NEED_USER     0x04u
+#define TASK_NEED_WINDOW   0x08u
+#define TASK_NEED_SERVICES 0x10u
+#define TASK_NEED_MODULES  0x20u
+
+typedef struct TaskFilterSet {
+    TaskFilter items[MAX_TASK_FILTERS];
+    size_t count;
+    unsigned int needFlags;
+} TaskFilterSet;
+
+typedef struct TaskProcEntry {
+    DWORD pid;
+    DWORD ppid;
+    DWORD sessionId;
+    wchar_t imageName[MAX_PATH];
+    wchar_t sessionName[64];
+    unsigned long long memUsageKB;
+    bool memValid;
+    unsigned long long cpuTimeSec;
+    bool cpuValid;
+    wchar_t status[32];
+    wchar_t userName[256];
+    wchar_t windowTitle[256];
+    bool hasWindow;
+    wchar_t *services;
+    wchar_t *modules;
+    bool treeVisited;
+} TaskProcEntry;
+
+typedef struct TaskSvcItem {
+    DWORD pid;
+    wchar_t name[256];
+} TaskSvcItem;
+
+typedef struct TaskWinItem {
+    DWORD pid;
+    HWND hwnd;
+    bool isHung;
+    wchar_t title[256];
+} TaskWinItem;
+
+typedef struct TaskWinEnumCtx {
+    TaskWinItem *items;
+    size_t count;
+    size_t capacity;
+    BOOL (WINAPI *pIsHungAppWindow)(HWND);
+} TaskWinEnumCtx;
+
+static void EnableDebugPrivilegeBestEffort(void) {
+    typedef BOOL (WINAPI *PFN_OpenProcessToken)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *PFN_LookupPrivilegeValueW)(LPCWSTR, LPCWSTR, PLUID);
+    typedef BOOL (WINAPI *PFN_AdjustTokenPrivileges)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
+
+    HMODULE hAdv = LoadLibraryW(L"advapi32.dll");
+    if (!hAdv) return;
+    PFN_OpenProcessToken pOpenTok = (PFN_OpenProcessToken)(void *)GetProcAddress(hAdv, "OpenProcessToken");
+    PFN_LookupPrivilegeValueW pLookupPriv = (PFN_LookupPrivilegeValueW)(void *)GetProcAddress(hAdv, "LookupPrivilegeValueW");
+    PFN_AdjustTokenPrivileges pAdjustPriv = (PFN_AdjustTokenPrivileges)(void *)GetProcAddress(hAdv, "AdjustTokenPrivileges");
+
+    if (pOpenTok && pLookupPriv && pAdjustPriv) {
+        HANDLE hToken = NULL;
+        if (pOpenTok(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+            LUID luid;
+            if (pLookupPriv(NULL, L"SeDebugPrivilege", &luid)) {
+                TOKEN_PRIVILEGES tp;
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Luid = luid;
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                pAdjustPriv(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
+            }
+            CloseHandle(hToken);
+        }
+    }
+    FreeLibrary(hAdv);
+}
+
+static bool IsLocalSystemName(const wchar_t *sys) {
+    if (!sys || !*sys) return true;
+    if (wcscmp(sys, L".") == 0 || _wcsicmp(sys, L"localhost") == 0 ||
+        wcscmp(sys, L"127.0.0.1") == 0) {
+        return true;
+    }
+    wchar_t compName[256] = {0};
+    DWORD sz = _countof(compName);
+    if (GetComputerNameW(compName, &sz) && _wcsicmp(sys, compName) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool ParseCpuTimeString(const wchar_t *str, unsigned long long *outSec) {
+    if (!str || !*str) return false;
+    unsigned long long parts[3] = {0, 0, 0};
+    size_t count = 0;
+    const wchar_t *p = str;
+    while (*p && count < 3) {
+        if (!iswdigit(*p)) return false;
+        unsigned long long val = 0;
+        while (iswdigit(*p)) {
+            val = val * 10 + (unsigned long long)(*p - L'0');
+            p++;
+        }
+        parts[count++] = val;
+        if (*p == L':') {
+            p++;
+            if (!*p) return false;
+        } else if (*p != L'\0') {
+            return false;
+        }
+    }
+    if (*p != L'\0') return false;
+    if (count == 3) {
+        if (parts[1] >= 60 || parts[2] >= 60) return false;
+        *outSec = parts[0] * 3600ULL + parts[1] * 60ULL + parts[2];
+        return true;
+    }
+    if (count == 2) {
+        if (parts[1] >= 60) return false;
+        *outSec = parts[0] * 60ULL + parts[1];
+        return true;
+    }
+    if (count == 1) {
+        *outSec = parts[0];
+        return true;
+    }
+    return false;
+}
+
+static bool ParseTaskFilter(const wchar_t *expr, TaskFilterSet *set, wchar_t *errBuf, size_t errSize) {
+    if (set->count >= MAX_TASK_FILTERS) {
+        swprintf_s(errBuf, errSize, L"ERROR: Too many /FI filters specified (maximum %d).", MAX_TASK_FILTERS);
+        return false;
+    }
+    wchar_t buf[512];
+    wcsncpy_s(buf, _countof(buf), expr, _TRUNCATE);
+    wchar_t *p = TrimWhitespace(buf);
+    if (!*p) {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    /* Extract field name */
+    wchar_t fieldTok[64] = {0};
+    size_t fi = 0;
+    while (*p && !iswspace(*p) && fi + 1 < _countof(fieldTok)) {
+        fieldTok[fi++] = *p++;
+    }
+    fieldTok[fi] = L'\0';
+    while (*p && iswspace(*p)) p++;
+
+    /* Extract operator */
+    wchar_t opTok[16] = {0};
+    size_t oi = 0;
+    while (*p && !iswspace(*p) && oi + 1 < _countof(opTok)) {
+        opTok[oi++] = *p++;
+    }
+    opTok[oi] = L'\0';
+    while (*p && iswspace(*p)) p++;
+
+    wchar_t *valTok = TrimWhitespace(p);
+    if (!fieldTok[0] || !opTok[0] || !valTok[0]) {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    TaskFilter f;
+    memset(&f, 0, sizeof(f));
+
+    if (_wcsicmp(opTok, L"eq") == 0) f.op = TO_EQ;
+    else if (_wcsicmp(opTok, L"ne") == 0) f.op = TO_NE;
+    else if (_wcsicmp(opTok, L"gt") == 0) f.op = TO_GT;
+    else if (_wcsicmp(opTok, L"lt") == 0) f.op = TO_LT;
+    else if (_wcsicmp(opTok, L"ge") == 0) f.op = TO_GE;
+    else if (_wcsicmp(opTok, L"le") == 0) f.op = TO_LE;
+    else {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    bool stringOnly = false;
+    if (_wcsicmp(fieldTok, L"STATUS") == 0) {
+        f.field = TF_STATUS;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_WINDOW;
+    } else if (_wcsicmp(fieldTok, L"IMAGENAME") == 0) {
+        f.field = TF_IMAGENAME;
+        stringOnly = true;
+    } else if (_wcsicmp(fieldTok, L"PID") == 0) {
+        f.field = TF_PID;
+        if (!ParseUnsignedCount(valTok, &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid filter value '%s' for PID.", valTok);
+            return false;
+        }
+    } else if (_wcsicmp(fieldTok, L"SESSION") == 0) {
+        f.field = TF_SESSION;
+        if (!ParseUnsignedCount(valTok, &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid filter value '%s' for SESSION.", valTok);
+            return false;
+        }
+    } else if (_wcsicmp(fieldTok, L"SESSIONNAME") == 0) {
+        f.field = TF_SESSIONNAME;
+        stringOnly = true;
+    } else if (_wcsicmp(fieldTok, L"CPUTIME") == 0) {
+        f.field = TF_CPUTIME;
+        if (!ParseCpuTimeString(valTok, &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid CPUTIME filter value '%s' (expected hh:mm:ss).", valTok);
+            return false;
+        }
+        set->needFlags |= TASK_NEED_TIME;
+    } else if (_wcsicmp(fieldTok, L"MEMUSAGE") == 0) {
+        f.field = TF_MEMUSAGE;
+        wchar_t memBuf[64];
+        wcsncpy_s(memBuf, _countof(memBuf), valTok, _TRUNCATE);
+        size_t ml = wcslen(memBuf);
+        if (ml > 1 && (memBuf[ml - 1] == L'K' || memBuf[ml - 1] == L'k')) {
+            memBuf[ml - 1] = L'\0';
+            TrimWhitespace(memBuf);
+        }
+        if (!ParseUnsignedCount(TrimWhitespace(memBuf), &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid MEMUSAGE filter value '%s'.", valTok);
+            return false;
+        }
+        set->needFlags |= TASK_NEED_MEM;
+    } else if (_wcsicmp(fieldTok, L"USERNAME") == 0) {
+        f.field = TF_USERNAME;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_USER;
+    } else if (_wcsicmp(fieldTok, L"SERVICES") == 0) {
+        f.field = TF_SERVICES;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_SERVICES;
+    } else if (_wcsicmp(fieldTok, L"WINDOWTITLE") == 0) {
+        f.field = TF_WINDOWTITLE;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_WINDOW;
+    } else if (_wcsicmp(fieldTok, L"MODULES") == 0) {
+        f.field = TF_MODULES;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_MODULES;
+    } else {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    if (stringOnly && f.op != TO_EQ && f.op != TO_NE) {
+        swprintf_s(errBuf, errSize, L"ERROR: Invalid operator '%s' for filter '%s'.", opTok, fieldTok);
+        return false;
+    }
+
+    wcsncpy_s(f.valueStr, _countof(f.valueStr), valTok, _TRUNCATE);
+    set->items[set->count++] = f;
+    return true;
+}
+
+static bool CompareNumericFilter(unsigned long long actual, TaskFilterOp op, unsigned long long target) {
+    switch (op) {
+        case TO_EQ: return actual == target;
+        case TO_NE: return actual != target;
+        case TO_GT: return actual > target;
+        case TO_LT: return actual < target;
+        case TO_GE: return actual >= target;
+        case TO_LE: return actual <= target;
+    }
+    return false;
+}
+
+static bool MatchCommaListWildcard(const wchar_t *commaList, const wchar_t *pattern) {
+    if (!commaList || !*commaList) {
+        return MatchWildcard(pattern, L"N/A");
+    }
+    const wchar_t *p = commaList;
+    while (*p) {
+        while (*p == L',' || *p == L' ') p++;
+        if (!*p) break;
+        const wchar_t *start = p;
+        while (*p && *p != L',') p++;
+        size_t len = (size_t)(p - start);
+        while (len > 0 && start[len - 1] == L' ') len--;
+        wchar_t item[256];
+        if (len >= _countof(item)) len = _countof(item) - 1;
+        wcsncpy_s(item, _countof(item), start, len);
+        item[len] = L'\0';
+        if (MatchWildcard(pattern, item)) return true;
+    }
+    return false;
+}
+
+static bool TaskMatchesFilters(const TaskProcEntry *proc, const TaskFilterSet *set) {
+    for (size_t i = 0; i < set->count; i++) {
+        const TaskFilter *f = &set->items[i];
+        bool match = false;
+        switch (f->field) {
+            case TF_STATUS:
+                match = MatchWildcard(f->valueStr, proc->status);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_IMAGENAME:
+                match = MatchWildcard(f->valueStr, proc->imageName);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_PID:
+                match = CompareNumericFilter(proc->pid, f->op, f->valueNum);
+                break;
+            case TF_SESSION:
+                match = CompareNumericFilter(proc->sessionId, f->op, f->valueNum);
+                break;
+            case TF_SESSIONNAME:
+                match = MatchWildcard(f->valueStr, proc->sessionName);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_CPUTIME:
+                if (!proc->cpuValid) { match = false; break; }
+                match = CompareNumericFilter(proc->cpuTimeSec, f->op, f->valueNum);
+                break;
+            case TF_MEMUSAGE:
+                if (!proc->memValid) { match = false; break; }
+                match = CompareNumericFilter(proc->memUsageKB, f->op, f->valueNum);
+                break;
+            case TF_USERNAME:
+                match = MatchWildcard(f->valueStr, proc->userName);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_SERVICES:
+                match = MatchCommaListWildcard(proc->services, f->valueStr);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_WINDOWTITLE:
+                match = MatchWildcard(f->valueStr, proc->windowTitle);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_MODULES:
+                match = MatchCommaListWildcard(proc->modules, f->valueStr);
+                if (f->op == TO_NE) match = !match;
+                break;
+        }
+        if (!match) return false;
+    }
+    return true;
+}
+
+static BOOL CALLBACK TaskEnumWindowsProc(HWND hwnd, LPARAM lParam) {
+    TaskWinEnumCtx *ctx = (TaskWinEnumCtx *)lParam;
+    typedef BOOL (WINAPI *PFN_IsWindowVisible)(HWND);
+    typedef DWORD (WINAPI *PFN_GetWindowThreadProcessId)(HWND, LPDWORD);
+    typedef int (WINAPI *PFN_GetWindowTextW)(HWND, LPWSTR, int);
+    typedef HWND (WINAPI *PFN_GetWindow)(HWND, UINT);
+
+    HMODULE hU32 = GetModuleHandleW(L"user32.dll");
+    if (!hU32) return FALSE;
+    PFN_GetWindowThreadProcessId pGetPid = (PFN_GetWindowThreadProcessId)(void *)GetProcAddress(hU32, "GetWindowThreadProcessId");
+    PFN_IsWindowVisible pIsVis = (PFN_IsWindowVisible)(void *)GetProcAddress(hU32, "IsWindowVisible");
+    PFN_GetWindowTextW pGetText = (PFN_GetWindowTextW)(void *)GetProcAddress(hU32, "GetWindowTextW");
+    PFN_GetWindow pGetWin = (PFN_GetWindow)(void *)GetProcAddress(hU32, "GetWindow");
+    if (!pGetPid || !pIsVis || !pGetText || !pGetWin) return FALSE;
+
+    if (!pIsVis(hwnd)) return TRUE;
+    if (pGetWin(hwnd, 4 /* GW_OWNER */) != NULL) return TRUE;
+
+    DWORD pid = 0;
+    pGetPid(hwnd, &pid);
+    if (pid == 0) return TRUE;
+
+    if (ctx->count >= ctx->capacity) {
+        size_t newCap = ctx->capacity == 0 ? 128 : ctx->capacity * 2;
+        TaskWinItem *newItems = (TaskWinItem *)realloc(ctx->items, newCap * sizeof(TaskWinItem));
+        if (!newItems) return TRUE;
+        ctx->items = newItems;
+        ctx->capacity = newCap;
+    }
+
+    TaskWinItem *item = &ctx->items[ctx->count++];
+    item->pid = pid;
+    item->hwnd = hwnd;
+    item->isHung = (ctx->pIsHungAppWindow && ctx->pIsHungAppWindow(hwnd)) ? true : false;
+    item->title[0] = L'\0';
+    pGetText(hwnd, item->title, _countof(item->title));
+    return TRUE;
+}
+
+static void CollectTaskServices(TaskSvcItem **outItems, size_t *outCount) {
+    *outItems = NULL;
+    *outCount = 0;
+
+    HMODULE hAdv = LoadLibraryW(L"advapi32.dll");
+    if (!hAdv) return;
+    PFN_OpenSCManagerW pOpenSC = (PFN_OpenSCManagerW)(void *)GetProcAddress(hAdv, "OpenSCManagerW");
+    PFN_EnumServicesStatusExW pEnumSC = (PFN_EnumServicesStatusExW)(void *)GetProcAddress(hAdv, "EnumServicesStatusExW");
+    PFN_CloseServiceHandle pCloseSC = (PFN_CloseServiceHandle)(void *)GetProcAddress(hAdv, "CloseServiceHandle");
+    if (!pOpenSC || !pEnumSC || !pCloseSC) {
+        FreeLibrary(hAdv);
+        return;
+    }
+
+    LPVOID hScm = pOpenSC(NULL, NULL, 0x0004 /* SC_MANAGER_ENUMERATE_SERVICE */);
+    if (!hScm) {
+        FreeLibrary(hAdv);
+        return;
+    }
+
+    DWORD bytesNeeded = 0, servicesReturned = 0, resumeHandle = 0;
+    pEnumSC(hScm, 0, 0x30 /* SERVICE_WIN32 */, 0x01 /* SERVICE_ACTIVE */,
+            NULL, 0, &bytesNeeded, &servicesReturned, &resumeHandle, NULL);
+    if (bytesNeeded > 0) {
+        uint8_t *buf = NULL;
+        DWORD bufSize = 0;
+        BOOL ok = FALSE;
+        for (int retry = 0; retry < 4; retry++) {
+            bufSize = bytesNeeded + 4096;
+            free(buf);
+            buf = (uint8_t *)malloc(bufSize);
+            if (!buf) break;
+            resumeHandle = 0;
+            servicesReturned = 0;
+            ok = pEnumSC(hScm, 0, 0x30, 0x01, buf, bufSize, &bytesNeeded, &servicesReturned, &resumeHandle, NULL);
+            if (ok || GetLastError() != ERROR_MORE_DATA) break;
+        }
+        if (ok && buf && servicesReturned > 0) {
+            TaskSvcItem *arr = (TaskSvcItem *)calloc(servicesReturned, sizeof(TaskSvcItem));
+            if (arr) {
+                MinEnumServiceStatusProcessW *entries = (MinEnumServiceStatusProcessW *)buf;
+                size_t cnt = 0;
+                for (DWORD i = 0; i < servicesReturned; i++) {
+                    if (entries[i].ServiceStatusProcess.dwProcessId != 0 && entries[i].lpServiceName) {
+                        arr[cnt].pid = entries[i].ServiceStatusProcess.dwProcessId;
+                        wcsncpy_s(arr[cnt].name, _countof(arr[cnt].name), entries[i].lpServiceName, _TRUNCATE);
+                        cnt++;
+                    }
+                }
+                *outItems = arr;
+                *outCount = cnt;
+            }
+        }
+        free(buf);
+    }
+
+    pCloseSC(hScm);
+    FreeLibrary(hAdv);
+}
+
+static void QueryProcessModulesList(DWORD pid, const wchar_t *modPattern, wchar_t **outStr) {
+    *outStr = NULL;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    MODULEENTRY32W me;
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        CmdcStringBuilder sb;
+        CmdcSbInit(&sb, 256);
+        bool first = true;
+        do {
+            if (modPattern && *modPattern && !MatchWildcard(modPattern, me.szModule)) {
+                continue;
+            }
+            if (!first) CmdcSbAppend(&sb, L", ");
+            CmdcSbAppend(&sb, me.szModule);
+            first = false;
+        } while (Module32NextW(snap, &me));
+        if (!first && sb.data && sb.data[0]) {
+            *outStr = _wcsdup(sb.data);
+        }
+        CmdcSbFree(&sb);
+    }
+    CloseHandle(snap);
+}
+
+static void FreeTaskProcList(TaskProcEntry *procs, size_t count) {
+    if (!procs) return;
+    for (size_t i = 0; i < count; i++) {
+        free(procs[i].services);
+        free(procs[i].modules);
+    }
+    free(procs);
+}
+
+static bool CollectTaskProcesses(unsigned int needFlags, const wchar_t *modulePattern,
+                                 TaskProcEntry **outProcs, size_t *outCount,
+                                 TaskWinItem **outWindows, size_t *outWinCount) {
+    *outProcs = NULL;
+    *outCount = 0;
+    if (outWindows) *outWindows = NULL;
+    if (outWinCount) *outWinCount = 0;
+
+    EnableDebugPrivilegeBestEffort();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    size_t cap = 256;
+    size_t count = 0;
+    TaskProcEntry *procs = (TaskProcEntry *)calloc(cap, sizeof(TaskProcEntry));
+    if (!procs) {
+        CloseHandle(snap);
+        return false;
+    }
+
+    /* Optional dynamic APIs */
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    HMODULE hPsapi = NULL;
+    PFN_GetProcessMemoryInfo pGetMemInfo = hK32 ? (PFN_GetProcessMemoryInfo)(void *)GetProcAddress(hK32, "K32GetProcessMemoryInfo") : NULL;
+    if (!pGetMemInfo) {
+        hPsapi = LoadLibraryW(L"psapi.dll");
+        if (hPsapi) pGetMemInfo = (PFN_GetProcessMemoryInfo)(void *)GetProcAddress(hPsapi, "GetProcessMemoryInfo");
+    }
+    typedef BOOL (WINAPI *PFN_ProcessIdToSessionId)(DWORD, DWORD *);
+    PFN_ProcessIdToSessionId pPidToSess = hK32 ? (PFN_ProcessIdToSessionId)(void *)GetProcAddress(hK32, "ProcessIdToSessionId") : NULL;
+
+    typedef BOOL (WINAPI *PFN_WTSQuerySessionInformationW)(HANDLE, DWORD, int, LPWSTR *, DWORD *);
+    typedef void (WINAPI *PFN_WTSFreeMemory)(PVOID);
+    HMODULE hWts = LoadLibraryW(L"wtsapi32.dll");
+    PFN_WTSQuerySessionInformationW pWtsQuery = hWts ? (PFN_WTSQuerySessionInformationW)(void *)GetProcAddress(hWts, "WTSQuerySessionInformationW") : NULL;
+    PFN_WTSFreeMemory pWtsFree = hWts ? (PFN_WTSFreeMemory)(void *)GetProcAddress(hWts, "WTSFreeMemory") : NULL;
+
+    HMODULE hAdv = NULL;
+    typedef BOOL (WINAPI *PFN_OpenProcessToken)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *PFN_GetTokenInformation)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    typedef BOOL (WINAPI *PFN_LookupAccountSidW)(LPCWSTR, PSID, LPWSTR, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE);
+    PFN_OpenProcessToken pOpenTok = NULL;
+    PFN_GetTokenInformation pGetTokInfo = NULL;
+    PFN_LookupAccountSidW pLookupSid = NULL;
+    if (needFlags & TASK_NEED_USER) {
+        hAdv = LoadLibraryW(L"advapi32.dll");
+        if (hAdv) {
+            pOpenTok = (PFN_OpenProcessToken)(void *)GetProcAddress(hAdv, "OpenProcessToken");
+            pGetTokInfo = (PFN_GetTokenInformation)(void *)GetProcAddress(hAdv, "GetTokenInformation");
+            pLookupSid = (PFN_LookupAccountSidW)(void *)GetProcAddress(hAdv, "LookupAccountSidW");
+        }
+    }
+
+    TaskSvcItem *svcItems = NULL;
+    size_t svcCount = 0;
+    if (needFlags & TASK_NEED_SERVICES) {
+        CollectTaskServices(&svcItems, &svcCount);
+    }
+
+    TaskWinEnumCtx winCtx = {0};
+    HMODULE hU32 = NULL;
+    if (needFlags & TASK_NEED_WINDOW) {
+        hU32 = LoadLibraryW(L"user32.dll");
+        if (hU32) {
+            typedef BOOL (WINAPI *PFN_EnumWindows)(WNDENUMPROC, LPARAM);
+            typedef BOOL (WINAPI *PFN_IsHungAppWindow)(HWND);
+            PFN_EnumWindows pEnumWin = (PFN_EnumWindows)(void *)GetProcAddress(hU32, "EnumWindows");
+            winCtx.pIsHungAppWindow = (PFN_IsHungAppWindow)(void *)GetProcAddress(hU32, "IsHungAppWindow");
+            if (pEnumWin) {
+                pEnumWin(TaskEnumWindowsProc, (LPARAM)&winCtx);
+            }
+        }
+    }
+
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (count >= cap) {
+                size_t newCap = cap * 2;
+                TaskProcEntry *newArr = (TaskProcEntry *)realloc(procs, newCap * sizeof(TaskProcEntry));
+                if (!newArr) break;
+                memset(newArr + cap, 0, (newCap - cap) * sizeof(TaskProcEntry));
+                procs = newArr;
+                cap = newCap;
+            }
+            TaskProcEntry *e = &procs[count++];
+            memset(e, 0, sizeof(*e));
+            e->pid = pe.th32ProcessID;
+            e->ppid = pe.th32ParentProcessID;
+
+            if (pe.th32ProcessID == 0) {
+                wcscpy_s(e->imageName, _countof(e->imageName), L"System Idle Process");
+            } else {
+                wcsncpy_s(e->imageName, _countof(e->imageName), pe.szExeFile, _TRUNCATE);
+            }
+
+            DWORD sessId = 0;
+            if (pPidToSess && pPidToSess(e->pid, &sessId)) {
+                e->sessionId = sessId;
+            } else {
+                e->sessionId = 0;
+            }
+
+            bool gotSessName = false;
+            if (pWtsQuery && pWtsFree) {
+                LPWSTR wtsName = NULL;
+                DWORD wtsBytes = 0;
+                if (pWtsQuery(NULL, e->sessionId, 6 /* WTSWinStationName */, &wtsName, &wtsBytes) && wtsName) {
+                    if (wtsName[0]) {
+                        wcsncpy_s(e->sessionName, _countof(e->sessionName), wtsName, _TRUNCATE);
+                        gotSessName = true;
+                    }
+                    pWtsFree(wtsName);
+                }
+            }
+            if (!gotSessName) {
+                wcscpy_s(e->sessionName, _countof(e->sessionName), e->sessionId == 0 ? L"Services" : L"Console");
+            }
+
+            wcscpy_s(e->status, _countof(e->status), L"Running");
+            wcscpy_s(e->userName, _countof(e->userName), L"N/A");
+            wcscpy_s(e->windowTitle, _countof(e->windowTitle), L"N/A");
+
+            if (needFlags & (TASK_NEED_MEM | TASK_NEED_TIME | TASK_NEED_USER)) {
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, e->pid);
+                if (!hProc) {
+                    hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e->pid);
+                }
+                if (hProc) {
+                    if ((needFlags & TASK_NEED_MEM) && pGetMemInfo) {
+                        PROCESS_MEMORY_COUNTERS_LOCAL pmc;
+                        memset(&pmc, 0, sizeof(pmc));
+                        pmc.cb = sizeof(pmc);
+                        if (pGetMemInfo(hProc, &pmc, sizeof(pmc))) {
+                            e->memUsageKB = (unsigned long long)(pmc.WorkingSetSize / 1024);
+                            e->memValid = true;
+                        }
+                    }
+                    if (needFlags & TASK_NEED_TIME) {
+                        FILETIME ftCreate, ftExit, ftKernel, ftUser;
+                        if (GetProcessTimes(hProc, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+                            ULARGE_INTEGER k, u;
+                            k.LowPart = ftKernel.dwLowDateTime;
+                            k.HighPart = ftKernel.dwHighDateTime;
+                            u.LowPart = ftUser.dwLowDateTime;
+                            u.HighPart = ftUser.dwHighDateTime;
+                            e->cpuTimeSec = (k.QuadPart + u.QuadPart) / 10000000ULL;
+                            e->cpuValid = true;
+                        }
+                    }
+                    if ((needFlags & TASK_NEED_USER) && pOpenTok && pGetTokInfo && pLookupSid) {
+                        HANDLE hTok = NULL;
+                        if (pOpenTok(hProc, TOKEN_QUERY, &hTok)) {
+                            BYTE tokBuf[512];
+                            DWORD tokLen = 0;
+                            if (pGetTokInfo(hTok, TokenUser, tokBuf, sizeof(tokBuf), &tokLen)) {
+                                TOKEN_USER *tu = (TOKEN_USER *)tokBuf;
+                                wchar_t acct[128] = {0}, dom[128] = {0};
+                                DWORD acctLen = _countof(acct), domLen = _countof(dom);
+                                SID_NAME_USE snu;
+                                if (pLookupSid(NULL, tu->User.Sid, acct, &acctLen, dom, &domLen, &snu)) {
+                                    if (dom[0]) {
+                                        swprintf_s(e->userName, _countof(e->userName), L"%s\\%s", dom, acct);
+                                    } else {
+                                        wcsncpy_s(e->userName, _countof(e->userName), acct, _TRUNCATE);
+                                    }
+                                }
+                            }
+                            CloseHandle(hTok);
+                        }
+                    }
+                    CloseHandle(hProc);
+                }
+            }
+
+            if (needFlags & TASK_NEED_WINDOW) {
+                bool anyHung = false;
+                bool pickedTitle = false;
+                for (size_t wi = 0; wi < winCtx.count; wi++) {
+                    if (winCtx.items[wi].pid == e->pid) {
+                        e->hasWindow = true;
+                        if (winCtx.items[wi].isHung) anyHung = true;
+                        if (!pickedTitle && winCtx.items[wi].title[0]) {
+                            wcsncpy_s(e->windowTitle, _countof(e->windowTitle), winCtx.items[wi].title, _TRUNCATE);
+                            pickedTitle = true;
+                        }
+                    }
+                }
+                if (anyHung) {
+                    wcscpy_s(e->status, _countof(e->status), L"Not Responding");
+                }
+            }
+
+            if ((needFlags & TASK_NEED_SERVICES) && svcItems) {
+                CmdcStringBuilder sb;
+                CmdcSbInit(&sb, 128);
+                bool first = true;
+                for (size_t si = 0; si < svcCount; si++) {
+                    if (svcItems[si].pid == e->pid) {
+                        if (!first) CmdcSbAppend(&sb, L", ");
+                        CmdcSbAppend(&sb, svcItems[si].name);
+                        first = false;
+                    }
+                }
+                if (!first && sb.data && sb.data[0]) {
+                    e->services = _wcsdup(sb.data);
+                }
+                CmdcSbFree(&sb);
+            }
+
+            if (needFlags & TASK_NEED_MODULES) {
+                QueryProcessModulesList(e->pid, modulePattern, &e->modules);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+
+    CloseHandle(snap);
+    free(svcItems);
+    if (hPsapi) FreeLibrary(hPsapi);
+    if (hWts) FreeLibrary(hWts);
+    if (hAdv) FreeLibrary(hAdv);
+    if (hU32) FreeLibrary(hU32);
+
+    if (outWindows && outWinCount) {
+        *outWindows = winCtx.items;
+        *outWinCount = winCtx.count;
+    } else {
+        free(winCtx.items);
+    }
+
+    *outProcs = procs;
+    *outCount = count;
+    return true;
+}
+
+static void TaskFormatNumberWithCommas(unsigned long long val, wchar_t *out, size_t outSize) {
+    wchar_t raw[64];
+    swprintf_s(raw, _countof(raw), L"%llu", val);
+    size_t len = wcslen(raw);
+    size_t commas = (len > 0) ? (len - 1) / 3 : 0;
+    size_t total = len + commas;
+    if (total >= outSize) {
+        wcsncpy_s(out, outSize, raw, _TRUNCATE);
+        return;
+    }
+    out[total] = L'\0';
+    size_t dst = total;
+    size_t digits = 0;
+    for (size_t i = len; i > 0; i--) {
+        if (digits > 0 && (digits % 3) == 0) {
+            out[--dst] = L',';
+        }
+        out[--dst] = raw[i - 1];
+        digits++;
+    }
+}
+
+static void FormatMemUsageK(unsigned long long kb, bool valid, wchar_t *out, size_t outSize) {
+    if (!valid) {
+        wcsncpy_s(out, outSize, L"N/A", _TRUNCATE);
+        return;
+    }
+    wchar_t num[64];
+    TaskFormatNumberWithCommas(kb, num, _countof(num));
+    swprintf_s(out, outSize, L"%s K", num);
+}
+
+static void FormatCpuTime(unsigned long long sec, bool valid, wchar_t *out, size_t outSize) {
+    if (!valid) {
+        wcsncpy_s(out, outSize, L"0:00:00", _TRUNCATE);
+        return;
+    }
+    unsigned long long h = sec / 3600ULL;
+    unsigned long long m = (sec % 3600ULL) / 60ULL;
+    unsigned long long s = sec % 60ULL;
+    swprintf_s(out, outSize, L"%llu:%02llu:%02llu", h, m, s);
+}
+
+static void PrintCsvField(const wchar_t *val, bool trailingComma) {
+    wprintf(L"\"");
+    if (val) {
+        for (const wchar_t *p = val; *p; p++) {
+            if (*p == L'"') wprintf(L"\"\"");
+            else putwchar(*p);
+        }
+    }
+    wprintf(L"\"%s", trailingComma ? L"," : L"\n");
+}
+
+static void PrintWrappedTableList(const wchar_t *imageName, DWORD pid, const wchar_t *listStr) {
+    const wchar_t *text = (listStr && *listStr) ? listStr : L"N/A";
+    size_t len = wcslen(text);
+    const size_t maxCol = 44;
+    if (len <= maxCol) {
+        wprintf(L"%-25.25s %8lu %-44s\n", imageName, pid, text);
+        return;
+    }
+    size_t pos = 0;
+    bool first = true;
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > maxCol) {
+            size_t split = maxCol;
+            while (split > 0 && text[pos + split] != L',') split--;
+            if (split > 0) chunk = split + 1;
+            else chunk = maxCol;
+        }
+        wchar_t line[64];
+        if (chunk >= _countof(line)) chunk = _countof(line) - 1;
+        wcsncpy_s(line, _countof(line), text + pos, chunk);
+        line[chunk] = L'\0';
+        wchar_t *trimmed = TrimWhitespace(line);
+        if (first) {
+            wprintf(L"%-25.25s %8lu %s\n", imageName, pid, trimmed);
+            first = false;
+        } else {
+            wprintf(L"%-25s %8s %s\n", L"", L"", trimmed);
+        }
+        pos += chunk;
+        while (pos < len && (text[pos] == L' ' || text[pos] == L',')) pos++;
+    }
+}
+
+static void PrintTasklistHelp(void) {
+    wprintf(
+        L"\nTASKLIST [/S system [/U username [/P [password]]]]\n"
+        L"         [/M [module] | /SVC | /V] [/FI filter] [/FO format] [/NH]\n\n"
+        L"Description:\n"
+        L"    This tool displays a list of currently running processes on\n"
+        L"    either a local or remote machine.\n\n"
+        L"Parameter List:\n"
+        L"   /S     system           Specifies the remote system to connect to.\n"
+        L"   /U     [domain\\]user    Specifies the user context under which\n"
+        L"                           the command should execute.\n"
+        L"   /P     [password]       Specifies the password for the given\n"
+        L"                           user context.\n"
+        L"   /M     [module]         Lists all tasks currently using the given\n"
+        L"                           exe/dll name. If the module name is not\n"
+        L"                           specified all loaded modules are displayed.\n"
+        L"   /SVC                    Displays services hosted in each process.\n"
+        L"   /V                      Displays verbose task information.\n"
+        L"   /FI    filter           Displays a set of tasks that match a\n"
+        L"                           given criteria specified by the filter.\n"
+        L"   /FO    format           Specifies the output format.\n"
+        L"                           Valid values: \"TABLE\", \"LIST\", \"CSV\".\n"
+        L"   /NH                     Specifies that the \"Column Header\" should\n"
+        L"                           not be displayed in the output.\n"
+        L"                           Valid only for \"TABLE\" and \"CSV\" formats.\n"
+        L"   /?                      Displays this help message.\n\n"
+        L"Filters:\n"
+        L"    Filter Name     Valid Operators           Valid Value(s)\n"
+        L"    -----------     ---------------           --------------------------\n"
+        L"    STATUS          eq, ne                    RUNNING | SUSPENDED |\n"
+        L"                                              NOT RESPONDING | UNKNOWN\n"
+        L"    IMAGENAME       eq, ne                    Image name\n"
+        L"    PID             eq, ne, gt, lt, ge, le    PID value\n"
+        L"    SESSION         eq, ne, gt, lt, ge, le    Session number\n"
+        L"    SESSIONNAME     eq, ne                    Session name\n"
+        L"    CPUTIME         eq, ne, gt, lt, ge, le    CPU time (hh:mm:ss)\n"
+        L"    MEMUSAGE        eq, ne, gt, lt, ge, le    Memory usage in KB\n"
+        L"    USERNAME        eq, ne                    [domain\\]user\n"
+        L"    SERVICES        eq, ne                    Service name\n"
+        L"    WINDOWTITLE     eq, ne                    Window title\n"
+        L"    MODULES         eq, ne                    DLL name\n\n"
+        L"Examples:\n"
+        L"    TASKLIST\n"
+        L"    TASKLIST /M\n"
+        L"    TASKLIST /V /FO CSV\n"
+        L"    TASKLIST /SVC /FO LIST\n"
+        L"    TASKLIST /M ntdll*\n"
+        L"    TASKLIST /FI \"USERNAME ne NT AUTHORITY\\SYSTEM\" /FI \"STATUS eq running\"\n");
+}
+
+int Builtin_Tasklist(wchar_t *args) {
+    typedef enum { TL_FMT_TABLE = 0, TL_FMT_LIST, TL_FMT_CSV } TasklistFmt;
+    typedef enum { TL_MODE_DEFAULT = 0, TL_MODE_MOD, TL_MODE_SVC, TL_MODE_VERBOSE } TasklistMode;
+
+    TasklistFmt fmt = TL_FMT_TABLE;
+    TasklistMode mode = TL_MODE_DEFAULT;
+    bool noHeader = false;
+    bool hasModPattern = false;
+    wchar_t modPattern[MAX_PATH] = {0};
+    wchar_t remoteSys[256] = {0};
+    TaskFilterSet filters;
+    memset(&filters, 0, sizeof(filters));
+    filters.needFlags = TASK_NEED_MEM;
+
+    wchar_t *cursor = args;
+    wchar_t token[MAX_PATH_LEN];
+    while (ReadPathToken(&cursor, token, _countof(token))) {
+        if (wcscmp(token, L"/?") == 0 || _wcsicmp(token, L"-?") == 0) {
+            PrintTasklistHelp();
+            return 0;
+        }
+        if (_wcsicmp(token, L"/S") == 0) {
+            if (!ReadPathToken(&cursor, remoteSys, _countof(remoteSys))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/S'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/U") == 0) {
+            wchar_t dummy[256];
+            if (!ReadPathToken(&cursor, dummy, _countof(dummy))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/U'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/P") == 0) {
+            wchar_t *saved = cursor;
+            wchar_t nextTok[256];
+            if (ReadPathToken(&cursor, nextTok, _countof(nextTok))) {
+                if (nextTok[0] == L'/') {
+                    cursor = saved;
+                }
+            }
+        } else if (_wcsicmp(token, L"/M") == 0) {
+            if (mode != TL_MODE_DEFAULT) {
+                wprintf(L"ERROR: Invalid syntax. /M, /SVC, /V cannot be used together.\n");
+                return 1;
+            }
+            mode = TL_MODE_MOD;
+            filters.needFlags |= TASK_NEED_MODULES;
+            wchar_t *saved = cursor;
+            wchar_t nextTok[MAX_PATH];
+            if (ReadPathToken(&cursor, nextTok, _countof(nextTok))) {
+                if (nextTok[0] == L'/') {
+                    cursor = saved;
+                } else {
+                    wcsncpy_s(modPattern, _countof(modPattern), nextTok, _TRUNCATE);
+                    hasModPattern = true;
+                }
+            }
+        } else if (_wcsicmp(token, L"/SVC") == 0) {
+            if (mode != TL_MODE_DEFAULT) {
+                wprintf(L"ERROR: Invalid syntax. /M, /SVC, /V cannot be used together.\n");
+                return 1;
+            }
+            mode = TL_MODE_SVC;
+            filters.needFlags |= TASK_NEED_SERVICES;
+        } else if (_wcsicmp(token, L"/V") == 0) {
+            if (mode != TL_MODE_DEFAULT) {
+                wprintf(L"ERROR: Invalid syntax. /M, /SVC, /V cannot be used together.\n");
+                return 1;
+            }
+            mode = TL_MODE_VERBOSE;
+            filters.needFlags |= (TASK_NEED_MEM | TASK_NEED_TIME | TASK_NEED_USER | TASK_NEED_WINDOW);
+        } else if (_wcsicmp(token, L"/NH") == 0) {
+            noHeader = true;
+        } else if (_wcsicmp(token, L"/FO") == 0) {
+            wchar_t fmtTok[64];
+            if (!ReadPathToken(&cursor, fmtTok, _countof(fmtTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/FO'.\n");
+                return 1;
+            }
+            if (_wcsicmp(fmtTok, L"TABLE") == 0) fmt = TL_FMT_TABLE;
+            else if (_wcsicmp(fmtTok, L"LIST") == 0) fmt = TL_FMT_LIST;
+            else if (_wcsicmp(fmtTok, L"CSV") == 0) fmt = TL_FMT_CSV;
+            else {
+                wprintf(L"ERROR: Invalid value for /FO. Valid values are \"TABLE\", \"LIST\", \"CSV\".\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/FI") == 0) {
+            wchar_t fiTok[512];
+            if (!ReadPathToken(&cursor, fiTok, _countof(fiTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/FI'.\n");
+                return 1;
+            }
+            wchar_t errBuf[256] = {0};
+            if (!ParseTaskFilter(fiTok, &filters, errBuf, _countof(errBuf))) {
+                wprintf(L"%s\n", errBuf);
+                return 1;
+            }
+        } else {
+            wprintf(L"ERROR: Invalid argument/option - '%s'.\nType \"TASKLIST /?\" for usage.\n", token);
+            return 1;
+        }
+    }
+
+    if (noHeader && fmt == TL_FMT_LIST) {
+        wprintf(L"ERROR: The /NH switch cannot be used with the LIST format.\n");
+        return 1;
+    }
+
+    if (remoteSys[0] && !IsLocalSystemName(remoteSys)) {
+        wprintf(L"ERROR: Remote system queries (/S %s) are not supported.\n", remoteSys);
+        return 1;
+    }
+
+    TaskProcEntry *procs = NULL;
+    size_t procCount = 0;
+    if (!CollectTaskProcesses(filters.needFlags, hasModPattern ? modPattern : NULL, &procs, &procCount, NULL, NULL)) {
+        wprintf(L"ERROR: Unable to enumerate running processes.\n");
+        return 1;
+    }
+
+    size_t matchCount = 0;
+    for (size_t i = 0; i < procCount; i++) {
+        if (!TaskMatchesFilters(&procs[i], &filters)) continue;
+        if (mode == TL_MODE_MOD && hasModPattern && (!procs[i].modules || !procs[i].modules[0])) {
+            continue;
+        }
+        matchCount++;
+    }
+
+    if (matchCount == 0) {
+        wprintf(L"INFO: No tasks are running which match the specified criteria.\n");
+        FreeTaskProcList(procs, procCount);
+        return 0;
+    }
+
+    if (fmt == TL_FMT_TABLE) {
+        if (!noHeader) {
+            wprintf(L"\n");
+            if (mode == TL_MODE_DEFAULT) {
+                wprintf(L"%-25s %8s %-16s %11s %12s\n", L"Image Name", L"PID", L"Session Name", L"Session#", L"Mem Usage");
+                wprintf(L"========================= ======== ================ =========== ============\n");
+            } else if (mode == TL_MODE_SVC) {
+                wprintf(L"%-25s %8s %-44s\n", L"Image Name", L"PID", L"Services");
+                wprintf(L"========================= ======== ============================================\n");
+            } else if (mode == TL_MODE_MOD) {
+                wprintf(L"%-25s %8s %-44s\n", L"Image Name", L"PID", L"Modules");
+                wprintf(L"========================= ======== ============================================\n");
+            } else {
+                wprintf(L"%-25s %8s %-16s %11s %12s %-15s %-30s %12s %s\n",
+                        L"Image Name", L"PID", L"Session Name", L"Session#", L"Mem Usage",
+                        L"Status", L"User Name", L"CPU Time", L"Window Title");
+                wprintf(L"========================= ======== ================ =========== ============ =============== ============================== ============ ========================================\n");
+            }
+        }
+    } else if (fmt == TL_FMT_CSV && !noHeader) {
+        if (mode == TL_MODE_DEFAULT) {
+            wprintf(L"\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\n");
+        } else if (mode == TL_MODE_SVC) {
+            wprintf(L"\"Image Name\",\"PID\",\"Services\"\n");
+        } else if (mode == TL_MODE_MOD) {
+            wprintf(L"\"Image Name\",\"PID\",\"Modules\"\n");
+        } else {
+            wprintf(L"\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\",\"Status\",\"User Name\",\"CPU Time\",\"Window Title\"\n");
+        }
+    }
+
+    for (size_t i = 0; i < procCount; i++) {
+        const TaskProcEntry *p = &procs[i];
+        if (!TaskMatchesFilters(p, &filters)) continue;
+        if (mode == TL_MODE_MOD && hasModPattern && (!p->modules || !p->modules[0])) {
+            continue;
+        }
+
+        wchar_t memStr[64], cpuStr[32], pidStr[32], sessStr[32];
+        FormatMemUsageK(p->memUsageKB, p->memValid, memStr, _countof(memStr));
+        FormatCpuTime(p->cpuTimeSec, p->cpuValid, cpuStr, _countof(cpuStr));
+        swprintf_s(pidStr, _countof(pidStr), L"%lu", p->pid);
+        swprintf_s(sessStr, _countof(sessStr), L"%lu", p->sessionId);
+
+        if (fmt == TL_FMT_TABLE) {
+            if (mode == TL_MODE_DEFAULT) {
+                wprintf(L"%-25.25s %8lu %-16.16s %11lu %12s\n",
+                        p->imageName, p->pid, p->sessionName, p->sessionId, memStr);
+            } else if (mode == TL_MODE_SVC) {
+                PrintWrappedTableList(p->imageName, p->pid, p->services);
+            } else if (mode == TL_MODE_MOD) {
+                PrintWrappedTableList(p->imageName, p->pid, p->modules);
+            } else {
+                wprintf(L"%-25.25s %8lu %-16.16s %11lu %12s %-15.15s %-30.30s %12s %s\n",
+                        p->imageName, p->pid, p->sessionName, p->sessionId, memStr,
+                        p->status, p->userName, cpuStr, p->windowTitle);
+            }
+        } else if (fmt == TL_FMT_CSV) {
+            PrintCsvField(p->imageName, true);
+            PrintCsvField(pidStr, true);
+            if (mode == TL_MODE_SVC) {
+                PrintCsvField(p->services ? p->services : L"N/A", false);
+            } else if (mode == TL_MODE_MOD) {
+                PrintCsvField(p->modules ? p->modules : L"N/A", false);
+            } else if (mode == TL_MODE_DEFAULT) {
+                PrintCsvField(p->sessionName, true);
+                PrintCsvField(sessStr, true);
+                PrintCsvField(memStr, false);
+            } else {
+                PrintCsvField(p->sessionName, true);
+                PrintCsvField(sessStr, true);
+                PrintCsvField(memStr, true);
+                PrintCsvField(p->status, true);
+                PrintCsvField(p->userName, true);
+                PrintCsvField(cpuStr, true);
+                PrintCsvField(p->windowTitle, false);
+            }
+        } else {
+            wprintf(L"\n");
+            wprintf(L"Image Name:   %s\n", p->imageName);
+            wprintf(L"PID:          %lu\n", p->pid);
+            if (mode == TL_MODE_SVC) {
+                wprintf(L"Services:     %s\n", p->services ? p->services : L"N/A");
+            } else if (mode == TL_MODE_MOD) {
+                wprintf(L"Modules:      %s\n", p->modules ? p->modules : L"N/A");
+            } else {
+                wprintf(L"Session Name: %s\n", p->sessionName);
+                wprintf(L"Session#:     %lu\n", p->sessionId);
+                wprintf(L"Mem Usage:    %s\n", memStr);
+                if (mode == TL_MODE_VERBOSE) {
+                    wprintf(L"Status:       %s\n", p->status);
+                    wprintf(L"User Name:    %s\n", p->userName);
+                    wprintf(L"CPU Time:     %s\n", cpuStr);
+                    wprintf(L"Window Title: %s\n", p->windowTitle);
+                }
+            }
+        }
+    }
+
+    FreeTaskProcList(procs, procCount);
+    return 0;
+}
+
+static void PrintTaskkillHelp(void) {
+    wprintf(
+        L"\nTASKKILL [/S system [/U username [/P [password]]]]\n"
+        L"         { [/FI filter] [/PID processid | /IM imagename] } [/T] [/F]\n\n"
+        L"Description:\n"
+        L"    This tool is used to terminate tasks by process id (PID) or image name.\n\n"
+        L"Parameter List:\n"
+        L"    /S    system           Specifies the remote system to connect to.\n"
+        L"    /U    [domain\\]user    Specifies the user context under which\n"
+        L"                           the command should execute.\n"
+        L"    /P    [password]       Specifies the password for the given\n"
+        L"                           user context.\n"
+        L"    /FI   filter           Applies a filter to select a set of tasks.\n"
+        L"                           Allows \"*\" to be used. ex. imagename eq acme*\n"
+        L"    /PID  processid        Specifies the PID of the process to be terminated.\n"
+        L"    /IM   imagename        Specifies the image name of the process\n"
+        L"                           to be terminated. Wildcard '*' can be used\n"
+        L"                           to specify all tasks or image names.\n"
+        L"    /T                     Terminates the specified process and any\n"
+        L"                           child processes which were started by it.\n"
+        L"    /F                     Specifies to forcefully terminate the process(es).\n"
+        L"    /?                     Displays this help message.\n\n"
+        L"NOTE:\n"
+        L"    1) Wildcard '*' for /IM switch is accepted only when a filter is applied.\n\n"
+        L"Examples:\n"
+        L"    TASKKILL /IM notepad.exe\n"
+        L"    TASKKILL /PID 1230 /PID 1241 /PID 1253 /T\n"
+        L"    TASKKILL /F /IM cmd.exe /T\n"
+        L"    TASKKILL /F /FI \"PID ge 1000\" /FI \"WINDOWTITLE ne untitle*\"\n");
+}
+
+static bool TerminateSingleTask(TaskProcEntry *proc, bool force, bool byIm, DWORD parentPid,
+                                const TaskWinItem *windows, size_t winCount,
+                                BOOL (WINAPI *pPostMessageW)(HWND, UINT, WPARAM, LPARAM)) {
+    if (force) {
+        HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, proc->pid);
+        if (!hProc) {
+            wprintf(L"ERROR: The process \"%s\" with PID %lu could not be terminated.\n",
+                    proc->imageName, proc->pid);
+            wprintf(L"Reason: Access is denied or process cannot be opened (Error %lu).\n", GetLastError());
+            return false;
+        }
+        BOOL ok = TerminateProcess(hProc, 1);
+        DWORD err = ok ? 0 : GetLastError();
+        CloseHandle(hProc);
+        if (!ok) {
+            wprintf(L"ERROR: The process \"%s\" with PID %lu could not be terminated.\n",
+                    proc->imageName, proc->pid);
+            wprintf(L"Reason: Win32 error %lu.\n", err);
+            return false;
+        }
+        if (parentPid != 0) {
+            wprintf(L"SUCCESS: The process with PID %lu (child of PID %lu) has been terminated.\n",
+                    proc->pid, parentPid);
+        } else if (byIm) {
+            wprintf(L"SUCCESS: The process \"%s\" with PID %lu has been terminated.\n",
+                    proc->imageName, proc->pid);
+        } else {
+            wprintf(L"SUCCESS: The process with PID %lu has been terminated.\n", proc->pid);
+        }
+        return true;
+    }
+
+    /* Graceful termination: post WM_CLOSE to top-level windows belonging to this PID */
+    size_t sent = 0;
+    if (pPostMessageW && windows) {
+        for (size_t i = 0; i < winCount; i++) {
+            if (windows[i].pid == proc->pid) {
+                if (pPostMessageW(windows[i].hwnd, 0x0010 /* WM_CLOSE */, 0, 0)) {
+                    sent++;
+                }
+            }
+        }
+    }
+    if (sent == 0) {
+        wprintf(L"ERROR: The process \"%s\" with PID %lu could not be terminated.\n",
+                proc->imageName, proc->pid);
+        wprintf(L"Reason: This process can only be terminated forcefully (with /F option).\n");
+        return false;
+    }
+    if (parentPid != 0) {
+        wprintf(L"SUCCESS: Sent termination signal to process with PID %lu (child of PID %lu).\n",
+                proc->pid, parentPid);
+    } else if (byIm) {
+        wprintf(L"SUCCESS: Sent termination signal to the process \"%s\" with PID %lu.\n",
+                proc->imageName, proc->pid);
+    } else {
+        wprintf(L"SUCCESS: Sent termination signal to the process with PID %lu.\n", proc->pid);
+    }
+    return true;
+}
+
+static bool TerminateTaskTree(TaskProcEntry *procs, size_t procCount, size_t idx, DWORD parentPid,
+                              bool tree, bool force, bool byIm,
+                              const TaskWinItem *windows, size_t winCount,
+                              BOOL (WINAPI *pPostMessageW)(HWND, UINT, WPARAM, LPARAM)) {
+    if (procs[idx].treeVisited) return true;
+    procs[idx].treeVisited = true;
+    bool allOk = true;
+
+    if (tree) {
+        for (size_t i = 0; i < procCount; i++) {
+            if (!procs[i].treeVisited && procs[i].ppid == procs[idx].pid && procs[i].pid != 0) {
+                if (!TerminateTaskTree(procs, procCount, i, procs[idx].pid, tree, force, byIm,
+                                       windows, winCount, pPostMessageW)) {
+                    allOk = false;
+                }
+            }
+        }
+    }
+
+    if (!TerminateSingleTask(&procs[idx], force, byIm, parentPid, windows, winCount, pPostMessageW)) {
+        allOk = false;
+    }
+    return allOk;
+}
+
+int Builtin_Taskkill(wchar_t *args) {
+    bool force = false;
+    bool tree = false;
+    wchar_t remoteSys[256] = {0};
+    TaskFilterSet filters;
+    memset(&filters, 0, sizeof(filters));
+
+    DWORD pids[64];
+    size_t pidCount = 0;
+    wchar_t images[64][MAX_PATH];
+    size_t imageCount = 0;
+
+    wchar_t *cursor = args;
+    wchar_t token[MAX_PATH_LEN];
+    while (ReadPathToken(&cursor, token, _countof(token))) {
+        if (wcscmp(token, L"/?") == 0 || _wcsicmp(token, L"-?") == 0) {
+            PrintTaskkillHelp();
+            return 0;
+        }
+        if (_wcsicmp(token, L"/F") == 0) {
+            force = true;
+        } else if (_wcsicmp(token, L"/T") == 0) {
+            tree = true;
+        } else if (_wcsicmp(token, L"/S") == 0) {
+            if (!ReadPathToken(&cursor, remoteSys, _countof(remoteSys))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/S'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/U") == 0) {
+            wchar_t dummy[256];
+            if (!ReadPathToken(&cursor, dummy, _countof(dummy))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/U'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/P") == 0) {
+            wchar_t *saved = cursor;
+            wchar_t nextTok[256];
+            if (ReadPathToken(&cursor, nextTok, _countof(nextTok))) {
+                if (nextTok[0] == L'/') cursor = saved;
+            }
+        } else if (_wcsicmp(token, L"/PID") == 0) {
+            wchar_t pidTok[64];
+            if (!ReadPathToken(&cursor, pidTok, _countof(pidTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/PID'.\n");
+                return 1;
+            }
+            unsigned long long pidVal = 0;
+            if (!ParseUnsignedCount(pidTok, &pidVal) || pidVal > 0xFFFFFFFFULL) {
+                wprintf(L"ERROR: Invalid argument/option - '%s'.\n", pidTok);
+                return 1;
+            }
+            if (pidCount < _countof(pids)) {
+                pids[pidCount++] = (DWORD)pidVal;
+            }
+        } else if (_wcsicmp(token, L"/IM") == 0) {
+            wchar_t imTok[MAX_PATH];
+            if (!ReadPathToken(&cursor, imTok, _countof(imTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/IM'.\n");
+                return 1;
+            }
+            if (imageCount < _countof(images)) {
+                wcsncpy_s(images[imageCount++], MAX_PATH, imTok, _TRUNCATE);
+            }
+        } else if (_wcsicmp(token, L"/FI") == 0) {
+            wchar_t fiTok[512];
+            if (!ReadPathToken(&cursor, fiTok, _countof(fiTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/FI'.\n");
+                return 1;
+            }
+            wchar_t errBuf[256] = {0};
+            if (!ParseTaskFilter(fiTok, &filters, errBuf, _countof(errBuf))) {
+                wprintf(L"%s\n", errBuf);
+                return 1;
+            }
+        } else {
+            wprintf(L"ERROR: Invalid argument/option - '%s'.\nType \"TASKKILL /?\" for usage.\n", token);
+            return 1;
+        }
+    }
+
+    if (pidCount > 0 && imageCount > 0) {
+        wprintf(L"ERROR: Invalid syntax. '/PID' and '/IM' options cannot be used together.\n");
+        return 1;
+    }
+
+    if (pidCount == 0 && imageCount == 0 && filters.count == 0) {
+        wprintf(L"ERROR: Invalid syntax. Neither /PID nor /IM was specified.\nType \"TASKKILL /?\" for usage.\n");
+        return 1;
+    }
+
+    for (size_t i = 0; i < imageCount; i++) {
+        if (wcscmp(images[i], L"*") == 0 && filters.count == 0) {
+            wprintf(L"ERROR: Invalid syntax. Wildcard '*' for /IM switch is accepted only when a filter is applied.\n");
+            return 1;
+        }
+    }
+
+    if (remoteSys[0] && !IsLocalSystemName(remoteSys)) {
+        wprintf(L"ERROR: Remote system termination (/S %s) is not supported.\n", remoteSys);
+        return 1;
+    }
+
+    unsigned int needFlags = filters.needFlags;
+    if (!force) needFlags |= TASK_NEED_WINDOW;
+
+    TaskProcEntry *procs = NULL;
+    size_t procCount = 0;
+    TaskWinItem *windows = NULL;
+    size_t winCount = 0;
+    if (!CollectTaskProcesses(needFlags, NULL, &procs, &procCount, &windows, &winCount)) {
+        wprintf(L"ERROR: Unable to enumerate running processes.\n");
+        return 1;
+    }
+
+    HMODULE hU32 = NULL;
+    typedef BOOL (WINAPI *PFN_PostMessageW)(HWND, UINT, WPARAM, LPARAM);
+    PFN_PostMessageW pPostMessageW = NULL;
+    if (!force) {
+        hU32 = LoadLibraryW(L"user32.dll");
+        if (hU32) pPostMessageW = (PFN_PostMessageW)(void *)GetProcAddress(hU32, "PostMessageW");
+    }
+
+    DWORD selfPid = GetCurrentProcessId();
+    bool anyFailed = false;
+    size_t totalMatched = 0;
+
+    if (pidCount > 0) {
+        for (size_t k = 0; k < pidCount; k++) {
+            bool found = false;
+            for (size_t i = 0; i < procCount; i++) {
+                if (procs[i].pid == pids[k] && TaskMatchesFilters(&procs[i], &filters)) {
+                    found = true;
+                    totalMatched++;
+                    if (!TerminateTaskTree(procs, procCount, i, 0, tree, force, false,
+                                           windows, winCount, pPostMessageW)) {
+                        anyFailed = true;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                wprintf(L"ERROR: The process \"%lu\" not found.\n", pids[k]);
+                anyFailed = true;
+            }
+        }
+    } else if (imageCount > 0) {
+        for (size_t k = 0; k < imageCount; k++) {
+            bool found = false;
+            for (size_t i = 0; i < procCount; i++) {
+                if (procs[i].pid == selfPid && wcscmp(images[k], L"*") == 0) continue;
+                if (MatchWildcard(images[k], procs[i].imageName) && TaskMatchesFilters(&procs[i], &filters)) {
+                    found = true;
+                    totalMatched++;
+                    if (!TerminateTaskTree(procs, procCount, i, 0, tree, force, true,
+                                           windows, winCount, pPostMessageW)) {
+                        anyFailed = true;
+                    }
+                }
+            }
+            if (!found) {
+                wprintf(L"ERROR: The process \"%s\" not found.\n", images[k]);
+                anyFailed = true;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < procCount; i++) {
+            if (procs[i].pid == selfPid) continue;
+            if (TaskMatchesFilters(&procs[i], &filters)) {
+                totalMatched++;
+                if (!TerminateTaskTree(procs, procCount, i, 0, tree, force, true,
+                                       windows, winCount, pPostMessageW)) {
+                    anyFailed = true;
+                }
+            }
+        }
+        if (totalMatched == 0) {
+            wprintf(L"INFO: No tasks running with the specified criteria.\n");
+        }
+    }
+
+    if (hU32) FreeLibrary(hU32);
+    free(windows);
+    FreeTaskProcList(procs, procCount);
+    return anyFailed ? 1 : 0;
 }
 

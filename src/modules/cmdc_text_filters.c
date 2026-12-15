@@ -111,8 +111,20 @@ typedef struct {
     bool bytes;
     bool quiet;
     bool verbose;
+    bool fromStart;
+    bool excludeLast;
     unsigned long long count;
 } HeadTailOpts;
+
+static bool ParseHeadTailCount(const wchar_t *text, HeadTailOpts *o) {
+    bool plus = (*text == L'+');
+    bool minus = (*text == L'-');
+    if (plus || minus) text++;
+    if (!ParseUnsignedCount(text, &o->count)) return false;
+    o->fromStart = plus;
+    o->excludeLast = !o->tail && minus;
+    return true;
+}
 
 static int HeadTailWriteRaw(const void *data, size_t n) {
     fflush(stdout);
@@ -133,7 +145,18 @@ static int HeadTailLines(FILE *file, const HeadTailOpts *o) {
     int result = 0;
     int lineStatus = 0;
 
-    if (o->tail) {
+    if (o->fromStart) {
+        unsigned long long lineNo = 0;
+        unsigned long long first = o->count > 0 ? o->count : 1;
+        while (!g_Interrupted && (lineStatus = ReadWideLine(file, &line, &capacity)) > 0) {
+            lineNo++;
+            if (lineNo >= first && fputws(line, stdout) == WEOF) {
+                result = 1;
+                break;
+            }
+        }
+        if (lineStatus < 0 || ferror(file)) result = 1;
+    } else if (o->tail) {
         /* Sliding window of the last `count` lines, kept in a compacting array. */
         if (o->count == 0) return 0;
         wchar_t **items = NULL;
@@ -173,6 +196,35 @@ static int HeadTailLines(FILE *file, const HeadTailOpts *o) {
         }
         for (size_t i = start; i < n; i++) free(items[i]);
         free(items);
+    } else if (o->excludeLast && o->count > 0) {
+        if (o->count > (unsigned long long)SIZE_MAX / sizeof(wchar_t *) ||
+            o->count > (unsigned long long)(64 * 1024 * 1024)) {
+            result = 1;
+            free(line);
+            return result;
+        }
+        wchar_t **queue = calloc((size_t)o->count, sizeof(wchar_t *));
+        size_t at = 0;
+        unsigned long long held = 0;
+        if (!queue) result = 1;
+        while (!result && !g_Interrupted && (lineStatus = ReadWideLine(file, &line, &capacity)) > 0) {
+            wchar_t *copy = _wcsdup(line);
+            if (!copy) {
+                result = 1;
+                break;
+            }
+            if (held == o->count) {
+                if (fputws(queue[at], stdout) == WEOF) result = 1;
+                free(queue[at]);
+            } else {
+                held++;
+            }
+            queue[at] = copy;
+            at = (at + 1) % (size_t)o->count;
+        }
+        for (size_t i = 0; i < (size_t)o->count; i++) free(queue[i]);
+        free(queue);
+        if (lineStatus < 0 || ferror(file)) result = 1;
     } else {
         unsigned long long emitted = 0;
         while (!g_Interrupted && !result && (lineStatus = ReadWideLine(file, &line, &capacity)) > 0) {
@@ -192,6 +244,38 @@ static int HeadTailLines(FILE *file, const HeadTailOpts *o) {
 
 static int HeadTailBytesFd(int fd, const HeadTailOpts *o) {
     unsigned char buf[8192];
+    if (o->fromStart) {
+        unsigned long long skip = o->count > 0 ? o->count - 1 : 0;
+        int n;
+        while (skip > 0 && (n = _read(fd, buf, skip < sizeof(buf) ? (unsigned int)skip : (unsigned int)sizeof(buf))) > 0)
+            skip -= (unsigned long long)n;
+        if (skip > 0 && ferror(stdin)) return 1;
+        while ((n = _read(fd, buf, sizeof(buf))) > 0) {
+            if (HeadTailWriteRaw(buf, (size_t)n) != 0) return 1;
+        }
+        return n < 0 ? 1 : 0;
+    }
+    if (o->excludeLast && o->count > 0) {
+        if (o->count > SIZE_MAX || o->count > (unsigned long long)(256 * 1024 * 1024)) return 1;
+        unsigned char *ring = malloc((size_t)o->count);
+        if (!ring) return 1;
+        unsigned long long held = 0;
+        size_t at = 0;
+        int n, result = 0;
+        while ((n = _read(fd, buf, sizeof(buf))) > 0) {
+            for (int i = 0; i < n; i++) {
+                if (held == o->count && !result) {
+                    if (HeadTailWriteRaw(ring + at, 1) != 0) result = 1;
+                } else if (held < o->count) {
+                    held++;
+                }
+                ring[at] = buf[i];
+                at = (at + 1) % (size_t)o->count;
+            }
+        }
+        free(ring);
+        return result || n < 0 ? 1 : 0;
+    }
     if (!o->tail) {
         unsigned long long remaining = o->count;
         while (remaining > 0 && !g_Interrupted) {
@@ -290,19 +374,19 @@ int Builtin_HeadTail(wchar_t *args, bool tail) {
                 o.quiet = false;
             } else if (wcscmp(tok, L"-n") == 0 || wcscmp(tok, L"-c") == 0) {
                 wchar_t num[64];
-                if (!ReadPathToken(&cursor, num, _countof(num)) || !ParseUnsignedCount(num, &o.count)) usageError = true;
+                if (!ReadPathToken(&cursor, num, _countof(num)) || !ParseHeadTailCount(num, &o)) usageError = true;
                 o.bytes = (tok[1] == L'c');
             } else if ((tok[1] == L'n' || tok[1] == L'c') && tok[2] != L'\0') {
-                if (!ParseUnsignedCount(tok + 2, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 2, &o)) usageError = true;
                 o.bytes = (tok[1] == L'c');
             } else if (_wcsnicmp(tok, L"--lines=", 8) == 0) {
-                if (!ParseUnsignedCount(tok + 8, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 8, &o)) usageError = true;
                 o.bytes = false;
             } else if (_wcsnicmp(tok, L"--bytes=", 8) == 0) {
-                if (!ParseUnsignedCount(tok + 8, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 8, &o)) usageError = true;
                 o.bytes = true;
             } else if (iswdigit(tok[1])) {
-                if (!ParseUnsignedCount(tok + 1, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 1, &o)) usageError = true;
                 o.bytes = false;
             } else {
                 usageError = true;
@@ -776,6 +860,25 @@ static void PrintFindstrHelp(bool isGrep) {
     }
 }
 
+static wchar_t *GrepEreToBre(const wchar_t *pattern) {
+    size_t len = wcslen(pattern);
+    if (len > (SIZE_MAX / 2) - 1) return NULL;
+    wchar_t *converted = malloc((len * 2 + 1) * sizeof(wchar_t));
+    if (!converted) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (pattern[i] == L'\\' && pattern[i + 1] != L'\0') {
+            converted[out++] = pattern[i++];
+            converted[out++] = pattern[i];
+        } else {
+            if (wcschr(L"+?|(){}", pattern[i]) != NULL) converted[out++] = L'\\';
+            converted[out++] = pattern[i];
+        }
+    }
+    converted[out] = L'\0';
+    return converted;
+}
+
 int Builtin_Findstr(wchar_t *args, bool isGrep) {
     wchar_t *cursor = args;
     wchar_t token[MAX_CMD_LEN];
@@ -787,7 +890,8 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     FindstrFileList_Init(&files);
 
     bool ignoreCase = false;
-    bool useRegex = false;
+    bool useRegex = isGrep;
+    bool extendedRegex = false;
     bool showLineNumbers = false;
     bool invertMatch = false;
     bool countOnly = false;
@@ -800,20 +904,39 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     bool hadWildcardInArgs = false;
     bool onlyMatching = false;
     bool noFilename = false;
+    bool withFilename = false;
+    bool quiet = false;
+    bool endOfOptions = false;
+    bool fixedStrings = false;
+    bool usageError = false;
 
     while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, true)) {
-        if ((token[0] == L'-' || token[0] == L'/') && token[1] != L'\0') {
+        if (isGrep && !endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && (token[0] == L'-' || token[0] == L'/') && token[1] != L'\0') {
             if (isGrep && token[1] == L'e') {
                 if (token[2] == L'\0') {
                     if (ReadTokenEx(&cursor, token, MAX_CMD_LEN, true)) {
                         FindstrFileList_Add(&patterns, token);
                         hasPattern = true;
+                    } else {
+                        usageError = true;
                     }
                 } else {
                     FindstrFileList_Add(&patterns, token + 2);
                     hasPattern = true;
                 }
                 continue;
+            }
+            if (isGrep && (token[1] == L'E' || token[1] == L'F' || token[1] == L'G')) {
+                wchar_t mode = token[1];
+                useRegex = (mode != L'F');
+                extendedRegex = (mode == L'E');
+                fixedStrings = (mode == L'F');
+                if (token[2] == L'\0') continue;
+                memmove(token + 1, token + 2, (wcslen(token + 2) + 1) * sizeof(wchar_t));
             }
             if (wcscmp(token + 1, L"?") == 0 || _wcsicmp(token + 1, L"help") == 0 ||
                 _wcsicmp(token, L"--help") == 0 || (!isGrep && _wcsicmp(token + 1, L"h") == 0)) {
@@ -865,6 +988,10 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 else if (opt == L'x') matchExact = true;
                 else if (opt == L's' || (isGrep && opt == L'r')) recursive = true;
                 else if (isGrep && opt == L'o') onlyMatching = true;
+                else if (isGrep && token[i] == L'H') withFilename = true;
+                else if (isGrep && opt == L'q') {
+                    quiet = true;
+                }
                 else if (isGrep && opt == L'h') noFilename = true;
                 else if (opt == L'r') useRegex = true;
                 else if (opt == L'l') useRegex = false;
@@ -876,9 +1003,14 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 }
             }
             if (recognized) continue;
+            if (isGrep) {
+                fwprintf(stderr, L"grep: invalid option -- %s\n", token + 1);
+                usageError = true;
+                continue;
+            }
         }
 
-        if (!hasPattern) {
+        if (!hasPattern || usageError) {
             FindstrFileList_Add(&patterns, token);
             hasPattern = true;
         } else {
@@ -887,7 +1019,7 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
         }
     }
 
-    if (!hasPattern) {
+    if (!hasPattern || usageError) {
         PrintFindstrHelp(isGrep);
         FindstrFileList_Free(&patterns);
         FindstrFileList_Free(&rawFiles);
@@ -921,16 +1053,39 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     size_t capacity = 0;
     size_t totalTargets = (files.count == 0) ? 1 : files.count;
     bool isStdin = (files.count == 0);
-    bool prefixFile = (files.count > 1) || recursive || hadWildcardInArgs;
+    bool prefixFile = withFilename || (files.count > 1) || recursive || hadWildcardInArgs;
 
     RegexProgram *compiledRe[64] = {0};
     size_t compiledReCount = 0;
-    if (useRegex) {
+    if (useRegex && !fixedStrings) {
         size_t limit = patterns.count < 64 ? patterns.count : 64;
         for (size_t pi = 0; pi < limit; pi++) {
-            compiledRe[pi] = RegexCompile(patterns.items[pi]);
-            if (compiledRe[pi]) compiledReCount++;
+            wchar_t *converted = extendedRegex ? GrepEreToBre(patterns.items[pi]) : NULL;
+            if (extendedRegex && !converted) hasError = true;
+            const wchar_t *regexText = converted ? converted : patterns.items[pi];
+            if (ignoreCase) {
+                wchar_t *folded = _wcsdup(regexText);
+                if (folded) {
+                    for (wchar_t *p = folded; *p; p++) *p = (wchar_t)towlower(*p);
+                    compiledRe[pi] = RegexCompile(folded);
+                    free(folded);
+                }
+            } else {
+                compiledRe[pi] = RegexCompile(regexText);
+            }
+            free(converted);
+            if (!compiledRe[pi]) {
+                fwprintf(stderr, L"grep: invalid regular expression: %s\n", patterns.items[pi]);
+                hasError = true;
+                break;
+            }
+            compiledReCount++;
         }
+    }
+    if (useRegex && compiledReCount != patterns.count) {
+        /* Invalid/too-many patterns are diagnosed as grep error (status 2). */
+        hasError = true;
+        totalTargets = 0;
     }
 
     for (size_t fi = 0; fi < totalTargets; fi++) {
@@ -938,21 +1093,14 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
         bool closeFile = false;
         const wchar_t *fname = isStdin ? L"" : files.items[fi];
 
-        if (isStdin) {
-            if (_isatty(_fileno(stdin))) {
-                PrintFindstrHelp(isGrep);
-                FindstrFileList_Free(&patterns);
-                FindstrFileList_Free(&rawFiles);
-                FindstrFileList_Free(&files);
-                free(line);
-                return 2;
-            }
+        if (isStdin || wcscmp(fname, L"-") == 0) {
             f = stdin;
             filesSuccessfullyRead++;
+            closeFile = false;
         } else {
             DWORD attr = GetFileAttributesW(fname);
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                wprintf(L"FINDSTR: Cannot open %s\n", fname);
+                fwprintf(stderr, L"%s: Is a directory\n", fname);
                 hasError = true;
                 continue;
             }
@@ -962,11 +1110,27 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
             EnsureExtendedPathPrefix(extendedPath, MAX_PATH_LEN);
 
             if (_wfopen_s(&f, extendedPath, L"rt, ccs=UTF-8") != 0 || !f) {
-                wprintf(L"FINDSTR: Cannot open %s\n", fname);
+                fwprintf(stderr, isGrep ? L"grep: %s: No such file or directory\n"
+                                        : L"FINDSTR: Cannot open %s\n", fname);
                 hasError = true;
                 continue;
             }
             closeFile = true;
+            filesSuccessfullyRead++;
+        }
+        if (isStdin) {
+            if (_isatty(_fileno(stdin))) {
+                PrintFindstrHelp(isGrep);
+                FindstrFileList_Free(&patterns);
+                FindstrFileList_Free(&rawFiles);
+                FindstrFileList_Free(&files);
+                free(line);
+                for (size_t pi = 0; pi < 64; pi++) {
+                    if (compiledRe[pi]) RegexFree(compiledRe[pi]);
+                }
+                return 2;
+            }
+            f = stdin;
             filesSuccessfullyRead++;
         }
 
@@ -979,15 +1143,31 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
             while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) {
                 line[--len] = L'\0';
             }
+            if (status < 0 || ferror(f)) hasError = true;
 
             bool matched = false;
             if (useRegex && compiledReCount > 0) {
+                wchar_t *regexLine = NULL;
+                const wchar_t *matchLine = line;
+                if (ignoreCase) {
+                    regexLine = _wcsdup(line);
+                    if (regexLine) {
+                        for (wchar_t *p = regexLine; *p; p++) *p = (wchar_t)towlower(*p);
+                        matchLine = regexLine;
+                    }
+                }
                 for (size_t pi = 0; pi < patterns.count && pi < 64; pi++) {
-                    if (compiledRe[pi] && RegexSearch(compiledRe[pi], line) == 1) {
+                    int regexStatus = compiledRe[pi] ? RegexSearch(compiledRe[pi], matchLine) : 0;
+                    if (regexStatus < 0) {
+                        hasError = true;
+                        break;
+                    }
+                    if (regexStatus == 1) {
                         matched = true;
                         break;
                     }
                 }
+                free(regexLine);
             } else {
                 matched = MatchesAnyFindstrPattern(line, &patterns, ignoreCase, matchBeg, matchEnd, matchExact);
             }
@@ -996,6 +1176,9 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
             if (matched) {
                 matchedAny = true;
                 fileMatchCount++;
+                if (quiet) {
+                    break;
+                }
                 if (filesOnly) {
                     if (isStdin) {
                         if (isGrep) wprintf(L"(standard input)\n");
@@ -1021,7 +1204,8 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 }
             }
         }
-        if (countOnly) {
+        if (status < 0 || ferror(f)) hasError = true;
+        if (countOnly && !quiet) {
             if (prefixFile && !isStdin && !noFilename) wprintf(L"%s:%llu\n", fname, fileMatchCount);
             else wprintf(L"%llu\n", fileMatchCount);
         }
@@ -1042,21 +1226,23 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
         if (compiledRe[pi]) RegexFree(compiledRe[pi]);
     }
 
-    if (matchedAny) return 0;
-    return 1;
+    if (hasError && isGrep) return 2;
+    return matchedAny ? 0 : 1;
 }
 
 typedef struct {
-    unsigned long long lines, words, chars;
+    unsigned long long lines, words, chars, bytes;
 } WcCounts;
 
 static void WcCountStream(FILE *f, WcCounts *c) {
     bool inWord = false;
-    wint_t ch;
-    while ((ch = fgetwc(f)) != WEOF) {
-        c->chars++;
-        if (ch == L'\n') c->lines++;
-        if (iswspace(ch)) {
+    int ch;
+    while ((ch = getc(f)) != EOF) {
+        unsigned char byte = (unsigned char)ch;
+        c->bytes++;
+        if ((byte & 0xc0) != 0x80) c->chars++;
+        if (byte == '\n') c->lines++;
+        if (isspace(ch)) {
             inWord = false;
         } else if (!inWord) {
             inWord = true;
@@ -1065,11 +1251,12 @@ static void WcCountStream(FILE *f, WcCounts *c) {
     }
 }
 
-static void WcPrintCounts(const WcCounts *c, bool showLines, bool showWords, bool showBytes, const wchar_t *label) {
+static void WcPrintCounts(const WcCounts *c, bool showLines, bool showWords, bool showBytes, bool showChars, const wchar_t *label) {
     bool first = true;
     if (showLines) { wprintf(L"%llu", c->lines); first = false; }
     if (showWords) { wprintf(L"%s%llu", first ? L"" : L" ", c->words); first = false; }
-    if (showBytes) { wprintf(L"%s%llu", first ? L"" : L" ", c->chars); }
+    if (showBytes) { wprintf(L"%s%llu", first ? L"" : L" ", c->bytes); first = false; }
+    if (showChars) { wprintf(L"%s%llu", first ? L"" : L" ", c->chars); }
     if (label) wprintf(L" %s", label);
     wprintf(L"\n");
 }
@@ -1079,27 +1266,33 @@ int Builtin_Wc(wchar_t *args) {
     wchar_t token[MAX_PATH_LEN];
     wchar_t **files = NULL;
     size_t fileCount = 0, fileCap = 0;
-    bool showLines = false, showWords = false, showBytes = false;
-    const wchar_t *usage = L"Usage: wc [-l] [-w] [-c] [file ...]\n";
+    bool showLines = false, showWords = false, showBytes = false, showChars = false;
+    bool endOfOptions = false;
+    const wchar_t *usage = L"Usage: wc [-clmw] [file ...]\n";
 
     while (ReadPathToken(&cursor, token, MAX_PATH_LEN)) {
-        if (token[0] == L'-' && token[1] != L'\0') {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
             for (size_t i = 1; token[i]; i++) {
                 if (token[i] == L'l') showLines = true;
                 else if (token[i] == L'w') showWords = true;
                 else if (token[i] == L'c') showBytes = true;
+                else if (token[i] == L'm') showChars = true;
                 else {
                     wprintf(L"%s", usage);
                     if (files) {
                         for (size_t fi = 0; fi < fileCount; fi++) free(files[fi]);
                         free(files);
                     }
-                    return 1;
+                    return 2;
                 }
             }
             continue;
         }
-        EnsureExtendedPathPrefix(token, MAX_PATH_LEN);
+        if (wcscmp(token, L"-") != 0) EnsureExtendedPathPrefix(token, MAX_PATH_LEN);
         if (fileCount == fileCap) {
             size_t newCap = fileCap ? fileCap * 2 : 4;
             wchar_t **grown = (wchar_t **)realloc(files, newCap * sizeof(wchar_t *));
@@ -1122,12 +1315,12 @@ int Builtin_Wc(wchar_t *args) {
         fileCount++;
     }
 
-    if (!showLines && !showWords && !showBytes) {
+    if (!showLines && !showWords && !showBytes && !showChars) {
         showLines = showWords = showBytes = true;
     }
 
     int status = 0;
-    WcCounts total = {0, 0, 0};
+    WcCounts total = {0};
 
     if (fileCount == 0) {
         if (_isatty(_fileno(stdin))) {
@@ -1135,31 +1328,40 @@ int Builtin_Wc(wchar_t *args) {
             free(files);
             return 1;
         }
-        WcCounts c = {0, 0, 0};
+        int prev = _setmode(_fileno(stdin), _O_BINARY);
+        WcCounts c = {0};
         WcCountStream(stdin, &c);
-        WcPrintCounts(&c, showLines, showWords, showBytes, NULL);
+        status = ferror(stdin) ? 1 : 0;
+        if (prev != -1) _setmode(_fileno(stdin), prev);
+        WcPrintCounts(&c, showLines, showWords, showBytes, showChars, NULL);
         free(files);
-        return 0;
+        return status;
     }
 
     for (size_t i = 0; i < fileCount; i++) {
         FILE *f = NULL;
-        if (_wfopen_s(&f, files[i], L"rt, ccs=UTF-8") != 0 || !f) {
-            wprintf(L"Could not open %s.\n", files[i]);
+        bool isStdin = wcscmp(files[i], L"-") == 0;
+        f = isStdin ? stdin : NULL;
+        if (!isStdin && (_wfopen_s(&f, files[i], L"rb") != 0 || !f)) {
+            fwprintf(stderr, L"wc: %s: No such file or directory\n", files[i]);
             status = 1;
             continue;
         }
-        WcCounts c = {0, 0, 0};
+        int prev = isStdin ? _setmode(_fileno(stdin), _O_BINARY) : -1;
+        WcCounts c = {0};
         WcCountStream(f, &c);
-        fclose(f);
-        WcPrintCounts(&c, showLines, showWords, showBytes, files[i]);
+        if (ferror(f)) status = 1;
+        if (prev != -1) _setmode(_fileno(stdin), prev);
+        if (!isStdin) fclose(f);
+        WcPrintCounts(&c, showLines, showWords, showBytes, showChars, files[i]);
         total.lines += c.lines;
         total.words += c.words;
         total.chars += c.chars;
+        total.bytes += c.bytes;
     }
 
     if (fileCount > 1) {
-        WcPrintCounts(&total, showLines, showWords, showBytes, L"total");
+        WcPrintCounts(&total, showLines, showWords, showBytes, showChars, L"total");
     }
 
     for (size_t i = 0; i < fileCount; i++) free(files[i]);
@@ -1307,22 +1509,29 @@ static int CompareSortKeys(const wchar_t *la, const wchar_t *lb, bool lastResort
     size_t lenB = wcslen(lb);
     for (size_t i = 0; i < g_SortKeyCount; i++) {
         const SortKey *k = &g_SortKeys[i];
-        const SortFlags *fl = k->hasFlags ? &k->flags : &g_SortGlobalFlags;
-        wchar_t *ka = ExtractSortKey(la, lenA, k, fl, g_SortSeparator);
-        wchar_t *kb = ExtractSortKey(lb, lenB, k, fl, g_SortSeparator);
+        SortFlags effective = g_SortGlobalFlags;
+        if (k->hasFlags) {
+            effective.numeric |= k->flags.numeric;
+            effective.reverse ^= k->flags.reverse;
+            effective.ignoreCase |= k->flags.ignoreCase;
+            effective.ignoreBlanks |= k->flags.ignoreBlanks;
+            effective.dictionary |= k->flags.dictionary;
+        }
+        wchar_t *ka = ExtractSortKey(la, lenA, k, &effective, g_SortSeparator);
+        wchar_t *kb = ExtractSortKey(lb, lenB, k, &effective, g_SortSeparator);
         int cmp = 0;
         if (ka && kb) {
-            if (fl->numeric) {
+            if (effective.numeric) {
                 long long na = _wcstoll_l(ka, NULL, 10, NULL);
                 long long nb = _wcstoll_l(kb, NULL, 10, NULL);
                 cmp = (na < nb) ? -1 : (na > nb);
             } else {
-                cmp = fl->ignoreCase ? _wcsicmp(ka, kb) : wcscmp(ka, kb);
+                cmp = effective.ignoreCase ? _wcsicmp(ka, kb) : wcscmp(ka, kb);
             }
         }
         free(ka);
         free(kb);
-        if (fl->reverse) cmp = -cmp;
+        if (effective.reverse) cmp = -cmp;
         if (cmp != 0) return cmp;
     }
     if (!lastResort) return 0;
@@ -1334,6 +1543,44 @@ static bool g_SortReverse = false;
 static bool g_SortIgnoreCase = false;
 static bool g_SortNumeric = false;
 static size_t g_SortColOffset = 1;
+
+static int CompareSortText(const wchar_t *a, const wchar_t *b) {
+    if (g_SortGlobalFlags.ignoreBlanks) {
+        while (SortIsBlank(*a)) a++;
+        while (SortIsBlank(*b)) b++;
+    }
+
+    size_t lenA = wcslen(a), lenB = wcslen(b);
+    wchar_t *da = NULL, *db = NULL;
+    if (g_SortGlobalFlags.dictionary) {
+        da = malloc((lenA + 1) * sizeof(wchar_t));
+        db = malloc((lenB + 1) * sizeof(wchar_t));
+        if (!da || !db) {
+            free(da);
+            free(db);
+            return g_SortIgnoreCase ? _wcsicmp(a, b) : wcscmp(a, b);
+        }
+        size_t ai = 0, bi = 0;
+        for (size_t i = 0; i < lenA; i++)
+            if (iswalnum(a[i]) || SortIsBlank(a[i])) da[ai++] = a[i];
+        for (size_t i = 0; i < lenB; i++)
+            if (iswalnum(b[i]) || SortIsBlank(b[i])) db[bi++] = b[i];
+        da[ai] = db[bi] = L'\0';
+        a = da;
+        b = db;
+    }
+
+    int cmp = 0;
+    if (g_SortNumeric) {
+        long long na = _wcstoll_l(a, NULL, 10, NULL);
+        long long nb = _wcstoll_l(b, NULL, 10, NULL);
+        cmp = (na < nb) ? -1 : (na > nb);
+    }
+    if (cmp == 0) cmp = g_SortIgnoreCase ? _wcsicmp(a, b) : wcscmp(a, b);
+    free(da);
+    free(db);
+    return cmp;
+}
 
 static int CompareWideLines(const void *a, const void *b) {
     const wchar_t *la = *(const wchar_t *const *)a;
@@ -1358,40 +1605,11 @@ static int CompareWideLines(const void *a, const void *b) {
         } else {
             const wchar_t *sa = la + skip;
             const wchar_t *sb = lb + skip;
-            if (g_SortNumeric) {
-                long long na = _wcstoll_l(sa, NULL, 10, NULL);
-                long long nb = _wcstoll_l(sb, NULL, 10, NULL);
-                if (na < nb) cmp = -1;
-                else if (na > nb) cmp = 1;
-                else cmp = 0;
-            }
-            if (cmp == 0) {
-                cmp = _wcsicmp(sa, sb);
-                if (cmp == 0 && !g_SortIgnoreCase) {
-                    cmp = wcscmp(sa, sb);
-                }
-                if (cmp == 0) {
-                    cmp = _wcsicmp(la, lb);
-                    if (cmp == 0 && !g_SortIgnoreCase) {
-                        cmp = wcscmp(la, lb);
-                    }
-                }
-            }
+            cmp = CompareSortText(sa, sb);
+            if (cmp == 0) cmp = g_SortIgnoreCase ? _wcsicmp(la, lb) : wcscmp(la, lb);
         }
     } else {
-        if (g_SortNumeric) {
-            long long na = _wcstoll_l(la, NULL, 10, NULL);
-            long long nb = _wcstoll_l(lb, NULL, 10, NULL);
-            if (na < nb) cmp = -1;
-            else if (na > nb) cmp = 1;
-            else cmp = 0;
-        }
-        if (cmp == 0) {
-            cmp = _wcsicmp(la, lb);
-            if (cmp == 0 && !g_SortIgnoreCase) {
-                cmp = wcscmp(la, lb);
-            }
-        }
+        cmp = CompareSortText(la, lb);
     }
 
     return g_SortReverse ? -cmp : cmp;
@@ -1400,15 +1618,28 @@ static int CompareWideLines(const void *a, const void *b) {
 int Builtin_Sort(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
-    wchar_t filename[MAX_PATH_LEN] = {0};
     wchar_t outFile[MAX_PATH_LEN] = {0};
+    FindstrFileList inputFiles;
+    FindstrFileList_Init(&inputFiles);
     bool reverse = false, unique = false, ignoreCase = false, numeric = false;
     bool ignoreBlanks = false, dictionary = false;
+    bool endOfOptions = false;
     size_t colOffset = 1;
     g_SortKeyCount = 0;
     g_SortSeparator = L'\0';
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (endOfOptions) {
+            if (!FindstrFileList_Add(&inputFiles, token)) {
+                FindstrFileList_Free(&inputFiles);
+                return 1;
+            }
+            continue;
+        }
         if (_wcsicmp(token, L"/?") == 0 || _wcsicmp(token, L"-help") == 0 || _wcsicmp(token, L"--help") == 0) {
             wprintf(L"SORT [/R] [/+n] [/O outputfile] [-u] [-n] [-i] [-b] [-d] [-k pos1[,pos2]] [-t sep] [drive:][path]filename\n\n");
             wprintf(L"  /+n, +n                     Specifies the character number, n, to\n");
@@ -1422,6 +1653,7 @@ int Builtin_Sort(wchar_t *args) {
             wprintf(L"  -d                          Dictionary order: only letters, digits, and blanks.\n");
             wprintf(L"  -k pos1[,pos2][bdfinr]      Sort by key from field pos1 to pos2 (1-based).\n");
             wprintf(L"  -t sep                      Use sep as the field separator.\n");
+            FindstrFileList_Free(&inputFiles);
             return 0;
         }
 
@@ -1442,6 +1674,7 @@ int Builtin_Sort(wchar_t *args) {
             _wcsicmp(token, L"/output") == 0 || _wcsicmp(token, L"--output") == 0) {
             if (!ReadTokenEx(&cursor, outFile, _countof(outFile), true)) {
                 fwprintf(stderr, L"sort: missing output filename after %s\n", token);
+                FindstrFileList_Free(&inputFiles);
                 return 1;
             }
             continue;
@@ -1500,16 +1733,19 @@ int Builtin_Sort(wchar_t *args) {
                     if (*spec == L'\0') {
                         if (!ReadTokenEx(&cursor, kVal, _countof(kVal), true)) {
                             fwprintf(stderr, L"sort: option requires an argument -- k\n");
+                            FindstrFileList_Free(&inputFiles);
                             return 1;
                         }
                         spec = kVal;
                     }
                     if (g_SortKeyCount >= SORT_MAX_KEYS) {
                         fwprintf(stderr, L"sort: too many keys\n");
+                        FindstrFileList_Free(&inputFiles);
                         return 1;
                     }
                     if (!ParseSortKeySpec(spec, &g_SortKeys[g_SortKeyCount])) {
                         fwprintf(stderr, L"sort: invalid field specification: %s\n", spec);
+                        FindstrFileList_Free(&inputFiles);
                         return 1;
                     }
                     g_SortKeyCount++;
@@ -1520,12 +1756,14 @@ int Builtin_Sort(wchar_t *args) {
                     if (*val == L'\0') {
                         if (!ReadTokenEx(&cursor, tVal, _countof(tVal), true)) {
                             fwprintf(stderr, L"sort: option requires an argument -- t\n");
+                            FindstrFileList_Free(&inputFiles);
                             return 1;
                         }
                         val = tVal;
                     }
                     if (val[0] == L'\0' || val[1] != L'\0') {
                         fwprintf(stderr, L"sort: the field separator must be a single character: %s\n", val);
+                        FindstrFileList_Free(&inputFiles);
                         return 1;
                     }
                     g_SortSeparator = val[0];
@@ -1546,46 +1784,15 @@ int Builtin_Sort(wchar_t *args) {
                 }
             }
             if (handled) continue;
+            fwprintf(stderr, L"sort: invalid option -- %s\n", token + 1);
+            FindstrFileList_Free(&inputFiles);
+            return 2;
         }
 
-        /* Non-switch argument: input filename */
-        if (filename[0] == L'\0') {
-            wcscpy_s(filename, _countof(filename), token);
-        } else {
-            fwprintf(stderr, L"sort: unexpected argument: %s\n", token);
+        if (!FindstrFileList_Add(&inputFiles, token)) {
+            FindstrFileList_Free(&inputFiles);
             return 1;
         }
-    }
-
-    FILE *fIn = NULL;
-    bool closeIn = false;
-    if (filename[0] != L'\0') {
-        wchar_t cleanIn[MAX_PATH_LEN];
-        if (!ParseSinglePath(filename, cleanIn, _countof(cleanIn))) {
-            wcscpy_s(cleanIn, _countof(cleanIn), filename);
-        }
-        if (_wfopen_s(&fIn, cleanIn, L"rt, ccs=UTF-8") != 0 || !fIn) {
-            fwprintf(stderr, L"The system cannot find the file specified: %s\n", cleanIn);
-            return 1;
-        }
-        closeIn = true;
-    } else {
-        fIn = stdin;
-    }
-
-    FILE *fOut = stdout;
-    bool closeOut = false;
-    if (outFile[0] != L'\0') {
-        wchar_t cleanOut[MAX_PATH_LEN];
-        if (!ParseSinglePath(outFile, cleanOut, _countof(cleanOut))) {
-            wcscpy_s(cleanOut, _countof(cleanOut), outFile);
-        }
-        if (_wfopen_s(&fOut, cleanOut, L"wt, ccs=UTF-8") != 0 || !fOut) {
-            fwprintf(stderr, L"Access is denied or cannot open output file: %s\n", cleanOut);
-            if (closeIn) fclose(fIn);
-            return 1;
-        }
-        closeOut = true;
     }
 
     size_t listCap = 64, listCount = 0;
@@ -1595,34 +1802,50 @@ int Builtin_Sort(wchar_t *args) {
     int status = 0;
 
     if (!lines) {
-        if (closeIn) fclose(fIn);
-        if (closeOut) fclose(fOut);
+        FindstrFileList_Free(&inputFiles);
         return 1;
     }
 
-    while (!g_Interrupted && (status = ReadWideLine(fIn, &line, &lineCap)) > 0) {
-        size_t len = wcslen(line);
-        while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) {
-            line[--len] = L'\0';
+    size_t inputCount = inputFiles.count ? inputFiles.count : 1;
+    bool hadInputError = false;
+    for (size_t fi = 0; fi < inputCount && !g_Interrupted && status >= 0; fi++) {
+        FILE *fIn = stdin;
+        bool closeIn = false;
+        const wchar_t *name = inputFiles.count ? inputFiles.items[fi] : L"-";
+        if (wcscmp(name, L"-") != 0) {
+            wchar_t cleanIn[MAX_PATH_LEN];
+            if (!ParseSinglePath(name, cleanIn, _countof(cleanIn))) wcscpy_s(cleanIn, _countof(cleanIn), name);
+            if (_wfopen_s(&fIn, cleanIn, L"rt, ccs=UTF-8") != 0 || !fIn) {
+                fwprintf(stderr, L"sort: %s: No such file or directory\n", name);
+                hadInputError = true;
+                continue;
+            }
+            closeIn = true;
         }
-        if (listCount >= listCap) {
-            size_t newCap = listCap * 2;
-            wchar_t **newLines = (wchar_t **)realloc(lines, newCap * sizeof(wchar_t *));
-            if (!newLines) { status = -1; break; }
-            lines = newLines;
-            listCap = newCap;
+        while (!g_Interrupted && (status = ReadWideLine(fIn, &line, &lineCap)) > 0) {
+            size_t len = wcslen(line);
+            while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) line[--len] = L'\0';
+            if (listCount >= listCap) {
+                size_t newCap = listCap * 2;
+                wchar_t **newLines = (wchar_t **)realloc(lines, newCap * sizeof(wchar_t *));
+                if (!newLines) { status = -1; break; }
+                lines = newLines;
+                listCap = newCap;
+            }
+            lines[listCount] = _wcsdup(line);
+            if (!lines[listCount]) { status = -1; break; }
+            listCount++;
         }
-        lines[listCount] = _wcsdup(line);
-        if (!lines[listCount]) { status = -1; break; }
-        listCount++;
+        if (status < 0 || ferror(fIn)) hadInputError = true;
+        if (closeIn) fclose(fIn);
+        status = 0;
     }
     free(line);
-    if (closeIn) fclose(fIn);
+    FindstrFileList_Free(&inputFiles);
 
     if (status < 0 || g_Interrupted) {
         for (size_t i = 0; i < listCount; i++) free(lines[i]);
         free(lines);
-        if (closeOut) fclose(fOut);
         return 1;
     }
 
@@ -1637,18 +1860,40 @@ int Builtin_Sort(wchar_t *args) {
     g_SortGlobalFlags.dictionary = dictionary;
     qsort(lines, listCount, sizeof(wchar_t *), CompareWideLines);
 
+    FILE *fOut = stdout;
+    bool closeOut = false;
+    if (outFile[0] != L'\0') {
+        wchar_t cleanOut[MAX_PATH_LEN];
+        if (!ParseSinglePath(outFile, cleanOut, _countof(cleanOut))) wcscpy_s(cleanOut, _countof(cleanOut), outFile);
+        if (_wfopen_s(&fOut, cleanOut, L"wt, ccs=UTF-8") != 0 || !fOut) {
+            fwprintf(stderr, L"sort: cannot create %s\n", cleanOut);
+            for (size_t i = 0; i < listCount; i++) free(lines[i]);
+            free(lines);
+            return 1;
+        }
+        closeOut = true;
+    }
+
     for (size_t i = 0; i < listCount && !g_Interrupted; i++) {
         if (unique && i > 0) {
-            int same = CompareWideLines(&lines[i - 1], &lines[i]);
+            int same = g_SortKeyCount > 0
+                ? CompareSortKeys(lines[i - 1], lines[i], false)
+                : CompareWideLines(&lines[i - 1], &lines[i]);
             if (same == 0) continue;
         }
-        fwprintf(fOut, L"%s\n", lines[i]);
+        if (fwprintf(fOut, L"%s\n", lines[i]) < 0) hadInputError = true;
     }
 
     for (size_t i = 0; i < listCount; i++) free(lines[i]);
     free(lines);
-    if (closeOut) fclose(fOut);
-    return 0;
+    bool outputError = ferror(fOut) != 0;
+    if (closeOut) {
+        if (fclose(fOut) != 0) outputError = true;
+    } else if (fflush(fOut) != 0) {
+        outputError = true;
+    }
+    if (outputError) hadInputError = true;
+    return hadInputError ? 1 : 0;
 }
 
 static bool UniqGroupSelected(size_t count, bool onlyDups, bool onlyUniq) {
@@ -1657,75 +1902,137 @@ static bool UniqGroupSelected(size_t count, bool onlyDups, bool onlyUniq) {
     return true;
 }
 
+static const wchar_t *UniqComparisonKey(const wchar_t *line, size_t skipFields, size_t skipChars) {
+    const wchar_t *p = line;
+    for (size_t field = 0; field < skipFields; field++) {
+        while (iswspace(*p)) p++;
+        while (*p && !iswspace(*p)) p++;
+    }
+    while (iswspace(*p)) p++;
+    while (skipChars-- > 0 && *p) p++;
+    return p;
+}
+
 int Builtin_Uniq(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
     wchar_t filePath[MAX_PATH_LEN] = {0};
+    wchar_t outPath[MAX_PATH_LEN] = {0};
     bool showCount = false, ignoreCase = false, onlyDups = false, onlyUniq = false;
+    bool endOfOptions = false, usageError = false;
+    size_t skipFields = 0, skipChars = 0;
 
-    while (ReadTokenEx(&cursor, token, _countof(token), true)) {
-        if (token[0] == L'-' && token[1] != L'\0') {
+    while (!usageError && ReadTokenEx(&cursor, token, _countof(token), true)) {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
             for (size_t i = 1; token[i]; i++) {
                 wchar_t c = (wchar_t)towlower(token[i]);
                 if (c == L'c') showCount = true;
                 else if (c == L'i') ignoreCase = true;
                 else if (c == L'd') onlyDups = true;
                 else if (c == L'u') onlyUniq = true;
+                else if (c == L'f' || c == L's') {
+                    const wchar_t *value = token + i + 1;
+                    wchar_t arg[64];
+                    if (!*value) {
+                        if (!ReadTokenEx(&cursor, arg, _countof(arg), true)) {
+                            usageError = true;
+                            break;
+                        }
+                        value = arg;
+                    }
+                    unsigned long long parsed;
+                    if (!ParseUnsignedCount(value, &parsed) || parsed > SIZE_MAX) {
+                        usageError = true;
+                        break;
+                    }
+                    if (c == L'f') skipFields = (size_t)parsed;
+                    else skipChars = (size_t)parsed;
+                    break;
+                } else {
+                    usageError = true;
+                    break;
+                }
             }
         } else if (!filePath[0]) {
             wcscpy_s(filePath, _countof(filePath), token);
+        } else if (!outPath[0]) {
+            wcscpy_s(outPath, _countof(outPath), token);
+        } else {
+            usageError = true;
         }
+    }
+    if (usageError) {
+        fwprintf(stderr, L"usage: uniq [-cdiu] [-f fields] [-s chars] [input [output]]\n");
+        return 2;
     }
 
     FILE *f = stdin;
-    if (filePath[0]) {
+    if (filePath[0] && wcscmp(filePath, L"-") != 0) {
         if (_wfopen_s(&f, filePath, L"rt, ccs=UTF-8") != 0 || !f) {
-            wprintf(L"The system cannot find the file specified: %s\n", filePath);
+            fwprintf(stderr, L"uniq: %s: No such file or directory\n", filePath);
             return 1;
         }
     }
-
-    wchar_t *prev = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    wchar_t *curr = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!prev || !curr) {
-        free(prev);
-        free(curr);
-        if (f != stdin) fclose(f);
-        return 1;
+    FILE *out = stdout;
+    bool closeOut = false;
+    if (outPath[0] && wcscmp(outPath, L"-") != 0) {
+        if (_wfopen_s(&out, outPath, L"wt, ccs=UTF-8") != 0 || !out) {
+            if (f != stdin) fclose(f);
+            fwprintf(stderr, L"uniq: cannot create %s\n", outPath);
+            return 1;
+        }
+        closeOut = true;
     }
+
+    wchar_t *prev = NULL;
+    wchar_t *curr = NULL;
+    size_t currCap = 0;
 
     bool hasPrev = false;
     size_t count = 0;
-    while (fgetws(curr, MAX_CMD_LEN, f)) {
+    int lineStatus = 0;
+    while ((lineStatus = ReadWideLine(f, &curr, &currCap)) > 0) {
         size_t len = wcslen(curr);
         while (len > 0 && (curr[len - 1] == L'\n' || curr[len - 1] == L'\r')) curr[--len] = L'\0';
         if (!hasPrev) {
-            wcscpy_s(prev, MAX_CMD_LEN, curr);
+            prev = _wcsdup(curr);
+            if (!prev) break;
             hasPrev = true;
             count = 1;
         } else {
-            int cmp = ignoreCase ? _wcsicmp(prev, curr) : wcscmp(prev, curr);
+            const wchar_t *prevKey = UniqComparisonKey(prev, skipFields, skipChars);
+            const wchar_t *currKey = UniqComparisonKey(curr, skipFields, skipChars);
+            int cmp = ignoreCase ? _wcsicmp(prevKey, currKey) : wcscmp(prevKey, currKey);
             if (cmp == 0) {
                 count++;
             } else {
                 if (UniqGroupSelected(count, onlyDups, onlyUniq)) {
-                    if (showCount) wprintf(L"%7zu %s\n", count, prev);
-                    else wprintf(L"%s\n", prev);
+                    if (showCount) fwprintf(out, L"%7zu %s\n", count, prev);
+                    else fwprintf(out, L"%s\n", prev);
                 }
-                wcscpy_s(prev, MAX_CMD_LEN, curr);
+                wchar_t *next = _wcsdup(curr);
+                if (!next) break;
+                free(prev);
+                prev = next;
                 count = 1;
             }
         }
     }
     if (hasPrev && UniqGroupSelected(count, onlyDups, onlyUniq)) {
-        if (showCount) wprintf(L"%7zu %s\n", count, prev);
-        else wprintf(L"%s\n", prev);
+        if (showCount) fwprintf(out, L"%7zu %s\n", count, prev);
+        else fwprintf(out, L"%s\n", prev);
     }
 
     free(prev);
     free(curr);
     if (f != stdin) fclose(f);
-    return 0;
+    bool failed = lineStatus < 0 || ferror(out);
+    if (closeOut && fclose(out) != 0) failed = true;
+    return failed ? 1 : 0;
 }
 
 #define CUT_MAX_RANGES 64
@@ -1743,6 +2050,7 @@ typedef struct {
     size_t operandCount;
     wchar_t delim;
     bool byFields;
+    bool byBytes;
     bool suppress;
     bool haveList;
 } CutOpts;
@@ -1856,6 +2164,7 @@ static bool ParseCutArgs(wchar_t *args, CutOpts *o) {
                     }
                     o->haveList = true;
                     o->byFields = (opt == L'f');
+                    o->byBytes = (opt == L'b');
                 }
                 break;
             } else if (opt == L's') {
@@ -1872,10 +2181,11 @@ static bool ParseCutArgs(wchar_t *args, CutOpts *o) {
 }
 
 static int CutProcessStream(FILE *f, const CutOpts *o) {
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!line) return 1;
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int status = 0;
 
-    while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+    while (!g_Interrupted && (status = ReadWideLine(f, &line, &lineCap)) > 0) {
         size_t len = wcslen(line);
         while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) line[--len] = L'\0';
 
@@ -1910,7 +2220,45 @@ static int CutProcessStream(FILE *f, const CutOpts *o) {
     }
 
     free(line);
-    return 0;
+    return status < 0 ? 1 : 0;
+}
+
+static int CutProcessBytes(FILE *f, const CutOpts *o) {
+    unsigned char *line = NULL;
+    size_t len = 0, cap = 0;
+    int ch;
+    int status = 0;
+    while (!g_Interrupted && (ch = fgetc(f)) != EOF) {
+        if (len + 1 > cap) {
+            size_t newCap = cap ? cap * 2 : 1024;
+            unsigned char *grown = realloc(line, newCap);
+            if (!grown) { status = 1; break; }
+            line = grown;
+            cap = newCap;
+        }
+        if (ch == '\n') {
+            if (len > 0 && line[len - 1] == '\r') len--;
+            for (size_t i = 0; i < len; i++) {
+                if (CutSelected(i + 1, o->ranges, o->rangeCount) &&
+                    fputc(line[i], stdout) == EOF) status = 1;
+            }
+            if (fputc('\n', stdout) == EOF) status = 1;
+            len = 0;
+        } else {
+            line[len++] = (unsigned char)ch;
+        }
+        if (status) break;
+    }
+    if (!status && len > 0) {
+        if (len > 0 && line[len - 1] == '\r') len--;
+        for (size_t i = 0; i < len; i++) {
+            if (CutSelected(i + 1, o->ranges, o->rangeCount) &&
+                fputc(line[i], stdout) == EOF) status = 1;
+        }
+        if (!status && fputc('\n', stdout) == EOF) status = 1;
+    }
+    free(line);
+    return status || ferror(f) ? 1 : 0;
 }
 
 int Builtin_Cut(wchar_t *args) {
@@ -1926,21 +2274,32 @@ int Builtin_Cut(wchar_t *args) {
         fwprintf(stderr, L"cut: -s is only valid with -f\n");
         rc = 1;
     } else if (o.operandCount == 0) {
-        rc = CutProcessStream(stdin, &o);
+        int prevIn = o.byBytes ? _setmode(_fileno(stdin), _O_BINARY) : -1;
+        int prevOut = o.byBytes ? _setmode(_fileno(stdout), _O_BINARY) : -1;
+        rc = o.byBytes ? CutProcessBytes(stdin, &o) : CutProcessStream(stdin, &o);
+        if (prevOut != -1) { fflush(stdout); _setmode(_fileno(stdout), prevOut); }
+        if (prevIn != -1) _setmode(_fileno(stdin), prevIn);
     } else {
         for (size_t i = 0; i < o.operandCount && !g_Interrupted; i++) {
             const wchar_t *name = o.operands[i];
             if (wcscmp(name, L"-") == 0) {
-                rc |= CutProcessStream(stdin, &o);
+                int prevIn = o.byBytes ? _setmode(_fileno(stdin), _O_BINARY) : -1;
+                int prevOut = o.byBytes ? _setmode(_fileno(stdout), _O_BINARY) : -1;
+                rc |= o.byBytes ? CutProcessBytes(stdin, &o) : CutProcessStream(stdin, &o);
+                if (prevOut != -1) { fflush(stdout); _setmode(_fileno(stdout), prevOut); }
+                if (prevIn != -1) _setmode(_fileno(stdin), prevIn);
                 continue;
             }
             FILE *f = NULL;
-            if (_wfopen_s(&f, name, L"rt, ccs=UTF-8") != 0 || !f) {
+            const wchar_t *mode = o.byBytes ? L"rb" : L"rt, ccs=UTF-8";
+            if (_wfopen_s(&f, name, mode) != 0 || !f) {
                 fwprintf(stderr, L"cut: %s: No such file or directory\n", name);
                 rc = 1;
                 continue;
             }
-            rc |= CutProcessStream(f, &o);
+            int prevOut = o.byBytes ? _setmode(_fileno(stdout), _O_BINARY) : -1;
+            rc |= o.byBytes ? CutProcessBytes(f, &o) : CutProcessStream(f, &o);
+            if (prevOut != -1) { fflush(stdout); _setmode(_fileno(stdout), prevOut); }
             fclose(f);
         }
     }
@@ -2064,16 +2423,17 @@ int Builtin_Tee(wchar_t *args) {
         return 1;
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (line) {
-        while (fgetws(line, MAX_CMD_LEN, stdin)) {
-            fputws(line, stdout);
-            fputws(line, out);
-        }
-        free(line);
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int status = 0;
+    while ((status = ReadWideLine(stdin, &line, &lineCap)) > 0) {
+        fputws(line, stdout);
+        fputws(line, out);
     }
+    free(line);
+    bool failed = status < 0 || ferror(out);
     fclose(out);
-    return 0;
+    return failed ? 1 : 0;
 }
 
 #define MAX_DIFF_LINES 1024
@@ -2198,9 +2558,10 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
 
     DiffEntry *block1 = (DiffEntry *)calloc(MAX_DIFF_LINES, sizeof(DiffEntry));
     DiffEntry *block2 = (DiffEntry *)calloc(MAX_DIFF_LINES, sizeof(DiffEntry));
-    wchar_t *l1 = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    wchar_t *l2 = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!block1 || !block2 || !l1 || !l2) {
+    wchar_t *l1 = NULL;
+    wchar_t *l2 = NULL;
+    size_t l1Cap = 0, l2Cap = 0;
+    if (!block1 || !block2) {
         free(block1);
         free(block2);
         free(l1);
@@ -2222,30 +2583,44 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
     DiffQueueItem *q2 = (DiffQueueItem *)calloc(DIFF_WIN, sizeof(DiffQueueItem));
     size_t q1Len = 0, q2Len = 0;
     bool eof1 = false, eof2 = false;
+    bool readError = false;
 
     while (!g_Interrupted && q1 && q2) {
         while (q1Len < DIFF_WIN && !eof1) {
-            if (fgetws(l1, MAX_CMD_LEN, f1)) {
+            int status = ReadWideLine(f1, &l1, &l1Cap);
+            if (status > 0) {
                 size_t n = wcslen(l1);
                 while (n > 0 && (l1[n - 1] == L'\n' || l1[n - 1] == L'\r')) l1[--n] = L'\0';
+                if (n >= MAX_CMD_LEN) {
+                    readError = true;
+                    break;
+                }
                 q1[q1Len].lineNo = ++lineNo1;
                 wcscpy_s(q1[q1Len].text, MAX_CMD_LEN, l1);
                 q1Len++;
             } else {
+                if (status < 0) readError = true;
                 eof1 = true;
             }
         }
         while (q2Len < DIFF_WIN && !eof2) {
-            if (fgetws(l2, MAX_CMD_LEN, f2)) {
+            int status = ReadWideLine(f2, &l2, &l2Cap);
+            if (status > 0) {
                 size_t n = wcslen(l2);
                 while (n > 0 && (l2[n - 1] == L'\n' || l2[n - 1] == L'\r')) l2[--n] = L'\0';
+                if (n >= MAX_CMD_LEN) {
+                    readError = true;
+                    break;
+                }
                 q2[q2Len].lineNo = ++lineNo2;
                 wcscpy_s(q2[q2Len].text, MAX_CMD_LEN, l2);
                 q2Len++;
             } else {
+                if (status < 0) readError = true;
                 eof2 = true;
             }
         }
+        if (readError) break;
 
         if (q1Len == 0 && q2Len == 0) {
             FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
@@ -2342,6 +2717,10 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
     fclose(f1);
     fclose(f2);
 
+    if (readError) {
+        wprintf(L"diff: input contains a line exceeding %d characters\n", MAX_CMD_LEN - 1);
+        return 2;
+    }
     if (diffs == 0) {
         wprintf(L"FC: no differences encountered\n");
         return 0;
@@ -2727,14 +3106,12 @@ int Builtin_More(wchar_t *args) {
     }
     bool interactiveOut = _isatty(_fileno(stdout)) != 0;
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!line) {
-        if (f != stdin) fclose(f);
-        return 1;
-    }
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int lineStatus = 0;
 
     int printedInPage = 0;
-    while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+    while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
         fputws(line, stdout);
         printedInPage++;
         if (interactiveOut && printedInPage >= pageRows) {
@@ -2753,7 +3130,7 @@ int Builtin_More(wchar_t *args) {
 
     free(line);
     if (f != stdin) fclose(f);
-    return 0;
+    return lineStatus < 0 ? 1 : 0;
 }
 
 static void SedUnescapeDelim(wchar_t *str, wchar_t delim) {
@@ -2773,33 +3150,55 @@ int Builtin_Sed(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
     wchar_t expr[512] = {0};
-    wchar_t filePath[MAX_PATH_LEN] = {0};
+    wchar_t filePaths[64][MAX_PATH_LEN] = {{0}};
     wchar_t backupSuffix[64] = {0};
     bool inPlace = false;
     bool dryRun = false;
+    bool silent = false;
+    bool haveExpressionOption = false;
+    bool endOfOptions = false;
+    size_t fileCount = 0;
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
-        if (wcscmp(token, L"-i") == 0 || _wcsicmp(token, L"--in-place") == 0) {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+        } else if (!endOfOptions && wcscmp(token, L"-n") == 0) {
+            silent = true;
+        } else if (!endOfOptions && wcscmp(token, L"-e") == 0) {
+            if (haveExpressionOption || !ReadTokenEx(&cursor, token, _countof(token), true)) {
+                fwprintf(stderr, L"sed: -e requires an argument\n");
+                return 2;
+            }
+            wcsncpy_s(expr, _countof(expr), token, _TRUNCATE);
+            haveExpressionOption = true;
+        } else if (!endOfOptions && (wcscmp(token, L"-i") == 0 || _wcsicmp(token, L"--in-place") == 0)) {
             inPlace = true;
-        } else if (wcsncmp(token, L"-i", 2) == 0 && token[2] != L'\0') {
+        } else if (!endOfOptions && wcsncmp(token, L"-i", 2) == 0 && token[2] != L'\0') {
             inPlace = true;
             wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 2, _TRUNCATE);
-        } else if (_wcsnicmp(token, L"--in-place=", 11) == 0) {
+        } else if (!endOfOptions && _wcsnicmp(token, L"--in-place=", 11) == 0) {
             inPlace = true;
             wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 11, _TRUNCATE);
-        } else if (_wcsicmp(token, L"/dryrun") == 0 || _wcsicmp(token, L"--dry-run") == 0 ||
-                   _wcsicmp(token, L"/whatif") == 0 || _wcsicmp(token, L"--what-if") == 0) {
+        } else if (!endOfOptions && (_wcsicmp(token, L"/dryrun") == 0 || _wcsicmp(token, L"--dry-run") == 0 ||
+                   _wcsicmp(token, L"/whatif") == 0 || _wcsicmp(token, L"--what-if") == 0)) {
             dryRun = true;
+        } else if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
+            fwprintf(stderr, L"sed: invalid option -- %s\n", token + 1);
+            return 2;
         } else if (!expr[0]) {
             wcsncpy_s(expr, _countof(expr), token, _TRUNCATE);
-        } else if (!filePath[0]) {
-            wcsncpy_s(filePath, _countof(filePath), token, _TRUNCATE);
+        } else {
+            if (fileCount >= _countof(filePaths)) {
+                fwprintf(stderr, L"sed: too many input files\n");
+                return 2;
+            }
+            wcsncpy_s(filePaths[fileCount++], MAX_PATH_LEN, token, _TRUNCATE);
         }
     }
 
     if (expr[0] != L's' || !expr[1]) {
         wprintf(L"Usage: sed [-i[suffix]] [/dryrun] \"s/<old>/<new>/[g][i]\" [file]\n");
-        return 1;
+        return 2;
     }
 
     wchar_t delim = expr[1];
@@ -2817,7 +3216,7 @@ int Builtin_Sed(wchar_t *args) {
     }
     if (!p2) {
         wprintf(L"Usage: sed [-i] \"s/<old>/<new>/[g][i]\" [file]\n");
-        return 1;
+        return 2;
     }
     *p2 = L'\0';
     wchar_t *p3 = NULL;
@@ -2845,10 +3244,15 @@ int Builtin_Sed(wchar_t *args) {
     size_t oldLen = wcslen(oldPat);
     if (oldLen == 0) return 1;
 
-    bool global = false, ignoreCase = false;
+    bool global = false, ignoreCase = false, printMatch = false;
     for (size_t i = 0; flags[i]; i++) {
         if (towlower(flags[i]) == L'g') global = true;
         else if (towlower(flags[i]) == L'i') ignoreCase = true;
+        else if (towlower(flags[i]) == L'p') printMatch = true;
+        else {
+            fwprintf(stderr, L"sed: unknown flag: %c\n", flags[i]);
+            return 2;
+        }
     }
 
     if (backupSuffix[0] && (wcspbrk(backupSuffix, L"\\/:") != NULL || wcsstr(backupSuffix, L"..") != NULL)) {
@@ -2856,63 +3260,72 @@ int Builtin_Sed(wchar_t *args) {
         return 1;
     }
 
-    if (inPlace && (wcslen(filePath) + wcslen(backupSuffix) + 6 >= MAX_PATH_LEN)) {
-        wprintf(L"sed: file path too long for in-place edit.\n");
-        return 1;
-    }
-
-    if (inPlace && filePath[0] && XdelIsProtectedSystemPath(filePath, L"*", true)) {
-        wprintf(L"sed: Security guard blocked in-place modification on protected path '%s'.\n", filePath);
-        return 1;
-    }
-
-    FILE *f = stdin;
-    if (filePath[0]) {
-        if (_wfopen_s(&f, filePath, L"rt, ccs=UTF-8") != 0 || !f) {
-            wprintf(L"Could not open %s.\n", filePath);
-            return 1;
-        }
-    } else if (inPlace) {
+    if (inPlace && fileCount == 0) {
         wprintf(L"sed -i requires a file path.\n");
         return 1;
     }
-
-    if (inPlace && dryRun) {
-        fclose(f);
-        wprintf(L"  [DRY-RUN] Would edit in-place: %s%s%s\n",
-                filePath,
-                backupSuffix[0] ? L" (backup: " : L"",
-                backupSuffix[0] ? backupSuffix : L"");
-        return 0;
+    if (fileCount == 0) {
+        wcscpy_s(filePaths[fileCount++], MAX_PATH_LEN, L"-");
     }
 
-    wchar_t tempOut[MAX_PATH_LEN] = {0};
-    FILE *out = stdout;
-    if (inPlace) {
-        swprintf_s(tempOut, _countof(tempOut), L"%s.tmp", filePath);
-        if (_wfopen_s(&out, tempOut, L"wt, ccs=UTF-8") != 0 || !out) {
-            fclose(f);
+    for (size_t fileIndex = 0; fileIndex < fileCount; fileIndex++) {
+        wchar_t *filePath = filePaths[fileIndex];
+        if (inPlace && (wcslen(filePath) + wcslen(backupSuffix) + 6 >= MAX_PATH_LEN)) {
+            wprintf(L"sed: file path too long for in-place edit.\n");
             return 1;
         }
-    }
 
-    size_t newLen = wcslen(newPat);
-    size_t lineCap = MAX_CMD_LEN;
-    wchar_t *line = (wchar_t *)calloc(lineCap, sizeof(wchar_t));
-    size_t resCap = MAX_CMD_LEN;
-    wchar_t *res = (wchar_t *)calloc(resCap, sizeof(wchar_t));
-    if (!line || !res) {
-        free(line);
-        free(res);
-        if (f != stdin) fclose(f);
-        if (inPlace) {
-            fclose(out);
-            DeleteFileW(tempOut);
+        if (inPlace && XdelIsProtectedSystemPath(filePath, L"*", true)) {
+            wprintf(L"sed: Security guard blocked in-place modification on protected path '%s'.\n", filePath);
+            return 1;
         }
-        return 1;
-    }
 
-    while (!g_Interrupted && fgetws(line, (int)lineCap, f)) {
+        FILE *f = stdin;
+        if (wcscmp(filePath, L"-") != 0) {
+            if (_wfopen_s(&f, filePath, L"rt, ccs=UTF-8") != 0 || !f) {
+                wprintf(L"Could not open %s.\n", filePath);
+                return 1;
+            }
+        } else if (inPlace) {
+            wprintf(L"sed -i requires a file path; '-' is not supported.\n");
+            return 1;
+        }
+
+        if (inPlace && dryRun) {
+            fclose(f);
+            wprintf(L"  [DRY-RUN] Would edit in-place: %s%s%s\n",
+                    filePath,
+                    backupSuffix[0] ? L" (backup: " : L"",
+                    backupSuffix[0] ? backupSuffix : L"");
+            continue;
+        }
+
+        wchar_t tempOut[MAX_PATH_LEN] = {0};
+        FILE *out = stdout;
+        if (inPlace) {
+            swprintf_s(tempOut, _countof(tempOut), L"%s.tmp", filePath);
+            if (_wfopen_s(&out, tempOut, L"wt, ccs=UTF-8") != 0 || !out) {
+                fclose(f);
+                return 1;
+            }
+        }
+
+        size_t lineCap = 0;
+        wchar_t *line = NULL;
+        size_t resCap = MAX_CMD_LEN;
+        wchar_t *res = (wchar_t *)calloc(resCap, sizeof(wchar_t));
+        if (!res) {
+            free(line);
+            if (f != stdin) fclose(f);
+            if (inPlace) {
+                fclose(out);
+                DeleteFileW(tempOut);
+            }
+            return 1;
+        }
+
+        int lineStatus = 0;
+        while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
         size_t resLen = 0;
         res[0] = L'\0';
         const wchar_t *scan = line;
@@ -2939,46 +3352,75 @@ int Builtin_Sed(wchar_t *args) {
                 break;
             }
             size_t segLen = (size_t)(match - scan);
-            while (resLen + segLen + newLen + 1 > resCap) {
+            size_t replacementLen = 0;
+            for (const wchar_t *rp = newPat; *rp; rp++) {
+                if (*rp == L'\\' && rp[1] == L'&') {
+                    replacementLen++;
+                    rp++;
+                } else if (*rp == L'&') {
+                    replacementLen += oldLen;
+                } else {
+                    replacementLen++;
+                }
+            }
+            while (resLen + segLen + replacementLen + 1 > resCap) {
                 size_t nextCap = resCap * 2;
                 wchar_t *newRes = (wchar_t *)realloc(res, nextCap * sizeof(wchar_t));
                 if (!newRes) break;
                 res = newRes;
                 resCap = nextCap;
             }
-            if (resLen + segLen + newLen + 1 <= resCap) {
+            if (resLen + segLen + replacementLen + 1 <= resCap) {
                 if (segLen > 0) {
                     memcpy(res + resLen, scan, segLen * sizeof(wchar_t));
                     resLen += segLen;
                 }
-                if (newLen > 0) {
-                    memcpy(res + resLen, newPat, newLen * sizeof(wchar_t));
-                    resLen += newLen;
+                for (const wchar_t *rp = newPat; *rp; rp++) {
+                    if (*rp == L'\\' && rp[1] == L'&') {
+                        res[resLen++] = L'&';
+                        rp++;
+                    } else if (*rp == L'&') {
+                        memcpy(res + resLen, match, oldLen * sizeof(wchar_t));
+                        resLen += oldLen;
+                    } else {
+                        res[resLen++] = *rp;
+                    }
                 }
                 res[resLen] = L'\0';
             }
             scan = match + oldLen;
             replacedOnce = true;
         }
-        fputws(res, out);
-    }
-    free(line);
-    free(res);
-
-    if (f != stdin) fclose(f);
-    if (inPlace) {
-        fclose(out);
-        if (g_Interrupted) {
-            DeleteFileW(tempOut);
-        } else {
-            if (backupSuffix[0]) {
-                wchar_t bakPath[MAX_PATH_LEN];
-                swprintf_s(bakPath, _countof(bakPath), L"%s%s", filePath, backupSuffix);
-                CopyFileW(filePath, bakPath, FALSE);
-            }
-            MoveFileExW(tempOut, filePath, MOVEFILE_REPLACE_EXISTING);
-            CmdcWriteAuditLog(L"sed", L"INPLACE_EDIT", filePath);
+        if (!silent && fputws(res, out) == WEOF) lineStatus = -1;
+        if (printMatch && replacedOnce && silent && fputws(res, out) == WEOF) lineStatus = -1;
+        if (printMatch && replacedOnce && !silent && fputws(res, out) == WEOF) lineStatus = -1;
         }
+        free(line);
+        free(res);
+
+        if (f != stdin) fclose(f);
+        bool writeFailed = lineStatus < 0 || (inPlace && ferror(out));
+        if (inPlace) {
+            if (fclose(out) != 0) writeFailed = true;
+            if (g_Interrupted || writeFailed) {
+                DeleteFileW(tempOut);
+            } else {
+                if (backupSuffix[0]) {
+                    wchar_t bakPath[MAX_PATH_LEN];
+                    if (swprintf_s(bakPath, _countof(bakPath), L"%s%s", filePath, backupSuffix) < 0 ||
+                        !CopyFileW(filePath, bakPath, FALSE)) {
+                        DeleteFileW(tempOut);
+                        return 1;
+                    }
+                }
+                if (!MoveFileExW(tempOut, filePath, MOVEFILE_REPLACE_EXISTING)) {
+                    DeleteFileW(tempOut);
+                    return 1;
+                }
+                CmdcWriteAuditLog(L"sed", L"INPLACE_EDIT", filePath);
+            }
+        }
+        if (writeFailed || g_Interrupted) return 1;
     }
     return 0;
 }
@@ -3296,13 +3738,15 @@ int Builtin_Nl(wchar_t *args) {
         }
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
     long long current = start;
     long long blankRun = 0;
     bool tooComplex = false;
-    if (line) {
+    {
         int section = 0; /* 0 = body, 1 = header, 2 = footer */
-        while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+        int lineStatus = 0;
+        while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
             size_t len = wcslen(line);
             bool hadNewline = len > 0 && line[len - 1] == L'\n';
             if (hadNewline) line[--len] = L'\0';
@@ -3350,6 +3794,7 @@ int Builtin_Nl(wchar_t *args) {
             wprintf(L"\n");
         }
         free(line);
+        if (lineStatus < 0) tooComplex = true;
     }
     if (f != stdin) fclose(f);
     RegexFree(bodyRe);
@@ -3368,9 +3813,11 @@ int Builtin_Rev(wchar_t *args) {
         }
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (line) {
-        while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int lineStatus = 0;
+    {
+        while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
             size_t len = wcslen(line);
             while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) line[--len] = L'\0';
             for (size_t i = len; i > 0; i--) {
@@ -3381,7 +3828,7 @@ int Builtin_Rev(wchar_t *args) {
         free(line);
     }
     if (f != stdin) fclose(f);
-    return 0;
+    return lineStatus < 0 ? 1 : 0;
 }
 
 int Builtin_Printf(wchar_t *args) {
@@ -3392,37 +3839,54 @@ int Builtin_Printf(wchar_t *args) {
         return 1;
     }
 
-    for (size_t i = 0; fmt[i]; i++) {
-        if (fmt[i] == L'\\' && fmt[i + 1]) {
-            i++;
-            switch (fmt[i]) {
-                case L'n': fputwc(L'\n', stdout); break;
-                case L't': fputwc(L'\t', stdout); break;
-                case L'r': fputwc(L'\r', stdout); break;
-                case L'\\': fputwc(L'\\', stdout); break;
-                default: fputwc(fmt[i], stdout); break;
-            }
-        } else if (fmt[i] == L'%' && fmt[i + 1]) {
-            i++;
-            if (fmt[i] == L'%') {
-                fputwc(L'%', stdout);
-            } else {
-                wchar_t arg[512] = {0};
-                ReadTokenEx(&cursor, arg, _countof(arg), true);
-                if (fmt[i] == L'd' || fmt[i] == L'i') {
-                    wprintf(L"%lld", _wtoll(arg));
-                } else if (fmt[i] == L'x') {
-                    wprintf(L"%llx", (unsigned long long)_wtoll(arg));
-                } else if (fmt[i] == L'X') {
-                    wprintf(L"%llX", (unsigned long long)_wtoll(arg));
-                } else {
-                    wprintf(L"%s", arg);
-                }
-            }
-        } else {
-            fputwc(fmt[i], stdout);
-        }
+    wchar_t (*arguments)[512] = (wchar_t (*)[512])calloc(64, sizeof(*arguments));
+    if (!arguments) return 1;
+    size_t argumentCount = 0;
+    while (ReadTokenEx(&cursor, arguments[argumentCount], sizeof(arguments[0]) / sizeof(wchar_t), true)) {
+        if (++argumentCount >= 64) break;
     }
+
+    size_t argumentIndex = 0;
+    bool firstPass = true;
+    do {
+        bool consumed = false;
+        for (size_t i = 0; fmt[i]; i++) {
+            if (fmt[i] == L'\\' && fmt[i + 1]) {
+                i++;
+                switch (fmt[i]) {
+                    case L'n': fputwc(L'\n', stdout); break;
+                    case L't': fputwc(L'\t', stdout); break;
+                    case L'r': fputwc(L'\r', stdout); break;
+                    case L'\\': fputwc(L'\\', stdout); break;
+                    default: fputwc(fmt[i], stdout); break;
+                }
+            } else if (fmt[i] == L'%' && fmt[i + 1]) {
+                i++;
+                if (fmt[i] == L'%') {
+                    fputwc(L'%', stdout);
+                } else {
+                    const wchar_t *arg = argumentIndex < argumentCount ?
+                                          arguments[argumentIndex++] : L"";
+                    consumed = true;
+                    if (fmt[i] == L'd' || fmt[i] == L'i') {
+                        wprintf(L"%lld", _wtoll(arg));
+                    } else if (fmt[i] == L'x') {
+                        wprintf(L"%llx", (unsigned long long)_wtoll(arg));
+                    } else if (fmt[i] == L'X') {
+                        wprintf(L"%llX", (unsigned long long)_wtoll(arg));
+                    } else {
+                        wprintf(L"%s", arg);
+                    }
+                }
+            } else {
+                fputwc(fmt[i], stdout);
+            }
+        }
+        firstPass = false;
+        if (!consumed) break;
+    } while (argumentIndex < argumentCount);
+    (void)firstPass;
+    free(arguments);
     return 0;
 }
 
@@ -3700,16 +4164,14 @@ int Builtin_Split(wchar_t *args) {
         return 1;
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!line) {
-        fclose(in);
-        return 1;
-    }
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
 
     size_t partIdx = 0, curLines = 0;
     FILE *out = NULL;
     bool hasError = false;
-    while (fgetws(line, MAX_CMD_LEN, in)) {
+    int lineStatus = 0;
+    while ((lineStatus = ReadWideLine(in, &line, &lineCap)) > 0) {
         if (!out) {
             wchar_t partName[MAX_PATH_LEN];
             if (!SplitPartName(partName, _countof(partName), prefix, suffixLen, partIdx)) {
@@ -3735,7 +4197,7 @@ int Builtin_Split(wchar_t *args) {
         if (ferror(out)) hasError = true;
         fclose(out);
     }
-    if (ferror(in)) hasError = true;
+    if (ferror(in) || lineStatus < 0) hasError = true;
     free(line);
     fclose(in);
     return hasError ? 1 : 0;
@@ -3780,16 +4242,26 @@ int Builtin_Strip(wchar_t *args) {
     }
 
     if (fileCount == 0) {
-        wchar_t lineBuf[MAX_CMD_LEN];
-        while (fgetws(lineBuf, _countof(lineBuf), stdin)) {
+        wchar_t *lineBuf = NULL;
+        size_t lineCap = 0;
+        int lineStatus = 0;
+        size_t pendingBlankLines = 0;
+        while ((lineStatus = ReadWideLine(stdin, &lineBuf, &lineCap)) > 0) {
             size_t len = wcslen(lineBuf);
             while (len > 0 && (lineBuf[len - 1] == L'\n' || lineBuf[len - 1] == L'\r')) lineBuf[--len] = L'\0';
             if (stripTrailingSpaces) {
                 while (len > 0 && (lineBuf[len - 1] == L' ' || lineBuf[len - 1] == L'\t')) lineBuf[--len] = L'\0';
             }
-            wprintf(L"%s\n", lineBuf);
+            if (stripTrailingBlankLines && len == 0) {
+                pendingBlankLines++;
+            } else {
+                while (pendingBlankLines-- > 0) wprintf(L"\n");
+                pendingBlankLines = 0;
+                wprintf(L"%s\n", lineBuf);
+            }
         }
-        return 0;
+        free(lineBuf);
+        return lineStatus < 0 ? 1 : 0;
     }
 
     int overallStatus = 0;
@@ -3819,11 +4291,13 @@ int Builtin_Strip(wchar_t *args) {
 
         size_t capLines = 256, numLines = 0;
         wchar_t **allLines = (wchar_t **)malloc(capLines * sizeof(wchar_t *));
-        wchar_t lineBuf[MAX_CMD_LEN];
+        wchar_t *lineBuf = NULL;
+        size_t lineCap = 0;
         size_t origBytes = 0, newBytes = 0;
         bool readOk = allLines != NULL;
+        int lineStatus = 0;
 
-        while (readOk && fgetws(lineBuf, _countof(lineBuf), in)) {
+        while (readOk && (lineStatus = ReadWideLine(in, &lineBuf, &lineCap)) > 0) {
             size_t len = wcslen(lineBuf);
             origBytes += len * sizeof(wchar_t);
             while (len > 0 && (lineBuf[len - 1] == L'\n' || lineBuf[len - 1] == L'\r')) lineBuf[--len] = L'\0';
@@ -3841,7 +4315,9 @@ int Builtin_Strip(wchar_t *args) {
             if (!allLines[numLines]) { readOk = false; break; }
             numLines++;
         }
+        if (lineStatus < 0) readOk = false;
         fclose(in);
+        free(lineBuf);
 
         if (stripTrailingBlankLines && allLines) {
             while (numLines > 0 && allLines[numLines - 1][0] == L'\0') {
@@ -4499,7 +4975,7 @@ int Builtin_Awk(wchar_t *args) {
             return 0;
         } else if (!gotProg && wcscmp(token, L"-F") == 0) {
             AwkReadArg(&cursor, st->fs, _countof(st->fs));
-        } else if (!gotProg && wcsncmp(token, L"-F", 2) == 0 && token[2] != L'\0') {
+        } else if (!gotProg && wcslen(token) > 2 && wcsncmp(token, L"-F", 2) == 0) {
             wcsncpy_s(st->fs, _countof(st->fs), token + 2, _TRUNCATE);
         } else if (!gotProg && wcscmp(token, L"-v") == 0) {
             wchar_t vSpec[512] = {0};
@@ -4508,7 +4984,8 @@ int Builtin_Awk(wchar_t *args) {
                 if (eq) {
                     *eq = L'\0';
                     double nv = 0.0;
-                    wchar_t *endP = NULL;
+                    wchar_t *endP = eq + 1;
+                    errno = 0;
                     nv = wcstod(eq + 1, &endP);
                     if (endP && endP != (eq + 1) && *endP == L'\0') {
                         AwkSetVarNum(st, vSpec, nv);
@@ -4626,7 +5103,8 @@ int Builtin_Awk(wchar_t *args) {
 
     if (needInput) {
         int totalInputs = fileCount > 0 ? fileCount : 1;
-        wchar_t lineBuf[MAX_CMD_LEN];
+        wchar_t *lineBuf = NULL;
+        size_t lineCap = 0;
         for (int fi = 0; fi < totalInputs && !g_Interrupted; fi++) {
             FILE *fp = stdin;
             if (fileCount > 0) {
@@ -4637,12 +5115,13 @@ int Builtin_Awk(wchar_t *args) {
                             for (size_t i = 0; i < fileCount; i++) free(files[i]);
                             free(files);
                         }
+                        free(lineBuf);
                         free(st);
                         return 1;
                     }
                 }
             }
-            while (!g_Interrupted && fgetws(lineBuf, _countof(lineBuf), fp)) {
+            while (!g_Interrupted && ReadWideLine(fp, &lineBuf, &lineCap) > 0) {
                 size_t l = wcslen(lineBuf);
                 while (l > 0 && (lineBuf[l - 1] == L'\r' || lineBuf[l - 1] == L'\n')) lineBuf[--l] = L'\0';
                 st->nr++;
@@ -4657,6 +5136,7 @@ int Builtin_Awk(wchar_t *args) {
             }
             if (fileCount > 0 && fp != stdin) fclose(fp);
         }
+        free(lineBuf);
     }
 
     /* Run END rules */
@@ -4731,8 +5211,9 @@ int Builtin_Column(wchar_t *args) {
         return 1;
     }
 
-    wchar_t line[4096];
-    while (!g_Interrupted && fgetws(line, _countof(line), f)) {
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    while (!g_Interrupted && ReadWideLine(f, &line, &lineCap) > 0) {
         size_t l = wcslen(line);
         while (l > 0 && (line[l - 1] == L'\r' || line[l - 1] == L'\n')) line[--l] = L'\0';
         if (l == 0) continue;
@@ -4802,6 +5283,7 @@ int Builtin_Column(wchar_t *args) {
     }
 
     if (f != stdin) fclose(f);
+    free(line);
 
     /* Print aligned table */
     for (size_t r = 0; r < rowCount; r++) {
@@ -4859,8 +5341,9 @@ int Builtin_Ts(wchar_t *args) {
         }
     }
 
-    wchar_t line[4096];
-    while (!g_Interrupted && fgetws(line, _countof(line), f)) {
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    while (!g_Interrupted && ReadWideLine(f, &line, &lineCap) > 0) {
         SYSTEMTIME st;
         GetLocalTime(&st);
         wchar_t timeBuf[128] = {0};
@@ -4888,6 +5371,7 @@ int Builtin_Ts(wchar_t *args) {
     }
 
     if (f != stdin) fclose(f);
+    free(line);
     return 0;
 }
 
@@ -4921,16 +5405,18 @@ int Builtin_Envsubst(wchar_t *args) {
         }
     }
 
-    wchar_t line[4096];
-    while (!g_Interrupted && fgetws(line, _countof(line), f)) {
-        wchar_t out[8192] = {0};
-        size_t oi = 0;
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int lineStatus = 0;
+    while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
+        CmdcStringBuilder out;
+        CmdcSbInit(&out, wcslen(line) + 1);
         const wchar_t *p = line;
 
-        while (*p && oi + 2 < _countof(out)) {
+        while (*p) {
             if (*p == L'$') {
                 if (*(p + 1) == L'$') {
-                    out[oi++] = L'$';
+                    CmdcSbAppendChar(&out, L'$');
                     p += 2;
                 } else if (*(p + 1) == L'{') {
                     p += 2;
@@ -4943,10 +5429,7 @@ int Builtin_Envsubst(wchar_t *args) {
                     varName[vi] = L'\0';
                     wchar_t val[MAX_CMD_LEN] = {0};
                     if (GetEnvironmentVariableW(varName, val, _countof(val)) > 0) {
-                        size_t vl = wcslen(val);
-                        for (size_t k = 0; k < vl && oi + 1 < _countof(out); k++) {
-                            out[oi++] = val[k];
-                        }
+                        CmdcSbAppend(&out, val);
                     }
                 } else if (iswalpha(*(p + 1)) || *(p + 1) == L'_') {
                     p++;
@@ -4958,23 +5441,21 @@ int Builtin_Envsubst(wchar_t *args) {
                     varName[vi] = L'\0';
                     wchar_t val[MAX_CMD_LEN] = {0};
                     if (GetEnvironmentVariableW(varName, val, _countof(val)) > 0) {
-                        size_t vl = wcslen(val);
-                        for (size_t k = 0; k < vl && oi + 1 < _countof(out); k++) {
-                            out[oi++] = val[k];
-                        }
+                        CmdcSbAppend(&out, val);
                     }
                 } else {
-                    out[oi++] = *p++;
+                    CmdcSbAppendChar(&out, *p++);
                 }
             } else {
-                out[oi++] = *p++;
+                CmdcSbAppendChar(&out, *p++);
             }
         }
-        out[oi] = L'\0';
-        wprintf(L"%s", out);
+        wprintf(L"%s", out.data ? out.data : L"");
         fflush(stdout);
+        CmdcSbFree(&out);
     }
 
+    free(line);
     if (f != stdin) fclose(f);
-    return 0;
+    return lineStatus < 0 ? 1 : 0;
 }

@@ -17,34 +17,48 @@ $targetFile = Join-Path $srcDir "cmdc.c"
 Write-Host "[CommandCore] Amalgamating modules into $targetFile..." -ForegroundColor Cyan
 
 $headers = @(
+    "cmdc_signal_mailbox.h",
+    "cmdc_posix_portable.h",
+    "cmdc_posix_runtime.h",
     "cmdc_core.h",
+    "cmdc_path_cache.h",
     "cmdc_core_utils.h",
     "cmdc_ansi_fallback.h",
     "cmdc_deflate.h",
     "cmdc_crypto.h",
     "cmdc_archive.h",
     "cmdc_fs_ops.h",
+    "cmdc_fs_advanced.h",
     "cmdc_text_filters.h",
     "cmdc_sys_net.h",
     "cmdc_script_engine.h",
     "cmdc_cedit.h",
     "cmdc_dispatcher.h",
+    "cmdc_worker.h",
+    "cmdc_terminal.h",
     "cmdc_selftest.h"
 )
 
 $sources = @(
+    "cmdc_signal_mailbox.c",
+    "cmdc_posix_portable.c",
+    "cmdc_posix_runtime.c",
+    "cmdc_path_cache.c",
     "cmdc_core_utils.c",
     "cmdc_ansi_fallback.c",
     "cmdc_deflate.c",
     "cmdc_crypto.c",
     "cmdc_archive.c",
     "cmdc_fs_ops.c",
+    "cmdc_fs_advanced.c",
     "cmdc_text_filters.c",
     "cmdc_sys_net.c",
     "cmdc_http.c",
     "cmdc_script_engine.c",
     "cmdc_cedit.c",
     "cmdc_dispatcher.c",
+    "cmdc_worker.c",
+    "cmdc_terminal.c",
     "cmdc_selftest.c",
     "cmdc_main.c"
 )
@@ -94,10 +108,7 @@ $sb = New-Object System.Text.StringBuilder
 #include <sddl.h>
 
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "advapi32.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "shell32.lib")
 
 "@)
 

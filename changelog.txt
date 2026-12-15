@@ -6,6 +6,133 @@ This changelog summarizes the enhancements, new built-in commands, bug fixes,
 and security and stability hardening implemented in this release.
 
 -------------------------------------------------------------------------------
+UNRELEASED - POSIX COMPATIBILITY & SHELL PERFORMANCE UPDATE
+-------------------------------------------------------------------------------
+
+* POSIX Shell Compatibility
+  - Added a portable lexical and runtime core with case-sensitive pathname
+    matching, IFS field splitting, empty-argument preservation, and correct
+    quoted "$@" handling.
+  - Corrected subshell isolation, shell-local versus exported variables, command
+    prefix assignments, pipefail status selection, here-documents, and loop
+    break/continue behavior.
+  - Added multi-file sed support, including mixed stdin operands, per-file
+    in-place editing, and backup suffixes.
+  - Expanded POSIX utility behavior for grep, sort, sed, cut, uniq, head/tail,
+    printf, wc, chmod, stat, kill, and job-control commands.
+
+* Shell Performance Architecture
+  - Added structured argv transport and centralized descriptor redirection.
+  - Added bounded path and directory glob caches with mutation invalidation.
+  - Added copy-on-write variable snapshots and compact context restoration.
+  - Materializes exported Windows environment blocks lazily at process spawn.
+  - Added persistent pipeline workers, worker recovery, and handle reuse.
+  - Added an event-backed signal mailbox and guarded ConPTY terminal handoff.
+  - All additions are clean-room Win32 implementations
+
+* Windows Batch Compatibility
+  - Added CMD-compatible two-phase expansion for parenthesized batch blocks:
+    percent variables are expanded when the block is parsed, while enabled
+    delayed expansion resolves exclamation variables at execution time.
+  - Corrected 'shift /0' through 'shift /8' to shift exactly one argument from
+    the requested position while preserving earlier arguments and rebuilding
+    '%*' in the remaining order.
+  - Expanded 'for /f' compatibility with token ranges, '*' remainder capture,
+    'skip=', 'eol=', 'delims=', command and literal inputs, quoted filenames,
+    and 'usebackq' semantics for files and backtick commands.
+  - Preserved batch syntax during dispatch for 'if' and 'for', preventing
+    generic argument serialization from changing quoted options and sets.
+
+* Memory & Resource Cleanup
+  - Closed heap, Win32 handle, environment-block, regex, and process cleanup
+    leaks on job-registration, terminal/worker setup, and parser error paths.
+  - Fixed cleanup for 'sort' operands, 'find -exec' specifications, 'awk'
+    multi-file failures, 'truncate' help, interactive 'grep' regex programs,
+    'unzip' cancellation/limit exits, and curl redirect, Unix-socket, SigV4,
+    and response-write failures.
+  - Balanced shell32/user32 module references in recycle, sudo, open, and
+    message-box paths; corrected service-enumeration status handling after
+    freeing its buffer.
+  - Made ConPTY teardown cancel and join input/output pumps before recycling a
+    terminal session, preventing late thread access to reused session state.
+  - Terminated and reaped external background children when job registration
+    fails instead of returning success with an untracked process.
+  - Hardened grouped-command environment restoration against double use after
+    partial state initialization and expanded repeated failure-path leak tests.
+
+* Functional & Security Audit
+  - Privileged command mode now disables startup profiles and resolves unquoted
+    executables only from trusted Windows system locations.
+  - Archive extraction now opens paths relative to a pinned, non-reparse root
+    handle and supports USTAR prefix/PAX long paths.
+  - WinINet credentials are request-scoped to the original origin and are not
+    inherited by cross-origin redirects; curl upload and '-sS' handling now
+    match their accepted option semantics.
+  - Applied shell redirections in lexical order, fixed base64 rejection, stdin
+    strip trailing-blank handling, tar dry-run status, and script argument
+    escaping.
+  - Foreground ConPTY sessions now use raw VT input/output modes, preserving
+    single-key quit and Ctrl+C forwarding, then restore host console modes.
+  - Finite signal-mailbox waits now expire correctly while polling interrupts.
+
+* Validation & Continuous Integration
+  - 324 built-in self-tests pass with dedicated batch-block, shift, and
+    'for /f' compatibility fixtures.
+  - Batch differential probes match native 'cmd.exe' for delayed expansion,
+    shift positioning, token selection, file input, and command input.
+  - 12 differential shell cases match /bin/sh with no unsupported cases.
+  - 31 POSIX utility assertions and 43 signal-mailbox checks pass.
+  - ASan/UBSan and Clang static analysis complete without leak or ownership
+    diagnostics; the 5,000-iteration self-test reports zero heap/handle growth.
+  - Added portable parser/runtime tests, path-cache tests and benchmarks,
+    worker stress recovery, parser/archive fuzzing, and ASan/UBSan validation.
+  - Added Linux and Windows CI coverage for portable and differential tests.
+
+-------------------------------------------------------------------------------
+0. RELEASE 2.6.7-2026 (COMPREHENSIVE SAFETY & CORRECTNESS AUDIT)
+-------------------------------------------------------------------------------
+
+* Version Bump to 2.6.7-2026
+  - Hardened all source modules after a complete security, memory-safety, and
+    functional audit; regenerated the single-file amalgamation from the modules.
+
+* Security Hardening
+  - Blocked archive extraction through existing file/directory reparse points,
+    including junctions and symlinks, and opened extraction files without
+    following a raced-in final reparse point.
+  - Prevented 'xdel /o' from wiping symlink targets and prevented 'filesync'
+    from reading from or truncating through reparse-point sources/destinations.
+  - Removed Authorization, Proxy-Authorization, and Cookie headers on cross-origin
+    redirects and refused HTTPS-to-HTTP redirects by default.
+  - Added explicit bounds/error handling to dynamic buffers and expansion paths.
+
+* Functional & Memory-Safety Corrections
+  - Fixed double critical-section release on failed input redirection and retained
+    timed-out process-substitution resources until their worker threads exit.
+  - Corrected 'shift N', external .cmd/.bat execution, and '/c' raw argument
+    preservation; timed-out self-test children are now terminated and reaped.
+  - Fixed dangling copy-progress state, arithmetic overflow in relative 'truncate',
+    'ls --help' and HTTP request-body cleanup paths, and service enumeration errors.
+  - Converted text filters to whole-line dynamic reads, eliminating 8191-character
+    line fragmentation/corruption; 'diff' now reports unsupported oversized lines.
+  - Made tar/zip creation fail on missing/unreadable inputs and extraction fail on
+    truncated, corrupt, CRC-invalid, unsafe, or decompression-error entries.
+  - Added central-directory ZIP extraction support for streaming archives that use
+    ZIP data descriptors.
+  - Preserved HTTP request bodies across 307/308 redirects, applied standard
+    301/302/303 method conversion, and returned transfer errors on read failure.
+  - Unsupported curl options now fail explicitly instead of being silently ignored;
+    version output identifies the CommandCore WinINet backend.
+  - Restored the documented 1GB deflate safety ceiling and overflow checks.
+
+* Validation
+  - 258 built-in self-tests pass with ASan/UBSan enabled.
+  - Parser fuzz harness completes cleanly; modular and amalgamated builds pass.
+  - Added release validation for long lines, batch scripts, shift semantics, ZIP
+    data descriptors, invalid archive inputs, unsupported curl options, and
+    planted reparse-point escape attempts.
+
+-------------------------------------------------------------------------------
 0. RELEASE 2.6.6-2026 (SECURITY HARDENING, DEFLATE & PARITY UPDATE)
 -------------------------------------------------------------------------------
 

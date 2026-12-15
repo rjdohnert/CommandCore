@@ -39,21 +39,234 @@
 #include <sddl.h>
 
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "advapi32.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "shell32.lib")
 
 /* ========================================================================= */
 /* MODULE HEADER DECLARATIONS                                                */
 /* ========================================================================= */
+
+/* --- cmdc_signal_mailbox.h --- */
+
+
+
+#define CMDC_SIGNAL_MAILBOX_CAPACITY 64
+#define CMDC_SIGNAL_STATUS_BASE 128
+
+enum {
+    CMDC_SIG_CHECK = 0,
+    CMDC_SIG_HUP = 1,
+    CMDC_SIG_INT = 2,
+    CMDC_SIG_KILL = 9,
+    CMDC_SIG_TERM = 15,
+    CMDC_SIG_CONT = 18,
+    CMDC_SIG_STOP = 19,
+    CMDC_SIG_TSTP = 20
+};
+
+typedef enum CmdcSignalDelivery {
+    CMDC_SIGNAL_COALESCE = 0,
+    CMDC_SIGNAL_QUEUE
+} CmdcSignalDelivery;
+
+typedef enum CmdcSignalWaitResult {
+    CMDC_SIGNAL_WAIT_ERROR = 0,
+    CMDC_SIGNAL_WAIT_TIMEOUT,
+    CMDC_SIGNAL_WAIT_COMPLETE,
+    CMDC_SIGNAL_WAIT_SIGNAL,
+    CMDC_SIGNAL_WAIT_INTERRUPTED
+} CmdcSignalWaitResult;
+
+typedef struct CmdcSignalMailbox {
+    SRWLOCK lock;
+    HANDLE wakeEvent;
+    uint64_t pending;
+    unsigned int queued[CMDC_SIGNAL_MAILBOX_CAPACITY];
+    size_t queueHead;
+    size_t queueCount;
+} CmdcSignalMailbox;
+
+CmdcSignalMailbox *CmdcSignalMailboxCreate(void);
+void CmdcSignalMailboxDestroy(CmdcSignalMailbox *mailbox);
+bool CmdcSignalMailboxPost(CmdcSignalMailbox *mailbox, unsigned int signal,
+                           CmdcSignalDelivery delivery);
+bool CmdcSignalMailboxTryReceive(CmdcSignalMailbox *mailbox,
+                                 unsigned int *signal);
+void CmdcSignalMailboxDiscard(CmdcSignalMailbox *mailbox, unsigned int signal);
+void CmdcSignalMailboxClear(CmdcSignalMailbox *mailbox);
+size_t CmdcSignalMailboxCount(const CmdcSignalMailbox *mailbox);
+HANDLE CmdcSignalMailboxEvent(CmdcSignalMailbox *mailbox);
+int CmdcSignalExitStatus(unsigned int signal);
+CmdcSignalWaitResult CmdcSignalMailboxWait(
+    CmdcSignalMailbox *mailbox, HANDLE completionEvent,
+    const volatile BOOL *interruptFlag, DWORD timeoutMilliseconds,
+    unsigned int *signal);
+
+
+/* --- cmdc_posix_portable.h --- */
+
+
+
+typedef bool (*CmdcPosixWordSink)(void *context, const wchar_t *word);
+
+/*
+ * Expand one unquoted wildcard word. Return the number of words emitted,
+ * zero when the pattern did not match, or -1 on failure.
+ */
+typedef int (*CmdcPosixGlob)(void *context, const wchar_t *pattern,
+                             CmdcPosixWordSink emit, void *emitContext);
+
+bool CmdcPosixReadToken(wchar_t **cursor, wchar_t *output, size_t outputSize,
+                        bool stripQuotes);
+bool CmdcPosixMatchWildcard(const wchar_t *pattern, const wchar_t *text);
+
+/*
+ * Parse and quote POSIX words for the caller's command-line parser.
+ * A null IFS uses the POSIX default " \t\n"; a null glob callback disables
+ * pathname expansion.
+ */
+bool CmdcPosixExpandWords(const wchar_t *source, wchar_t *output,
+                          size_t outputSize, const wchar_t *ifs,
+                          CmdcPosixGlob glob, void *globContext);
+
+
+/* --- cmdc_posix_runtime.h --- */
+
+
+
+typedef struct CmdcPosixVariables CmdcPosixVariables;
+typedef struct CmdcPosixArgv CmdcPosixArgv;
+typedef struct CmdcPosixContext CmdcPosixContext;
+typedef struct CmdcPosixContextSnapshot CmdcPosixContextSnapshot;
+typedef struct CmdcPosixDescriptors CmdcPosixDescriptors;
+
+typedef bool (*CmdcPosixVariableVisit)(const wchar_t *name,
+                                       const wchar_t *value,
+                                       bool exported,
+                                       void *context);
+
+typedef enum CmdcPosixTrap {
+    CMDC_POSIX_TRAP_EXIT = 0,
+    CMDC_POSIX_TRAP_INT,
+    CMDC_POSIX_TRAP_ERR,
+    CMDC_POSIX_TRAP_COUNT
+} CmdcPosixTrap;
+
+/* Shell variables are case-sensitive and own all names and values. */
+CmdcPosixVariables *CmdcPosixVariablesCreate(void);
+void CmdcPosixVariablesDestroy(CmdcPosixVariables *variables);
+CmdcPosixVariables *CmdcPosixVariablesClone(const CmdcPosixVariables *variables);
+bool CmdcPosixVariablesSet(CmdcPosixVariables *variables,
+                           const wchar_t *name,
+                           const wchar_t *value,
+                           bool forceExport);
+const wchar_t *CmdcPosixVariablesGet(const CmdcPosixVariables *variables,
+                                     const wchar_t *name);
+bool CmdcPosixVariablesExists(const CmdcPosixVariables *variables,
+                              const wchar_t *name);
+bool CmdcPosixVariablesIsTracked(const CmdcPosixVariables *variables,
+                                 const wchar_t *name);
+bool CmdcPosixVariablesIsExported(const CmdcPosixVariables *variables,
+                                  const wchar_t *name);
+void CmdcPosixVariablesExport(CmdcPosixVariables *variables,
+                              const wchar_t *name);
+void CmdcPosixVariablesUnset(CmdcPosixVariables *variables,
+                             const wchar_t *name);
+void CmdcPosixVariablesUnsetWithExport(CmdcPosixVariables *variables,
+                                       const wchar_t *name,
+                                       bool exported);
+bool CmdcPosixVariablesVisit(const CmdcPosixVariables *variables,
+                             CmdcPosixVariableVisit visit,
+                             void *context);
+bool CmdcPosixVariablesVisitOverrides(const CmdcPosixVariables *variables,
+                                      CmdcPosixVariableVisit visit,
+                                      void *context);
+size_t CmdcPosixVariablesSharedCount(const CmdcPosixVariables *variables);
+
+/*
+ * Argument zero is the command or script name. Positional arguments begin at
+ * index one, so ShiftPositional has the same shape as the shell's shift.
+ */
+CmdcPosixArgv *CmdcPosixArgvCreate(void);
+void CmdcPosixArgvDestroy(CmdcPosixArgv *argv);
+CmdcPosixArgv *CmdcPosixArgvClone(const CmdcPosixArgv *argv);
+bool CmdcPosixArgvPush(CmdcPosixArgv *argv, const wchar_t *value);
+bool CmdcPosixArgvSet(CmdcPosixArgv *argv, size_t index,
+                      const wchar_t *value);
+size_t CmdcPosixArgvCount(const CmdcPosixArgv *argv);
+size_t CmdcPosixArgvPositionalCount(const CmdcPosixArgv *argv);
+const wchar_t *CmdcPosixArgvGet(const CmdcPosixArgv *argv, size_t index);
+const wchar_t *const *CmdcPosixArgvData(const CmdcPosixArgv *argv);
+void CmdcPosixArgvClear(CmdcPosixArgv *argv);
+bool CmdcPosixArgvShiftPositional(CmdcPosixArgv *argv, size_t count);
+bool CmdcPosixArgvJoin(const CmdcPosixArgv *argv, size_t first,
+                       const wchar_t *separator, wchar_t *output,
+                       size_t outputSize);
+bool CmdcPosixArgvToCommandLine(const CmdcPosixArgv *argv,
+                                wchar_t *output, size_t outputSize);
+CmdcPosixArgv *CmdcPosixArgvFromCommandLine(const wchar_t *commandLine);
+
+/*
+ * Shell descriptors are the common representation used by redirections and
+ * pipelines.  On Windows, a shell descriptor maps to both the CRT descriptor
+ * used by stdio and the Win32 handle used for child process inheritance.
+ */
+CmdcPosixDescriptors *CmdcPosixDescriptorsCreate(void);
+void CmdcPosixDescriptorsDestroy(CmdcPosixDescriptors *descriptors);
+bool CmdcPosixDescriptorsRedirectFile(CmdcPosixDescriptors *descriptors,
+                                      int shellFd,
+                                      const wchar_t *path,
+                                      bool append);
+bool CmdcPosixDescriptorsDuplicate(CmdcPosixDescriptors *descriptors,
+                                   int destinationFd,
+                                   int sourceFd);
+bool CmdcPosixDescriptorsAttachWin32(CmdcPosixDescriptors *descriptors,
+                                     int shellFd,
+                                     uintptr_t win32Handle);
+int CmdcPosixDescriptorsCrtFd(const CmdcPosixDescriptors *descriptors,
+                              int shellFd);
+uintptr_t CmdcPosixDescriptorsWin32Handle(
+    const CmdcPosixDescriptors *descriptors, int shellFd);
+bool CmdcPosixDescriptorsApply(CmdcPosixDescriptors *descriptors);
+bool CmdcPosixDescriptorsRestore(CmdcPosixDescriptors *descriptors);
+
+/* Mutable command state is public so an engine can add these without a shim. */
+struct CmdcPosixContext {
+    CmdcPosixVariables *variables;
+    CmdcPosixArgv *arguments;
+    bool isPosix;
+    bool errexit;
+    bool xtrace;
+    bool nounset;
+    bool pipefail;
+    int lastStatus;
+    wchar_t *cwd;
+    wchar_t *traps[CMDC_POSIX_TRAP_COUNT];
+};
+
+CmdcPosixContext *CmdcPosixContextCreate(const wchar_t *commandName);
+void CmdcPosixContextDestroy(CmdcPosixContext *context);
+bool CmdcPosixContextSetCwd(CmdcPosixContext *context,
+                            const wchar_t *cwd);
+const wchar_t *CmdcPosixContextGetCwd(const CmdcPosixContext *context);
+bool CmdcPosixContextSetTrap(CmdcPosixContext *context,
+                             CmdcPosixTrap trap,
+                             const wchar_t *command);
+const wchar_t *CmdcPosixContextGetTrap(const CmdcPosixContext *context,
+                                        CmdcPosixTrap trap);
+CmdcPosixContextSnapshot *CmdcPosixContextSave(
+    const CmdcPosixContext *context);
+bool CmdcPosixContextRestore(CmdcPosixContext *context,
+                             const CmdcPosixContextSnapshot *snapshot);
+void CmdcPosixContextSnapshotDestroy(CmdcPosixContextSnapshot *snapshot);
+
 
 /* --- cmdc_core.h --- */
 
 
 
 
-#define CMDC_VERSION     L"2.6.6-2026"
+
+#define CMDC_VERSION     L"2.6.7-2026"
 #define MAX_CMD_LEN      8192
 #define MAX_PATH_LEN     4096
 #define MAX_PIPE_STAGES  32
@@ -73,7 +286,7 @@ typedef struct SetlocalFrame SetlocalFrame;
 /* Script Execution Context */
 typedef struct ScriptContext {
     wchar_t scriptPath[MAX_PATH_LEN];
-    wchar_t args[MAX_SCRIPT_ARGS][MAX_CMD_LEN];
+    wchar_t *args[MAX_SCRIPT_ARGS];
     wchar_t allArgs[MAX_CMD_LEN];
     wchar_t gotoLabel[256];
     size_t argCount;
@@ -98,6 +311,12 @@ typedef struct ScriptContext {
     SetlocalFrame *localBase;
 } ScriptContext;
 
+/* Immutable transport view made available while a command is dispatched. */
+typedef struct CmdcCommandInvocation {
+    const CmdcPosixArgv *argv;
+    const wchar_t *raw;
+} CmdcCommandInvocation;
+
 /* Command Alias Entry */
 typedef struct AliasEntry {
     wchar_t name[128];
@@ -110,6 +329,7 @@ typedef struct SetlocalFrame {
     LPWCH envSnapshot;
     wchar_t dirSnapshot[MAX_PATH_LEN];
     bool delayedExpansionSnapshot;
+    void *shellStateSnapshot;
     struct SetlocalFrame *next;
 } SetlocalFrame;
 
@@ -121,6 +341,8 @@ typedef enum JobStatus {
     JOB_DONE
 } JobStatus;
 
+typedef struct CmdcSignalMailbox CmdcSignalMailbox;
+
 typedef struct JobEntry {
     int id;
     DWORD pid;
@@ -130,6 +352,7 @@ typedef struct JobEntry {
     JobStatus status;
     int exitCode;
     bool notified;
+    CmdcSignalMailbox *signalMailbox;
 } JobEntry;
 
 /* Global Shell State */
@@ -140,11 +363,12 @@ extern ScriptContext *g_CurrentScript;
 extern AliasEntry g_Aliases[64];
 extern wchar_t g_DirStack[16][MAX_PATH_LEN];
 extern size_t g_DirStackSize;
-extern wchar_t g_CommandHistory[HISTORY_SIZE][MAX_CMD_LEN];
+extern wchar_t *g_CommandHistory[HISTORY_SIZE];
 extern size_t g_HistoryStart;
 extern size_t g_HistoryCount;
 extern SetlocalFrame *g_SetlocalStack;
 extern bool g_DelayedExpansion;
+extern bool g_PrivilegedMode;
 extern bool g_AnsiVtEnabled;
 
 /* Job Control State & Management */
@@ -175,6 +399,7 @@ bool ReadTokenEx(wchar_t **pCursor, wchar_t *outTok, size_t maxLen, bool stripQu
 bool ReadPathToken(wchar_t **pCursor, wchar_t *outTok, size_t maxLen);
 bool ParseSignedInteger(const wchar_t *str, long long *outVal);
 bool ParseSinglePath(const wchar_t *args, wchar_t *outPath, size_t maxPathLen);
+bool PathHasReparseComponent(const wchar_t *path);
 bool ContainsSubstring(const wchar_t *str, const wchar_t *sub, bool ignoreCase);
 const wchar_t *FindSubstringI(const wchar_t *haystack, const wchar_t *needle);
 int ReadWideLine(FILE *stream, wchar_t **lineBuf, size_t *capacity);
@@ -183,6 +408,12 @@ wchar_t XdelReadChoice(void);
 bool XdelIsProtectedSystemPath(const wchar_t *dirPath, const wchar_t *filePat, bool recursive);
 void CmdcWriteAuditLog(const wchar_t *cmd, const wchar_t *action, const wchar_t *targetPath);
 bool CmdcRecycleFileOrDir(const wchar_t *path);
+bool ShellGetVariable(const wchar_t *name, wchar_t *outValue, size_t outSize);
+void ExpandPosixCommandVariables(const wchar_t *src, wchar_t *dst,
+                                 size_t dstSize);
+const CmdcCommandInvocation *CmdcCurrentCommandInvocation(void);
+const CmdcPosixArgv *CmdcCurrentCommandArgv(void);
+const wchar_t *CmdcCurrentCommandRaw(void);
 
 /* Command & Script Engine Forward Declarations */
 int ExecuteCommand(wchar_t *cmdLine);
@@ -191,6 +422,31 @@ int ExecuteScript(const wchar_t *filepath, const wchar_t *scriptArgs, bool isPos
 int SpawnExternalProcess(wchar_t *cmdLine);
 int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground);
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType);
+
+
+/* --- cmdc_path_cache.h --- */
+
+
+
+typedef struct CmdcPathCacheStats {
+    size_t pathHits;
+    size_t pathMisses;
+    size_t globHits;
+    size_t globMisses;
+    size_t pathEntries;
+    size_t globEntries;
+    size_t globBytes;
+    size_t generation;
+} CmdcPathCacheStats;
+
+typedef bool (*CmdcPathCacheGlobSink)(void *context, const wchar_t *path);
+
+bool CmdcPathCacheTranslate(const wchar_t *path, wchar_t *output, size_t outputSize);
+int CmdcPathCacheGlob(const wchar_t *pattern, CmdcPathCacheGlobSink sink, void *context);
+void CmdcPathCacheInvalidate(void);
+void CmdcPathCacheInvalidateCurrentDirectory(void);
+void CmdcPathCacheReset(void);
+void CmdcPathCacheGetStats(CmdcPathCacheStats *stats);
 
 
 /* --- cmdc_core_utils.h --- */
@@ -202,6 +458,7 @@ bool ParseUnsignedCount(const wchar_t *text, unsigned long long *value);
 bool MatchWildcard(const wchar_t *pat, const wchar_t *str);
 void EnsureExtendedPathPrefix(wchar_t *path, size_t maxLen);
 void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize);
+bool ExpandPosixCommandWords(const wchar_t *src, wchar_t *dst, size_t dstSize);
 
 /* ========================================================================= */
 /* DYNAMIC STRING BUILDER                                                   */
@@ -281,6 +538,11 @@ uint32_t CmdcCrc32(const uint8_t *buf, size_t len, uint32_t crc);
 
 
 
+void CmdcSha256(const uint8_t *data, size_t len, uint8_t outDigest[32]);
+void CmdcHmacSha256(const uint8_t *key, size_t keyLen,
+                    const uint8_t *data, size_t dataLen,
+                    uint8_t outMac[32]);
+
 int Builtin_Md5(wchar_t *args);
 int Builtin_Sha256(wchar_t *args);
 int Builtin_Crc32(wchar_t *args);
@@ -315,10 +577,7 @@ int Builtin_Pushd(wchar_t *args);
 int Builtin_Popd(wchar_t *args);
 int Builtin_Dirs(void);
 int Builtin_Dirname(wchar_t *args);
-int Builtin_Basename(wchar_t *args);
 int Builtin_Realpath(wchar_t *args);
-int Builtin_Where(const wchar_t *verb, wchar_t *args);
-int Builtin_Find(wchar_t *args);
 int Builtin_Md(wchar_t *args);
 int Builtin_Rd(wchar_t *args);
 int Builtin_Del(wchar_t *args);
@@ -339,16 +598,56 @@ int Builtin_Ln(wchar_t *args);
 int Builtin_Mklink(wchar_t *args);
 int Builtin_Vol(wchar_t *args);
 int Builtin_Label(wchar_t *args);
+
+/* Shared filesystem helpers used by cmdc_fs_advanced */
+typedef struct DirPager {
+    bool enabled;
+    int screenHeight;
+    int linesPrinted;
+} DirPager;
+
+typedef struct TransferProgressContext {
+    const wchar_t *verb;       /* L"Copying", L"Moving", L"Syncing" */
+    const wchar_t *fileName;   /* Current file display name */
+    size_t fileIndex;          /* 1-based current file index */
+    size_t totalFiles;         /* Total files in batch */
+    uint64_t baseDoneBytes;    /* Bytes completed in previous files */
+    uint64_t grandTotalBytes;  /* Total bytes across all files in batch */
+    uint64_t currentFileBytes; /* Size of current file */
+    DWORD startTick;           /* GetTickCount() at start of batch */
+    DWORD lastRenderTick;      /* Throttle in-place console updates */
+    bool isTty;                /* Interactive console output */
+    bool showProgress;         /* Whether progress display is enabled */
+    bool renderedLine;         /* Whether an in-place line is active */
+} TransferProgressContext;
+
+bool RemoveDirectoryRecursiveW(const wchar_t *dirPath);
+bool CreateDirectoryRecursiveW(const wchar_t *dirPath);
+void FormatNumberWithCommas(uint64_t val, wchar_t *out, size_t outLen);
+int GetConsoleHeight(void);
+bool DirPagerLine(DirPager *pager);
+void EmitNameTerminated(const wchar_t *s, bool nulTerm);
+void RenderTransferProgress(TransferProgressContext *ctx, uint64_t fileDone, uint64_t fileTotal, bool isFinal);
+uint64_t QuerySingleFileSize(const wchar_t *path);
+
+
+/* --- cmdc_fs_advanced.h --- */
+
+
+
 int Builtin_Robocopy(wchar_t *args);
+int Builtin_Basename(wchar_t *args);
+int Builtin_Where(const wchar_t *verb, wchar_t *args);
+int Builtin_Find(wchar_t *args);
 int Builtin_Subst(wchar_t *args);
 int Builtin_Truename(wchar_t *args);
 int Builtin_Deltree(wchar_t *args);
+int Builtin_Rendir(wchar_t *args);
+int Builtin_Delq(wchar_t *args);
+int Builtin_Vinfo(wchar_t *args);
+int Builtin_Replace(wchar_t *args);
 int Builtin_Xdir(wchar_t *args);
 int Builtin_Xdel(wchar_t *args);
-int Builtin_Delq(wchar_t *args);
-int Builtin_Rendir(wchar_t *args);
-int Builtin_Replace(wchar_t *args);
-int Builtin_Vinfo(wchar_t *args);
 int Builtin_Filesync(wchar_t *args);
 
 
@@ -394,7 +693,9 @@ int Builtin_Pause(void);
 int Builtin_Cls(void);
 int Builtin_Sleep(wchar_t *args);
 int Builtin_Ps(wchar_t *args);
+int Builtin_Tasklist(wchar_t *args);
 int Builtin_Kill(wchar_t *args);
+int Builtin_Taskkill(wchar_t *args);
 int Builtin_Whoami(void);
 int Builtin_Hostname(void);
 int Builtin_Date(wchar_t *args);
@@ -448,6 +749,7 @@ int Builtin_Open(wchar_t *args);
 
 
 void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize);
+void ExpandBatchPercentVariables(const wchar_t *src, wchar_t *dst, size_t dstSize);
 bool EvaluateMathExpr(const wchar_t *expr, long long *outResult);
 bool EvaluateFloatExpr(const wchar_t *expr, double *outResult);
 
@@ -469,6 +771,7 @@ int Builtin_Setx(wchar_t *args);
 int Builtin_Setlocal(wchar_t *args);
 int Builtin_Endlocal(void);
 int Builtin_Unset(wchar_t *args);
+int Builtin_Export(wchar_t *args);
 int Builtin_Alias(wchar_t *args);
 int Builtin_Unalias(wchar_t *args);
 int Builtin_Doskey(wchar_t *args);
@@ -503,6 +806,16 @@ bool ParseAndExecuteArrayAssign(const wchar_t *line);
 int ExecutePosixForArith(const wchar_t *initExpr, const wchar_t *condExpr, const wchar_t *stepExpr, const wchar_t *loopBody);
 int ExecuteScript(const wchar_t *filepath, const wchar_t *scriptArgs, bool isPosix);
 int ExecuteScriptFromMemory(const wchar_t *memScript, bool isPosix);
+bool ShellGetVariable(const wchar_t *name, wchar_t *outValue, size_t outSize);
+bool ShellVariableExists(const wchar_t *name);
+bool ShellVariableIsExported(const wchar_t *name);
+bool ShellSetVariable(const wchar_t *name, const wchar_t *value, bool forceExport);
+void ShellMarkExported(const wchar_t *name);
+void ShellUnsetVariable(const wchar_t *name);
+void *ShellSaveVariableState(void);
+void ShellRestoreVariableState(void *savedState);
+LPWCH ShellCreateProcessEnvironment(void);
+void ShellDestroyProcessEnvironment(LPWCH environment);
 
 /* Shell Function & POSIX Loop Architecture */
 typedef struct ShellFunction {
@@ -548,6 +861,7 @@ void RenderShellPrompt(void);
 void AddHistoryEntry(const wchar_t *cmd);
 void LoadHistoryFile(void);
 void SaveHistoryFile(void);
+void HistoryCleanup(void);
 int Builtin_History(wchar_t *args);
 
 
@@ -562,9 +876,46 @@ int SpawnExternalProcess(wchar_t *cmdLine);
 int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground);
 int DispatchCommandInternal(wchar_t *cmdLine);
 int DispatchCommandInternalEx(wchar_t *cmdLine, bool inBackground);
+int DispatchCommandArgv(const CmdcPosixArgv *argv, const wchar_t *rawCommand,
+                        bool inBackground);
 int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground);
 int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground);
 int ExecuteCommand(wchar_t *cmdLine);
+
+
+/* --- cmdc_worker.h --- */
+
+
+
+typedef struct CmdcWorkerLease CmdcWorkerLease;
+
+int CmdcWorkerMain(void);
+CmdcWorkerLease *CmdcWorkerAcquire(void);
+bool CmdcWorkerSubmit(CmdcWorkerLease *lease, const wchar_t *command,
+                      HANDLE input, HANDLE output, HANDLE error);
+bool CmdcWorkerSubmitWithEnvironment(CmdcWorkerLease *lease,
+                                     const wchar_t *command,
+                                     HANDLE input, HANDLE output, HANDLE error,
+                                     const wchar_t *environment);
+bool CmdcWorkerWait(CmdcWorkerLease *lease, int *exitCode);
+void CmdcWorkerShutdown(void);
+void CmdcWorkerTestStats(size_t *active, size_t *spawned, size_t *reused,
+                         size_t *deaths);
+bool CmdcWorkerTestKillOneIdle(void);
+
+
+/* --- cmdc_terminal.h --- */
+
+
+
+bool CmdcTerminalCreateProcess(wchar_t *commandLine,
+                                HANDLE input, HANDLE output, HANDLE error,
+                                bool foreground,
+                                const wchar_t *environment,
+                                PROCESS_INFORMATION *process);
+void CmdcTerminalForeground(DWORD pid);
+void CmdcTerminalBackground(DWORD pid);
+void CmdcTerminalShutdown(void);
 
 
 /* --- cmdc_selftest.h --- */
@@ -578,6 +929,1910 @@ int RunRegressionSelfTests(void);
 /* MODULE IMPLEMENTATIONS                                                    */
 /* ========================================================================= */
 
+/* --- cmdc_signal_mailbox.c --- */
+
+
+
+static bool CmdcSignalMailboxIsValidSignal(unsigned int signal) {
+    return signal != 0 &&
+           signal < CMDC_SIGNAL_MAILBOX_CAPACITY &&
+           signal < sizeof(uint64_t) * 8;
+}
+
+CmdcSignalMailbox *CmdcSignalMailboxCreate(void) {
+    CmdcSignalMailbox *mailbox = (CmdcSignalMailbox *)calloc(1, sizeof(*mailbox));
+    if (!mailbox) return NULL;
+    mailbox->wakeEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!mailbox->wakeEvent) {
+        free(mailbox);
+        return NULL;
+    }
+    InitializeSRWLock(&mailbox->lock);
+    return mailbox;
+}
+
+void CmdcSignalMailboxDestroy(CmdcSignalMailbox *mailbox) {
+    if (!mailbox) return;
+    if (mailbox->wakeEvent) CloseHandle(mailbox->wakeEvent);
+    mailbox->wakeEvent = NULL;
+    free(mailbox);
+}
+
+bool CmdcSignalMailboxPost(CmdcSignalMailbox *mailbox, unsigned int signal,
+                           CmdcSignalDelivery delivery) {
+    if (!mailbox || !mailbox->wakeEvent ||
+        !CmdcSignalMailboxIsValidSignal(signal)) {
+        return false;
+    }
+
+    AcquireSRWLockExclusive(&mailbox->lock);
+    bool posted = false;
+    if (delivery == CMDC_SIGNAL_QUEUE) {
+        if (mailbox->queueCount < CMDC_SIGNAL_MAILBOX_CAPACITY) {
+            size_t tail = (mailbox->queueHead + mailbox->queueCount) %
+                          CMDC_SIGNAL_MAILBOX_CAPACITY;
+            mailbox->queued[tail] = signal;
+            mailbox->queueCount++;
+            posted = true;
+        }
+    } else {
+        uint64_t bit = UINT64_C(1) << signal;
+        if ((mailbox->pending & bit) == 0) {
+            mailbox->pending |= bit;
+            posted = true;
+        }
+    }
+    if (posted) SetEvent(mailbox->wakeEvent);
+    ReleaseSRWLockExclusive(&mailbox->lock);
+    return posted;
+}
+
+bool CmdcSignalMailboxTryReceive(CmdcSignalMailbox *mailbox,
+                                 unsigned int *signal) {
+    if (!mailbox || !mailbox->wakeEvent || !signal) return false;
+
+    AcquireSRWLockExclusive(&mailbox->lock);
+    bool received = false;
+    if (mailbox->queueCount != 0) {
+        *signal = mailbox->queued[mailbox->queueHead];
+        mailbox->queueHead = (mailbox->queueHead + 1) %
+                             CMDC_SIGNAL_MAILBOX_CAPACITY;
+        mailbox->queueCount--;
+        received = true;
+    } else if (mailbox->pending != 0) {
+        for (unsigned int index = 1;
+             index < CMDC_SIGNAL_MAILBOX_CAPACITY; index++) {
+            uint64_t bit = UINT64_C(1) << index;
+            if (mailbox->pending & bit) {
+                *signal = index;
+                mailbox->pending &= ~bit;
+                received = true;
+                break;
+            }
+        }
+    }
+    if (!received || (mailbox->queueCount == 0 && mailbox->pending == 0)) {
+        ResetEvent(mailbox->wakeEvent);
+    }
+    ReleaseSRWLockExclusive(&mailbox->lock);
+    return received;
+}
+
+void CmdcSignalMailboxDiscard(CmdcSignalMailbox *mailbox,
+                              unsigned int signal) {
+    if (!mailbox || !CmdcSignalMailboxIsValidSignal(signal)) return;
+    AcquireSRWLockExclusive(&mailbox->lock);
+    mailbox->pending &= ~(UINT64_C(1) << signal);
+    if (mailbox->queueCount != 0) {
+        size_t retained = 0;
+        for (size_t index = 0; index < mailbox->queueCount; index++) {
+            size_t source = (mailbox->queueHead + index) %
+                            CMDC_SIGNAL_MAILBOX_CAPACITY;
+            if (mailbox->queued[source] == signal) continue;
+            size_t target = (mailbox->queueHead + retained) %
+                            CMDC_SIGNAL_MAILBOX_CAPACITY;
+            mailbox->queued[target] = mailbox->queued[source];
+            retained++;
+        }
+        mailbox->queueCount = retained;
+    }
+    if (mailbox->queueCount == 0 && mailbox->pending == 0 &&
+        mailbox->wakeEvent) {
+        ResetEvent(mailbox->wakeEvent);
+    }
+    ReleaseSRWLockExclusive(&mailbox->lock);
+}
+
+void CmdcSignalMailboxClear(CmdcSignalMailbox *mailbox) {
+    if (!mailbox) return;
+    AcquireSRWLockExclusive(&mailbox->lock);
+    mailbox->pending = 0;
+    mailbox->queueHead = 0;
+    mailbox->queueCount = 0;
+    if (mailbox->wakeEvent) ResetEvent(mailbox->wakeEvent);
+    ReleaseSRWLockExclusive(&mailbox->lock);
+}
+
+size_t CmdcSignalMailboxCount(const CmdcSignalMailbox *mailbox) {
+    if (!mailbox) return 0;
+    CmdcSignalMailbox *mutableMailbox = (CmdcSignalMailbox *)mailbox;
+    AcquireSRWLockShared(&mutableMailbox->lock);
+    size_t count = mailbox->queueCount;
+    uint64_t pending = mailbox->pending;
+    while (pending) {
+        pending &= pending - 1;
+        count++;
+    }
+    ReleaseSRWLockShared(&mutableMailbox->lock);
+    return count;
+}
+
+HANDLE CmdcSignalMailboxEvent(CmdcSignalMailbox *mailbox) {
+    return mailbox ? mailbox->wakeEvent : NULL;
+}
+
+int CmdcSignalExitStatus(unsigned int signal) {
+    return CMDC_SIGNAL_STATUS_BASE + (int)signal;
+}
+
+CmdcSignalWaitResult CmdcSignalMailboxWait(
+    CmdcSignalMailbox *mailbox, HANDLE completionEvent,
+    const volatile BOOL *interruptFlag, DWORD timeoutMilliseconds,
+    unsigned int *signal) {
+    if (!completionEvent && (!mailbox || !mailbox->wakeEvent)) {
+        return CMDC_SIGNAL_WAIT_ERROR;
+    }
+
+    if (signal) *signal = 0;
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (interruptFlag && *interruptFlag) {
+            return CMDC_SIGNAL_WAIT_INTERRUPTED;
+        }
+
+        unsigned int pendingSignal = 0;
+        if (CmdcSignalMailboxTryReceive(mailbox, &pendingSignal)) {
+            if (signal) *signal = pendingSignal;
+            return CMDC_SIGNAL_WAIT_SIGNAL;
+        }
+        if (completionEvent &&
+            WaitForSingleObject(completionEvent, 0) == WAIT_OBJECT_0) {
+            return CMDC_SIGNAL_WAIT_COMPLETE;
+        }
+
+        DWORD slice = timeoutMilliseconds;
+        if (slice != INFINITE) {
+            ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= timeoutMilliseconds) {
+                return CMDC_SIGNAL_WAIT_TIMEOUT;
+            }
+            slice = timeoutMilliseconds - (DWORD)elapsed;
+        }
+        if (interruptFlag) {
+            DWORD interruptSlice = 25;
+            if (slice == INFINITE || slice > interruptSlice) {
+                slice = interruptSlice;
+            }
+        }
+
+        HANDLE handles[2] = {completionEvent, NULL};
+        DWORD handleCount = 0;
+        if (completionEvent) handleCount++;
+        if (mailbox && mailbox->wakeEvent) {
+            handles[handleCount++] = mailbox->wakeEvent;
+        }
+        DWORD wait = WaitForMultipleObjects(handleCount, handles, FALSE, slice);
+        if (wait == WAIT_OBJECT_0 && completionEvent) {
+            return CMDC_SIGNAL_WAIT_COMPLETE;
+        }
+        if (wait == WAIT_TIMEOUT) {
+            if (interruptFlag && *interruptFlag) {
+                return CMDC_SIGNAL_WAIT_INTERRUPTED;
+            }
+            if (timeoutMilliseconds == INFINITE) continue;
+            if (GetTickCount64() - start >= timeoutMilliseconds) {
+                return CMDC_SIGNAL_WAIT_TIMEOUT;
+            }
+            continue;
+        }
+        if (wait == WAIT_OBJECT_0 + handleCount - 1) {
+            continue;
+        }
+        if (wait == WAIT_FAILED) return CMDC_SIGNAL_WAIT_ERROR;
+    }
+}
+
+/* --- cmdc_posix_portable.c --- */
+
+
+
+#define CMDC_POSIX_WORD_CAPACITY 8192
+
+bool CmdcPosixReadToken(wchar_t **cursor, wchar_t *output, size_t outputSize,
+                        bool stripQuotes) {
+    if (!cursor || !*cursor || !**cursor || !output || outputSize == 0) return false;
+
+    wchar_t *p = *cursor;
+    while (*p == L' ' || *p == L'\t') p++;
+    if (!*p) {
+        *cursor = p;
+        return false;
+    }
+
+    size_t outputIndex = 0;
+    wchar_t quote = L'\0';
+    while (*p && (quote != L'\0' || (*p != L' ' && *p != L'\t'))) {
+        if (*p == L'\\' && quote != L'\'' && p[1] != L'\0') {
+            wchar_t *slash = p;
+            while (*p == L'\\') p++;
+            size_t slashCount = (size_t)(p - slash);
+            bool special = (iswspace(*p) ||
+                            wcschr(L"'\"$`;&|()<>?*[]{}#~\\", *p) != NULL);
+            if (special) {
+                size_t emitted = slashCount / 2;
+                bool literal = (slashCount % 2) != 0;
+                while (emitted-- && outputIndex < outputSize - 1) {
+                    output[outputIndex++] = L'\\';
+                }
+                if (!stripQuotes && literal && outputIndex < outputSize - 1) {
+                    output[outputIndex++] = L'\\';
+                }
+                if (literal && outputIndex < outputSize - 1) {
+                    output[outputIndex++] = *p;
+                }
+                if (!literal && outputIndex < outputSize - 1 &&
+                    (*p == L'\"' || *p == L'\'')) {
+                    if (quote == L'\0') quote = *p;
+                    else if (quote == *p) quote = L'\0';
+                    if (!stripQuotes) output[outputIndex++] = *p;
+                }
+                if (*p) p++;
+                continue;
+            }
+            p = slash;
+        }
+        if (*p == L'\"' || *p == L'\'') {
+            if (quote == L'\0') {
+                quote = *p;
+            } else if (quote == *p) {
+                quote = L'\0';
+            } else if (outputIndex < outputSize - 1) {
+                output[outputIndex++] = *p;
+                p++;
+                continue;
+            }
+            if (!stripQuotes && outputIndex < outputSize - 1) {
+                output[outputIndex++] = *p;
+            }
+            p++;
+            continue;
+        }
+        if (outputIndex < outputSize - 1) output[outputIndex++] = *p;
+        p++;
+    }
+
+    output[outputIndex] = L'\0';
+    while (*p == L' ' || *p == L'\t') p++;
+    *cursor = p;
+    return true;
+}
+
+bool CmdcPosixMatchWildcard(const wchar_t *pattern, const wchar_t *text) {
+    if (!pattern || !text) return false;
+
+    const wchar_t *starPattern = NULL;
+    const wchar_t *starText = NULL;
+    while (*text) {
+        if (*pattern == L'*') {
+            starPattern = ++pattern;
+            starText = text;
+        } else if (*pattern == L'[') {
+            const wchar_t *p = pattern + 1;
+            bool negate = (*p == L'!' || *p == L'^');
+            if (negate) p++;
+
+            bool matched = false;
+            const wchar_t *start = p;
+            while (*p && *p != L']') {
+                wchar_t low = *p++;
+                if (p[0] == L'-' && p[1] && p[1] != L']') {
+                    wchar_t high = p[1];
+                    p += 2;
+                    if (*text >= low && *text <= high) {
+                        matched = true;
+                    }
+                } else if (*text == low) {
+                    matched = true;
+                }
+            }
+            if (p == start || *p != L']' || (negate ? matched : !matched)) {
+                if (starPattern) {
+                    pattern = starPattern;
+                    text = ++starText;
+                    continue;
+                }
+                return false;
+            }
+            pattern = p + 1;
+            text++;
+        } else if (*pattern == L'?' || *pattern == *text) {
+            pattern++;
+            text++;
+        } else if (starPattern) {
+            pattern = starPattern;
+            text = ++starText;
+        } else {
+            return false;
+        }
+    }
+    while (*pattern == L'*') pattern++;
+    return *pattern == L'\0';
+}
+
+static bool CmdcPosixAppend(wchar_t *output, size_t outputSize, size_t *position,
+                            const wchar_t *word, size_t wordLength) {
+    if (!output || !position || !word || *position + wordLength >= outputSize) {
+        return false;
+    }
+    memcpy(output + *position, word, wordLength * sizeof(wchar_t));
+    *position += wordLength;
+    output[*position] = L'\0';
+    return true;
+}
+
+typedef struct CmdcPosixOutput {
+    wchar_t *data;
+    size_t capacity;
+    size_t position;
+} CmdcPosixOutput;
+
+static bool CmdcPosixEmitQuoted(void *context, const wchar_t *word) {
+    CmdcPosixOutput *output = (CmdcPosixOutput *)context;
+    if (output->position != 0) {
+        if (output->position + 1 >= output->capacity) return false;
+        output->data[output->position++] = L' ';
+    }
+
+    size_t length = wcslen(word);
+    bool needsQuotes = (length == 0);
+    for (size_t i = 0; i < length; i++) {
+        if (iswspace(word[i]) ||
+            wcschr(L"'\"\\$`;&|()<>?*[]{}#~", word[i]) != NULL) {
+            needsQuotes = true;
+            break;
+        }
+    }
+    if (!needsQuotes) {
+        return CmdcPosixAppend(output->data, output->capacity,
+                               &output->position, word, length);
+    }
+
+    if (output->position + 1 >= output->capacity) return false;
+    output->data[output->position++] = L'\"';
+    size_t slashes = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (word[i] == L'\\') {
+            slashes++;
+            continue;
+        }
+        if (word[i] == L'\"') {
+            for (size_t n = 0; n < slashes * 2 + 1; n++) {
+                if (output->position + 1 >= output->capacity) return false;
+                output->data[output->position++] = L'\\';
+            }
+        } else {
+            if (output->position + slashes >= output->capacity) return false;
+            for (size_t n = 0; n < slashes; n++) {
+                output->data[output->position++] = L'\\';
+            }
+        }
+        if (output->position + 1 >= output->capacity) return false;
+        output->data[output->position++] = word[i];
+        slashes = 0;
+    }
+    if (output->position + slashes * 2 + 2 >= output->capacity) return false;
+    for (size_t n = 0; n < slashes * 2; n++) {
+        output->data[output->position++] = L'\\';
+    }
+    output->data[output->position++] = L'\"';
+    output->data[output->position] = L'\0';
+    return true;
+}
+
+static bool CmdcPosixEmitOperator(CmdcPosixOutput *output,
+                                  const wchar_t *operatorText,
+                                  size_t operatorLength) {
+    if (output->position != 0) {
+        if (output->position + 1 >= output->capacity) return false;
+        output->data[output->position++] = L' ';
+    }
+    if (!CmdcPosixAppend(output->data, output->capacity, &output->position,
+                         operatorText, operatorLength)) {
+        return false;
+    }
+    return true;
+}
+
+bool CmdcPosixExpandWords(const wchar_t *source, wchar_t *output,
+                          size_t outputSize, const wchar_t *ifs,
+                          CmdcPosixGlob glob, void *globContext) {
+    if (!source || !output || outputSize == 0) return false;
+    output[0] = L'\0';
+
+    wchar_t token[CMDC_POSIX_WORD_CAPACITY] = {0};
+    bool tokenWildcard[CMDC_POSIX_WORD_CAPACITY] = {0};
+    size_t tokenLength = 0;
+    bool tokenStarted = false;
+    bool tokenSuppressed = false;
+    bool assignmentWord = false;
+    wchar_t quote = L'\0';
+    CmdcPosixOutput result = {output, outputSize, 0};
+    const wchar_t *separators = ifs ? ifs : L" \t\n";
+
+    for (const wchar_t *p = source;; p++) {
+        bool atEnd = (*p == L'\0');
+        bool quoted = false;
+        bool operator = (!atEnd && quote == L'\0' &&
+                         wcschr(L";&|<>", *p) != NULL);
+        bool boundary = (!atEnd && quote == L'\0' &&
+                         (iswspace(*p) ||
+                          operator ||
+                          (!assignmentWord && wcschr(separators, *p) != NULL)));
+
+        if (!atEnd && *p == L'\xFDD0') {
+            tokenStarted = true;
+            tokenSuppressed = true;
+            continue;
+        }
+
+        if (!atEnd && *p == L'\\' && quote != L'\'' && p[1] != L'\0' &&
+            (iswspace(p[1]) ||
+             wcschr(L"'\"$`;&|()<>?*[]{}#~", p[1]) != NULL)) {
+            p++;
+            tokenStarted = true;
+            quoted = true;
+            if (tokenLength >= CMDC_POSIX_WORD_CAPACITY - 1) return false;
+            token[tokenLength++] = *p;
+            tokenWildcard[tokenLength - 1] = true;
+            continue;
+        }
+        if (!atEnd && (*p == L'\'' || *p == L'\"')) {
+            if (quote == L'\0') {
+                quote = *p;
+                tokenStarted = true;
+                continue;
+            }
+            if (quote == *p) {
+                quote = L'\0';
+                continue;
+            }
+            quoted = true;
+        }
+
+        if (atEnd || boundary) {
+            if (tokenStarted && !(tokenSuppressed && tokenLength == 0)) {
+                token[tokenLength] = L'\0';
+                bool expandable = false;
+                for (size_t i = 0; i < tokenLength; i++) {
+                    if (!tokenWildcard[i] &&
+                        (token[i] == L'*' || token[i] == L'?' ||
+                         token[i] == L'[')) {
+                        expandable = true;
+                        break;
+                    }
+                }
+
+                bool emitted = false;
+                if (expandable && glob) {
+                    int globResult = glob(globContext, token,
+                                          CmdcPosixEmitQuoted, &result);
+                    if (globResult < 0) return false;
+                    emitted = globResult > 0;
+                }
+                if (!emitted && !CmdcPosixEmitQuoted(&result, token)) {
+                    return false;
+                }
+
+                tokenLength = 0;
+            }
+            tokenLength = 0;
+            tokenStarted = false;
+            tokenSuppressed = false;
+            assignmentWord = false;
+            memset(tokenWildcard, 0, sizeof(tokenWildcard));
+            if (operator) {
+                size_t operatorLength = 1;
+                if ((*p == L'&' && p[1] == L'&') ||
+                    (*p == L'|' && p[1] == L'|') ||
+                    (*p == L'>' && p[1] == L'>') ||
+                    (*p == L'<' && p[1] == L'<')) {
+                    operatorLength = 2;
+                }
+                if (!CmdcPosixEmitOperator(&result, p, operatorLength)) {
+                    return false;
+                }
+                if (operatorLength == 2) p++;
+            }
+            if (atEnd) break;
+            continue;
+        }
+
+        if (tokenLength >= CMDC_POSIX_WORD_CAPACITY - 1) return false;
+        tokenStarted = true;
+        token[tokenLength++] = *p;
+        tokenWildcard[tokenLength - 1] = (quote != L'\0' || quoted);
+        if (*p == L'=' && quote == L'\0' && !assignmentWord) {
+            bool validName = tokenLength > 1 &&
+                             (iswalpha(token[0]) || token[0] == L'_');
+            for (size_t i = 1; validName && i + 1 < tokenLength; i++) {
+                if (!iswalnum(token[i]) && token[i] != L'_') {
+                    validName = false;
+                }
+            }
+            assignmentWord = validName;
+        }
+    }
+    return quote == L'\0';
+}
+
+/* --- cmdc_posix_runtime.c --- */
+
+
+
+#ifdef _WIN32
+#else
+#define _O_RDONLY 0
+#endif
+
+typedef struct CmdcPosixVariable {
+    wchar_t *name;
+    wchar_t *value;
+    bool exported;
+    bool removed;
+} CmdcPosixVariable;
+
+typedef struct CmdcPosixVariableStore {
+    CmdcPosixVariable *items;
+    size_t count;
+    size_t capacity;
+    size_t references;
+} CmdcPosixVariableStore;
+
+struct CmdcPosixVariables {
+    CmdcPosixVariableStore *store;
+};
+
+struct CmdcPosixArgv {
+    wchar_t **items;
+    size_t count;
+    size_t capacity;
+};
+
+struct CmdcPosixContextSnapshot {
+    CmdcPosixVariables *variables;
+    CmdcPosixArgv *arguments;
+    wchar_t *cwd;
+    wchar_t *traps[CMDC_POSIX_TRAP_COUNT];
+    bool isPosix;
+    bool errexit;
+    bool xtrace;
+    bool nounset;
+    bool pipefail;
+    int lastStatus;
+};
+
+typedef struct CmdcPosixDescriptorEntry {
+    int pendingFd;
+    bool modified;
+    int savedCrtFd;
+    uintptr_t savedWin32Handle;
+} CmdcPosixDescriptorEntry;
+
+struct CmdcPosixDescriptors {
+    CmdcPosixDescriptorEntry entries[3];
+    bool applied;
+};
+
+static wchar_t *DuplicateWide(const wchar_t *value) {
+    if (!value) return NULL;
+    size_t length = wcslen(value);
+    if (length >= (size_t)-1 / sizeof(*value)) return NULL;
+    wchar_t *copy = (wchar_t *)malloc((length + 1) * sizeof(*copy));
+    if (!copy) return NULL;
+    for (size_t i = 0; i <= length; i++) copy[i] = value[i];
+    return copy;
+}
+
+static CmdcPosixVariable *FindVariable(CmdcPosixVariables *variables,
+                                       const wchar_t *name) {
+    if (!variables || !variables->store || !name) return NULL;
+    for (size_t i = 0; i < variables->store->count; i++) {
+        CmdcPosixVariable *item = &variables->store->items[i];
+        if (wcscmp(item->name, name) == 0) return item;
+    }
+    return NULL;
+}
+
+static const CmdcPosixVariable *FindVariableConst(
+    const CmdcPosixVariables *variables, const wchar_t *name) {
+    if (!variables || !variables->store || !name) return NULL;
+    for (size_t i = 0; i < variables->store->count; i++) {
+        const CmdcPosixVariable *item = &variables->store->items[i];
+        if (wcscmp(item->name, name) == 0) return item;
+    }
+    return NULL;
+}
+
+static void DestroyVariableStore(CmdcPosixVariableStore *store) {
+    if (!store || store->references-- != 1) return;
+    for (size_t i = 0; i < store->count; i++) {
+        free(store->items[i].name);
+        free(store->items[i].value);
+    }
+    free(store->items);
+    free(store);
+}
+
+static bool GrowVariableStore(CmdcPosixVariableStore *store, size_t needed) {
+    if (needed <= store->capacity) return true;
+    size_t capacity = store->capacity ? store->capacity : 8;
+    while (capacity < needed) {
+        if (capacity > (size_t)-1 / 2) return false;
+        capacity *= 2;
+    }
+    if (capacity > (size_t)-1 / sizeof(*store->items)) return false;
+    CmdcPosixVariable *items =
+        (CmdcPosixVariable *)realloc(store->items,
+                                     capacity * sizeof(*store->items));
+    if (!items) return false;
+    store->items = items;
+    store->capacity = capacity;
+    return true;
+}
+
+static bool DetachVariables(CmdcPosixVariables *variables) {
+    if (!variables || !variables->store) return false;
+    CmdcPosixVariableStore *oldStore = variables->store;
+    if (oldStore->references == 1) return true;
+
+    CmdcPosixVariableStore *copy =
+        (CmdcPosixVariableStore *)calloc(1, sizeof(*copy));
+    if (!copy) return false;
+    copy->references = 1;
+    if (oldStore->count) {
+        if (oldStore->count >
+            (size_t)-1 / sizeof(*copy->items)) {
+            DestroyVariableStore(copy);
+            return false;
+        }
+        copy->items = (CmdcPosixVariable *)calloc(
+            oldStore->count, sizeof(*copy->items));
+        if (!copy->items) {
+            DestroyVariableStore(copy);
+            return false;
+        }
+        copy->capacity = oldStore->count;
+    }
+    for (size_t i = 0; i < oldStore->count; i++) {
+        CmdcPosixVariable *target = &copy->items[copy->count];
+        const CmdcPosixVariable *source = &oldStore->items[i];
+        target->name = DuplicateWide(source->name);
+        target->value = DuplicateWide(source->value);
+        if (!target->name || (source->value && !target->value)) {
+            free(target->name);
+            free(target->value);
+            DestroyVariableStore(copy);
+            return false;
+        }
+        target->exported = source->exported;
+        target->removed = source->removed;
+        copy->count++;
+    }
+    variables->store = copy;
+    DestroyVariableStore(oldStore);
+    return true;
+}
+
+CmdcPosixVariables *CmdcPosixVariablesCreate(void) {
+    CmdcPosixVariables *variables =
+        (CmdcPosixVariables *)calloc(1, sizeof(*variables));
+    if (!variables) return NULL;
+    variables->store =
+        (CmdcPosixVariableStore *)calloc(1, sizeof(*variables->store));
+    if (!variables->store) {
+        free(variables);
+        return NULL;
+    }
+    variables->store->references = 1;
+    return variables;
+}
+
+void CmdcPosixVariablesDestroy(CmdcPosixVariables *variables) {
+    if (!variables) return;
+    DestroyVariableStore(variables->store);
+    free(variables);
+}
+
+CmdcPosixVariables *CmdcPosixVariablesClone(
+    const CmdcPosixVariables *variables) {
+    if (!variables) return NULL;
+    CmdcPosixVariables *copy =
+        (CmdcPosixVariables *)calloc(1, sizeof(*copy));
+    if (!copy) return NULL;
+    copy->store = variables->store;
+    copy->store->references++;
+    return copy;
+}
+
+bool CmdcPosixVariablesSet(CmdcPosixVariables *variables,
+                           const wchar_t *name,
+                           const wchar_t *value,
+                           bool forceExport) {
+    if (!variables || !name || !*name || wcschr(name, L'=')) {
+        return false;
+    }
+
+    if (!DetachVariables(variables)) return false;
+    CmdcPosixVariable *item = FindVariable(variables, name);
+    wchar_t *newValue = DuplicateWide(value ? value : L"");
+    if (!newValue) return false;
+    if (!item) {
+        if (!GrowVariableStore(variables->store,
+                                variables->store->count + 1)) {
+            free(newValue);
+            return false;
+        }
+        item = &variables->store->items[variables->store->count++];
+        memset(item, 0, sizeof(*item));
+        item->name = DuplicateWide(name);
+        if (!item->name) {
+            variables->store->count--;
+            free(newValue);
+            return false;
+        }
+    }
+    free(item->value);
+    item->value = newValue;
+    item->removed = false;
+    if (forceExport) item->exported = true;
+    return true;
+}
+
+const wchar_t *CmdcPosixVariablesGet(const CmdcPosixVariables *variables,
+                                     const wchar_t *name) {
+    const CmdcPosixVariable *item = FindVariableConst(variables, name);
+    return item && !item->removed ? item->value : NULL;
+}
+
+bool CmdcPosixVariablesExists(const CmdcPosixVariables *variables,
+                              const wchar_t *name) {
+    const CmdcPosixVariable *item = FindVariableConst(variables, name);
+    return item && !item->removed;
+}
+
+bool CmdcPosixVariablesIsTracked(const CmdcPosixVariables *variables,
+                                 const wchar_t *name) {
+    return FindVariableConst(variables, name) != NULL;
+}
+
+bool CmdcPosixVariablesIsExported(const CmdcPosixVariables *variables,
+                                  const wchar_t *name) {
+    const CmdcPosixVariable *item = FindVariableConst(variables, name);
+    return item && !item->removed ? item->exported : false;
+}
+
+void CmdcPosixVariablesExport(CmdcPosixVariables *variables,
+                              const wchar_t *name) {
+    if (!variables || !DetachVariables(variables)) return;
+    CmdcPosixVariable *item = FindVariable(variables, name);
+    if (item && !item->removed) item->exported = true;
+}
+
+void CmdcPosixVariablesUnsetWithExport(CmdcPosixVariables *variables,
+                                       const wchar_t *name,
+                                       bool exported) {
+    if (!variables || !name || !*name || !DetachVariables(variables)) return;
+    CmdcPosixVariable *item = FindVariable(variables, name);
+    if (!item) {
+        if (!GrowVariableStore(variables->store,
+                                variables->store->count + 1)) {
+            return;
+        }
+        item = &variables->store->items[variables->store->count++];
+        memset(item, 0, sizeof(*item));
+        item->name = DuplicateWide(name);
+        if (!item->name) {
+            variables->store->count--;
+            return;
+        }
+    }
+    free(item->value);
+    item->value = NULL;
+    item->exported = exported;
+    item->removed = true;
+}
+
+void CmdcPosixVariablesUnset(CmdcPosixVariables *variables,
+                             const wchar_t *name) {
+    CmdcPosixVariablesUnsetWithExport(variables, name, true);
+}
+
+bool CmdcPosixVariablesVisit(const CmdcPosixVariables *variables,
+                             CmdcPosixVariableVisit visit,
+                             void *context) {
+    if (!variables || !visit) return false;
+    for (size_t i = 0; i < variables->store->count; i++) {
+        const CmdcPosixVariable *item = &variables->store->items[i];
+        if (!item->removed &&
+            !visit(item->name, item->value, item->exported, context)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CmdcPosixVariablesVisitOverrides(const CmdcPosixVariables *variables,
+                                      CmdcPosixVariableVisit visit,
+                                      void *context) {
+    if (!variables || !visit) return false;
+    for (size_t i = 0; i < variables->store->count; i++) {
+        const CmdcPosixVariable *item = &variables->store->items[i];
+        if ((item->exported || item->removed) &&
+            !visit(item->name, item->removed ? NULL : item->value,
+                   true, context)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t CmdcPosixVariablesSharedCount(const CmdcPosixVariables *variables) {
+    return variables && variables->store
+        ? variables->store->references
+        : 0;
+}
+
+CmdcPosixArgv *CmdcPosixArgvCreate(void) {
+    return (CmdcPosixArgv *)calloc(1, sizeof(CmdcPosixArgv));
+}
+
+void CmdcPosixArgvClear(CmdcPosixArgv *argv) {
+    if (!argv) return;
+    for (size_t i = 0; i < argv->count; i++) free(argv->items[i]);
+    argv->count = 0;
+    if (argv->items) argv->items[0] = NULL;
+}
+
+void CmdcPosixArgvDestroy(CmdcPosixArgv *argv) {
+    if (!argv) return;
+    CmdcPosixArgvClear(argv);
+    free(argv->items);
+    free(argv);
+}
+
+static bool GrowArgv(CmdcPosixArgv *argv, size_t needed) {
+    if (needed <= argv->capacity) return true;
+    size_t capacity = argv->capacity ? argv->capacity : 4;
+    while (capacity < needed) {
+        if (capacity > (size_t)-1 / 2) return false;
+        capacity *= 2;
+    }
+    if (capacity > (size_t)-1 / sizeof(*argv->items)) return false;
+    wchar_t **items = (wchar_t **)realloc(
+        argv->items, capacity * sizeof(*argv->items));
+    if (!items) return false;
+    argv->items = items;
+    argv->capacity = capacity;
+    return true;
+}
+
+bool CmdcPosixArgvPush(CmdcPosixArgv *argv, const wchar_t *value) {
+    if (!argv || !value || argv->count == (size_t)-1 ||
+        !GrowArgv(argv, argv->count + 2)) {
+        return false;
+    }
+    wchar_t *copy = DuplicateWide(value);
+    if (!copy) return false;
+    argv->items[argv->count++] = copy;
+    argv->items[argv->count] = NULL;
+    return true;
+}
+
+bool CmdcPosixArgvSet(CmdcPosixArgv *argv, size_t index,
+                      const wchar_t *value) {
+    if (!argv || !value || index >= argv->count) return false;
+    wchar_t *copy = DuplicateWide(value);
+    if (!copy) return false;
+    free(argv->items[index]);
+    argv->items[index] = copy;
+    return true;
+}
+
+size_t CmdcPosixArgvCount(const CmdcPosixArgv *argv) {
+    return argv ? argv->count : 0;
+}
+
+size_t CmdcPosixArgvPositionalCount(const CmdcPosixArgv *argv) {
+    return argv && argv->count ? argv->count - 1 : 0;
+}
+
+const wchar_t *CmdcPosixArgvGet(const CmdcPosixArgv *argv, size_t index) {
+    return argv && index < argv->count ? argv->items[index] : NULL;
+}
+
+const wchar_t *const *CmdcPosixArgvData(const CmdcPosixArgv *argv) {
+    static const wchar_t *const empty[] = {NULL};
+    return argv && argv->items ? (const wchar_t *const *)argv->items : empty;
+}
+
+CmdcPosixArgv *CmdcPosixArgvClone(const CmdcPosixArgv *argv) {
+    if (!argv) return NULL;
+    CmdcPosixArgv *copy = CmdcPosixArgvCreate();
+    if (!copy) return NULL;
+    for (size_t i = 0; i < argv->count; i++) {
+        if (!CmdcPosixArgvPush(copy, argv->items[i])) {
+            CmdcPosixArgvDestroy(copy);
+            return NULL;
+        }
+    }
+    return copy;
+}
+
+bool CmdcPosixArgvShiftPositional(CmdcPosixArgv *argv, size_t count) {
+    if (!argv || argv->count == 0 ||
+        count > argv->count - 1) {
+        return false;
+    }
+    if (count == 0) return true;
+    for (size_t i = 1; i <= count; i++) free(argv->items[i]);
+    for (size_t i = 1; i + count < argv->count; i++) {
+        argv->items[i] = argv->items[i + count];
+    }
+    argv->count -= count;
+    argv->items[argv->count] = NULL;
+    return true;
+}
+
+bool CmdcPosixArgvJoin(const CmdcPosixArgv *argv, size_t first,
+                       const wchar_t *separator, wchar_t *output,
+                       size_t outputSize) {
+    if (!argv || !separator || !output || outputSize == 0 ||
+        first > argv->count) {
+        return false;
+    }
+    size_t position = 0;
+    output[0] = L'\0';
+    for (size_t i = first; i < argv->count; i++) {
+        const wchar_t *parts[2] = {
+            i == first ? L"" : separator,
+            argv->items[i]
+        };
+        for (size_t part = 0; part < 2; part++) {
+            size_t length = wcslen(parts[part]);
+            if (length >= outputSize - position) {
+                output[0] = L'\0';
+                return false;
+            }
+            for (size_t j = 0; j < length; j++) {
+                output[position++] = parts[part][j];
+            }
+        }
+    }
+    output[position] = L'\0';
+    return true;
+}
+
+bool CmdcPosixArgvToCommandLine(const CmdcPosixArgv *argv,
+                                wchar_t *output, size_t outputSize) {
+    if (!argv || !output || outputSize == 0) return false;
+    size_t position = 0;
+    output[0] = L'\0';
+    for (size_t i = 0; i < argv->count; i++) {
+        if (i != 0) {
+            if (position + 1 >= outputSize) return false;
+            output[position++] = L' ';
+        }
+        const wchar_t *word = argv->items[i];
+        bool quoted = !*word || wcspbrk(word, L" \t\r\n\"\\") != NULL;
+        if (quoted && position + 1 >= outputSize) return false;
+        if (quoted) output[position++] = L'\"';
+        for (const wchar_t *p = word; *p;) {
+            if (*p == L'\\') {
+                size_t slashes = 0;
+                while (p[slashes] == L'\\') slashes++;
+                size_t emitted = (p[slashes] == L'\"' ||
+                                  (p[slashes] == L'\0' && quoted))
+                                     ? slashes * 2
+                                     : slashes;
+                if (p[slashes] == L'\"') emitted++;
+                if (position + emitted >= outputSize) return false;
+                for (size_t n = 0; n < emitted; n++) {
+                    output[position++] = L'\\';
+                }
+                p += slashes;
+                continue;
+            }
+            if (position + 1 >= outputSize) return false;
+            output[position++] = *p++;
+        }
+        if (quoted) {
+            if (position + 1 >= outputSize) return false;
+            output[position++] = L'\"';
+        }
+    }
+    output[position] = L'\0';
+    return true;
+}
+
+CmdcPosixArgv *CmdcPosixArgvFromCommandLine(const wchar_t *commandLine) {
+    if (!commandLine) return NULL;
+    CmdcPosixArgv *argv = CmdcPosixArgvCreate();
+    if (!argv) return NULL;
+    size_t capacity = wcslen(commandLine) + 1;
+    wchar_t *token = (wchar_t *)malloc(capacity * sizeof(*token));
+    if (!token) {
+        CmdcPosixArgvDestroy(argv);
+        return NULL;
+    }
+
+    const wchar_t *p = commandLine;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') p++;
+        if (!*p) break;
+
+        size_t length = 0;
+        bool started = false;
+        wchar_t quote = L'\0';
+        while (*p && (quote != L'\0' ||
+                      (*p != L' ' && *p != L'\t' &&
+                       *p != L'\r' && *p != L'\n'))) {
+            if (*p == L'\\' && quote != L'\'') {
+                size_t slashes = 0;
+                while (p[slashes] == L'\\') slashes++;
+                const wchar_t next = p[slashes];
+                bool special = (next != L'\0' &&
+                                (iswspace(next) ||
+                                 wcschr(L"'\"$`;&|()<>?*[]{}#~\\", next)
+                                     != NULL));
+                if (special && next == L'\"') {
+                    for (size_t n = 0; n < slashes / 2; n++) {
+                        token[length++] = L'\\';
+                    }
+                    if ((slashes & 1) != 0) {
+                        token[length++] = L'\"';
+                        p += slashes + 1;
+                        started = true;
+                        continue;
+                    }
+                    p += slashes;
+                    started = true;
+                    continue;
+                } else if (special && next != L'\0') {
+                    token[length++] = next;
+                    p += slashes + 1;
+                    started = true;
+                    continue;
+                }
+                for (size_t n = 0; n < slashes; n++) {
+                    token[length++] = L'\\';
+                }
+                p += slashes;
+                started = true;
+                continue;
+            }
+            if (*p == L'\"' || *p == L'\'') {
+                if (quote == L'\0') {
+                    quote = *p++;
+                    started = true;
+                    continue;
+                }
+                if (quote == *p) {
+                    quote = L'\0';
+                    p++;
+                    started = true;
+                    continue;
+                }
+            }
+            token[length++] = *p++;
+            started = true;
+        }
+        token[length] = L'\0';
+        if (quote != L'\0' || !started || !CmdcPosixArgvPush(argv, token)) {
+            free(token);
+            CmdcPosixArgvDestroy(argv);
+            return NULL;
+        }
+    }
+
+    free(token);
+    return argv;
+}
+
+static int DescriptorFileNumber(const FILE *stream) {
+#ifdef _WIN32
+    return _fileno((FILE *)stream);
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+static FILE *DescriptorStream(int shellFd) {
+#ifdef _WIN32
+    if (shellFd == 0) return stdin;
+    if (shellFd == 1) return stdout;
+    if (shellFd == 2) return stderr;
+#else
+    (void)shellFd;
+#endif
+    return NULL;
+}
+
+static void CloseDescriptor(int *fd) {
+#ifdef _WIN32
+    if (*fd >= 0) {
+        _close(*fd);
+    }
+#endif
+    *fd = -1;
+}
+
+CmdcPosixDescriptors *CmdcPosixDescriptorsCreate(void) {
+    CmdcPosixDescriptors *descriptors =
+        (CmdcPosixDescriptors *)calloc(1, sizeof(*descriptors));
+    if (!descriptors) return NULL;
+    for (size_t i = 0; i < 3; i++) {
+        descriptors->entries[i].pendingFd = -1;
+        descriptors->entries[i].savedCrtFd = -1;
+#ifdef _WIN32
+        static const DWORD ids[3] = {
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+        };
+        descriptors->entries[i].savedWin32Handle =
+            (uintptr_t)GetStdHandle(ids[i]);
+#else
+        descriptors->entries[i].savedWin32Handle = 0;
+#endif
+    }
+    return descriptors;
+}
+
+void CmdcPosixDescriptorsDestroy(CmdcPosixDescriptors *descriptors) {
+    if (!descriptors) return;
+    (void)CmdcPosixDescriptorsRestore(descriptors);
+    for (size_t i = 0; i < 3; i++) {
+        CloseDescriptor(&descriptors->entries[i].pendingFd);
+        CloseDescriptor(&descriptors->entries[i].savedCrtFd);
+    }
+    free(descriptors);
+}
+
+bool CmdcPosixDescriptorsRedirectFile(CmdcPosixDescriptors *descriptors,
+                                      int shellFd,
+                                      const wchar_t *path,
+                                      bool append) {
+#ifndef _WIN32
+    (void)descriptors; (void)shellFd; (void)path; (void)append;
+    return false;
+#else
+    if (!descriptors || descriptors->applied || !path || shellFd < 0 ||
+        shellFd > 2) {
+        return false;
+    }
+    int fd = -1;
+    int flags = shellFd == 0
+                    ? (_O_RDONLY | _O_TEXT)
+                    : (_O_WRONLY | _O_CREAT | _O_TEXT |
+                       (append ? _O_APPEND : _O_TRUNC));
+    int result = shellFd == 0
+                     ? _wsopen_s(&fd, path, flags, _SH_DENYNO, 0)
+                     : _wsopen_s(&fd, path, flags, _SH_DENYNO,
+                                 _S_IREAD | _S_IWRITE);
+    if (result != 0 || fd < 0) return false;
+    CmdcPosixDescriptorEntry *entry = &descriptors->entries[shellFd];
+    CloseDescriptor(&entry->pendingFd);
+    entry->pendingFd = fd;
+    entry->modified = true;
+    return true;
+#endif
+}
+
+bool CmdcPosixDescriptorsDuplicate(CmdcPosixDescriptors *descriptors,
+                                   int destinationFd,
+                                   int sourceFd) {
+#ifndef _WIN32
+    (void)descriptors; (void)destinationFd; (void)sourceFd;
+    return false;
+#else
+    if (!descriptors || descriptors->applied ||
+        destinationFd < 0 || destinationFd > 2 ||
+        sourceFd < 0 || sourceFd > 2) {
+        return false;
+    }
+    CmdcPosixDescriptorEntry *source =
+        &descriptors->entries[sourceFd];
+    int sourceCrtFd = source->pendingFd >= 0
+                          ? source->pendingFd
+                          : DescriptorFileNumber(DescriptorStream(sourceFd));
+    int duplicate = _dup(sourceCrtFd);
+    if (duplicate < 0) return false;
+    CmdcPosixDescriptorEntry *destination =
+        &descriptors->entries[destinationFd];
+    CloseDescriptor(&destination->pendingFd);
+    destination->pendingFd = duplicate;
+    destination->modified = true;
+    return true;
+#endif
+}
+
+bool CmdcPosixDescriptorsAttachWin32(CmdcPosixDescriptors *descriptors,
+                                     int shellFd,
+                                     uintptr_t win32Handle) {
+#ifndef _WIN32
+    (void)descriptors; (void)shellFd; (void)win32Handle;
+    return false;
+#else
+    HANDLE source = (HANDLE)win32Handle;
+    if (!descriptors || descriptors->applied || shellFd < 0 || shellFd > 2 ||
+        !source || source == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    HANDLE duplicate = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(),
+                         &duplicate, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+        return false;
+    }
+    int flags = shellFd == 0 ? _O_RDONLY : _O_WRONLY;
+    int fd = _open_osfhandle((intptr_t)duplicate, flags);
+    if (fd < 0) {
+        CloseHandle(duplicate);
+        return false;
+    }
+    CmdcPosixDescriptorEntry *entry = &descriptors->entries[shellFd];
+    CloseDescriptor(&entry->pendingFd);
+    entry->pendingFd = fd;
+    entry->modified = true;
+    return true;
+#endif
+}
+
+int CmdcPosixDescriptorsCrtFd(const CmdcPosixDescriptors *descriptors,
+                              int shellFd) {
+    if (!descriptors || shellFd < 0 || shellFd > 2) return -1;
+    const CmdcPosixDescriptorEntry *entry = &descriptors->entries[shellFd];
+    return entry->pendingFd >= 0 ? entry->pendingFd
+                                 : DescriptorFileNumber(DescriptorStream(shellFd));
+}
+
+uintptr_t CmdcPosixDescriptorsWin32Handle(
+    const CmdcPosixDescriptors *descriptors, int shellFd) {
+#ifdef _WIN32
+    static const DWORD ids[3] = {
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    };
+    if (!descriptors || shellFd < 0 || shellFd > 2) return 0;
+    const CmdcPosixDescriptorEntry *entry =
+        &descriptors->entries[shellFd];
+    if (entry->pendingFd >= 0) {
+        intptr_t handle = _get_osfhandle(entry->pendingFd);
+        return handle >= 0 ? (uintptr_t)handle : 0;
+    }
+    return (uintptr_t)GetStdHandle(ids[shellFd]);
+#else
+    (void)descriptors; (void)shellFd;
+    return 0;
+#endif
+}
+
+bool CmdcPosixDescriptorsApply(CmdcPosixDescriptors *descriptors) {
+#ifndef _WIN32
+    (void)descriptors;
+    return false;
+#else
+    static const DWORD ids[3] = {
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    };
+    if (!descriptors || descriptors->applied) return false;
+    for (int fd = 0; fd < 3; fd++) {
+        CmdcPosixDescriptorEntry *entry = &descriptors->entries[fd];
+        entry->savedCrtFd = _dup(DescriptorFileNumber(DescriptorStream(fd)));
+        entry->savedWin32Handle = (uintptr_t)GetStdHandle(ids[fd]);
+    }
+
+    for (int fd = 0; fd < 3; fd++) {
+        CmdcPosixDescriptorEntry *entry = &descriptors->entries[fd];
+        if (!entry->modified) continue;
+        FILE *stream = DescriptorStream(fd);
+        fflush(stream);
+        if (entry->savedCrtFd < 0 ||
+            _dup2(entry->pendingFd, DescriptorFileNumber(stream)) != 0) {
+            descriptors->applied = true;
+            (void)CmdcPosixDescriptorsRestore(descriptors);
+            return false;
+        }
+        intptr_t handle = _get_osfhandle(DescriptorFileNumber(stream));
+        SetHandleInformation((HANDLE)handle, HANDLE_FLAG_INHERIT,
+                            HANDLE_FLAG_INHERIT);
+        SetStdHandle(ids[fd], (HANDLE)handle);
+        clearerr(stream);
+        CloseDescriptor(&entry->pendingFd);
+    }
+    descriptors->applied = true;
+    return true;
+#endif
+}
+
+bool CmdcPosixDescriptorsRestore(CmdcPosixDescriptors *descriptors) {
+#ifndef _WIN32
+    (void)descriptors;
+    return true;
+#else
+    static const DWORD ids[3] = {
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    };
+    if (!descriptors || !descriptors->applied) return true;
+    bool restored = true;
+    for (int fd = 2; fd >= 0; fd--) {
+        CmdcPosixDescriptorEntry *entry = &descriptors->entries[fd];
+        if (!entry->modified) continue;
+        FILE *stream = DescriptorStream(fd);
+        fflush(stream);
+        if (entry->savedCrtFd < 0 ||
+            _dup2(entry->savedCrtFd, DescriptorFileNumber(stream)) != 0) {
+            restored = false;
+            continue;
+        }
+        intptr_t handle = _get_osfhandle(DescriptorFileNumber(stream));
+        if (handle < 0) {
+            handle = (intptr_t)entry->savedWin32Handle;
+        }
+        SetStdHandle(ids[fd], (HANDLE)handle);
+        clearerr(stream);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        CloseDescriptor(&descriptors->entries[i].savedCrtFd);
+        descriptors->entries[i].modified = false;
+    }
+    descriptors->applied = false;
+    return restored;
+#endif
+}
+
+CmdcPosixContext *CmdcPosixContextCreate(const wchar_t *commandName) {
+    CmdcPosixContext *context =
+        (CmdcPosixContext *)calloc(1, sizeof(CmdcPosixContext));
+    if (!context) return NULL;
+    context->variables = CmdcPosixVariablesCreate();
+    context->arguments = CmdcPosixArgvCreate();
+    if (!context->variables || !context->arguments) {
+        CmdcPosixContextDestroy(context);
+        return NULL;
+    }
+    if (commandName && !CmdcPosixArgvPush(context->arguments, commandName)) {
+        CmdcPosixContextDestroy(context);
+        return NULL;
+    }
+    return context;
+}
+
+void CmdcPosixContextDestroy(CmdcPosixContext *context) {
+    if (!context) return;
+    CmdcPosixVariablesDestroy(context->variables);
+    CmdcPosixArgvDestroy(context->arguments);
+    free(context->cwd);
+    for (size_t i = 0; i < CMDC_POSIX_TRAP_COUNT; i++) {
+        free(context->traps[i]);
+    }
+    free(context);
+}
+
+bool CmdcPosixContextSetCwd(CmdcPosixContext *context,
+                            const wchar_t *cwd) {
+    if (!context) return false;
+    wchar_t *copy = cwd ? DuplicateWide(cwd) : NULL;
+    if (cwd && !copy) return false;
+    free(context->cwd);
+    context->cwd = copy;
+    return true;
+}
+
+const wchar_t *CmdcPosixContextGetCwd(const CmdcPosixContext *context) {
+    return context ? context->cwd : NULL;
+}
+
+bool CmdcPosixContextSetTrap(CmdcPosixContext *context,
+                             CmdcPosixTrap trap,
+                             const wchar_t *command) {
+    if (!context || (int)trap < 0 || trap >= CMDC_POSIX_TRAP_COUNT) {
+        return false;
+    }
+    wchar_t *copy = command && *command ? DuplicateWide(command) : NULL;
+    if (command && *command && !copy) return false;
+    free(context->traps[trap]);
+    context->traps[trap] = copy;
+    return true;
+}
+
+const wchar_t *CmdcPosixContextGetTrap(const CmdcPosixContext *context,
+                                        CmdcPosixTrap trap) {
+    if (!context || (int)trap < 0 || trap >= CMDC_POSIX_TRAP_COUNT) {
+        return NULL;
+    }
+    return context->traps[trap];
+}
+
+CmdcPosixContextSnapshot *CmdcPosixContextSave(
+    const CmdcPosixContext *context) {
+    if (!context) return NULL;
+    CmdcPosixContextSnapshot *snapshot =
+        (CmdcPosixContextSnapshot *)calloc(1, sizeof(*snapshot));
+    if (!snapshot) return NULL;
+    snapshot->variables = CmdcPosixVariablesClone(context->variables);
+    snapshot->arguments = CmdcPosixArgvClone(context->arguments);
+    snapshot->cwd = DuplicateWide(context->cwd);
+    for (size_t i = 0; i < CMDC_POSIX_TRAP_COUNT; i++) {
+        snapshot->traps[i] = DuplicateWide(context->traps[i]);
+    }
+    bool stringsCopied =
+        (!context->cwd || snapshot->cwd) &&
+        ((!context->traps[CMDC_POSIX_TRAP_EXIT] ||
+          snapshot->traps[CMDC_POSIX_TRAP_EXIT])) &&
+        ((!context->traps[CMDC_POSIX_TRAP_INT] ||
+          snapshot->traps[CMDC_POSIX_TRAP_INT])) &&
+        ((!context->traps[CMDC_POSIX_TRAP_ERR] ||
+          snapshot->traps[CMDC_POSIX_TRAP_ERR]));
+    if (!snapshot->variables || !snapshot->arguments || !stringsCopied) {
+        CmdcPosixContextSnapshotDestroy(snapshot);
+        return NULL;
+    }
+    snapshot->isPosix = context->isPosix;
+    snapshot->errexit = context->errexit;
+    snapshot->xtrace = context->xtrace;
+    snapshot->nounset = context->nounset;
+    snapshot->pipefail = context->pipefail;
+    snapshot->lastStatus = context->lastStatus;
+    return snapshot;
+}
+
+bool CmdcPosixContextRestore(CmdcPosixContext *context,
+                             const CmdcPosixContextSnapshot *snapshot) {
+    if (!context || !snapshot) return false;
+    CmdcPosixVariables *variables =
+        CmdcPosixVariablesClone(snapshot->variables);
+    CmdcPosixArgv *arguments = CmdcPosixArgvClone(snapshot->arguments);
+    wchar_t *cwd = DuplicateWide(snapshot->cwd);
+    wchar_t *traps[CMDC_POSIX_TRAP_COUNT] = {NULL};
+    bool stringsCopied = (!snapshot->cwd || cwd);
+    for (size_t i = 0; stringsCopied && i < CMDC_POSIX_TRAP_COUNT; i++) {
+        traps[i] = DuplicateWide(snapshot->traps[i]);
+        stringsCopied = !snapshot->traps[i] || traps[i];
+    }
+    if (!variables || !arguments || !stringsCopied) {
+        CmdcPosixVariablesDestroy(variables);
+        CmdcPosixArgvDestroy(arguments);
+        free(cwd);
+        for (size_t i = 0; i < CMDC_POSIX_TRAP_COUNT; i++) free(traps[i]);
+        return false;
+    }
+    CmdcPosixVariablesDestroy(context->variables);
+    CmdcPosixArgvDestroy(context->arguments);
+    context->variables = variables;
+    context->arguments = arguments;
+    free(context->cwd);
+    for (size_t i = 0; i < CMDC_POSIX_TRAP_COUNT; i++) {
+        free(context->traps[i]);
+    }
+    context->cwd = cwd;
+    for (size_t i = 0; i < CMDC_POSIX_TRAP_COUNT; i++) {
+        context->traps[i] = traps[i];
+    }
+    context->isPosix = snapshot->isPosix;
+    context->errexit = snapshot->errexit;
+    context->xtrace = snapshot->xtrace;
+    context->nounset = snapshot->nounset;
+    context->pipefail = snapshot->pipefail;
+    context->lastStatus = snapshot->lastStatus;
+    return true;
+}
+
+void CmdcPosixContextSnapshotDestroy(CmdcPosixContextSnapshot *snapshot) {
+    if (!snapshot) return;
+    CmdcPosixVariablesDestroy(snapshot->variables);
+    CmdcPosixArgvDestroy(snapshot->arguments);
+    free(snapshot->cwd);
+    for (size_t i = 0; i < CMDC_POSIX_TRAP_COUNT; i++) {
+        free(snapshot->traps[i]);
+    }
+    free(snapshot);
+}
+
+/* --- cmdc_path_cache.c --- */
+
+
+#define CMDC_PATH_CACHE_CAPACITY 128
+#define CMDC_GLOB_CACHE_CAPACITY 64
+#define CMDC_GLOB_CACHE_MAX_BYTES (8u * 1024u * 1024u)
+#define CMDC_GLOB_ENTRY_MAX_NAMES 16384
+
+typedef struct CmdcCachedPathEntry {
+    wchar_t *key;
+    wchar_t *value;
+    uint64_t use;
+    bool occupied;
+} CmdcCachedPathEntry;
+
+typedef struct GlobCacheEntry {
+    wchar_t *key;
+    wchar_t **paths;
+    size_t count;
+    size_t bytes;
+    FILETIME directoryTime;
+    size_t generation;
+    uint64_t use;
+    bool occupied;
+} GlobCacheEntry;
+
+static SRWLOCK g_PathCacheLock = SRWLOCK_INIT;
+static CmdcCachedPathEntry g_PathEntries[CMDC_PATH_CACHE_CAPACITY];
+static GlobCacheEntry g_GlobEntries[CMDC_GLOB_CACHE_CAPACITY];
+static size_t g_PathHits;
+static size_t g_PathMisses;
+static size_t g_GlobHits;
+static size_t g_GlobMisses;
+static size_t g_GlobBytes;
+static size_t g_Generation;
+static uint64_t g_UseCounter;
+
+static void FreePathEntry(CmdcCachedPathEntry *entry) {
+    free(entry->key);
+    free(entry->value);
+    ZeroMemory(entry, sizeof(*entry));
+}
+
+static void FreeGlobEntry(GlobCacheEntry *entry) {
+    for (size_t i = 0; i < entry->count; i++) free(entry->paths[i]);
+    free(entry->paths);
+    if (entry->bytes <= g_GlobBytes) g_GlobBytes -= entry->bytes;
+    else g_GlobBytes = 0;
+    free(entry->key);
+    ZeroMemory(entry, sizeof(*entry));
+}
+
+static CmdcCachedPathEntry *OldestPathEntry(void) {
+    CmdcCachedPathEntry *oldest = NULL;
+    for (size_t i = 0; i < CMDC_PATH_CACHE_CAPACITY; i++) {
+        if (!g_PathEntries[i].occupied) return &g_PathEntries[i];
+        if (!oldest || g_PathEntries[i].use < oldest->use) oldest = &g_PathEntries[i];
+    }
+    return oldest;
+}
+
+static GlobCacheEntry *OldestGlobEntry(void) {
+    GlobCacheEntry *oldest = NULL;
+    for (size_t i = 0; i < CMDC_GLOB_CACHE_CAPACITY; i++) {
+        if (!g_GlobEntries[i].occupied) return &g_GlobEntries[i];
+        if (!oldest || g_GlobEntries[i].use < oldest->use) oldest = &g_GlobEntries[i];
+    }
+    return oldest;
+}
+
+static wchar_t *PathKey(const wchar_t *path) {
+    wchar_t cwd[MAX_PATH_LEN] = {0};
+    GetCurrentDirectoryW(_countof(cwd), cwd);
+    wchar_t temp[MAX_PATH_LEN] = {0};
+    GetTempPathW(_countof(temp), temp);
+    size_t pathLen = wcslen(path);
+    size_t cwdLen = wcslen(cwd);
+    size_t tempLen = wcslen(temp);
+    size_t total = pathLen + cwdLen + tempLen + 96;
+    if (total > MAX_PATH_LEN * 3 + 96) return NULL;
+    wchar_t *key = (wchar_t *)malloc((total + 1) * sizeof(wchar_t));
+    if (!key) return NULL;
+    int written = swprintf_s(key, total + 1, L"%zu:%s%zu:%s%zu:%s",
+                             pathLen, path, cwdLen, cwd, tempLen, temp);
+    if (written < 0) {
+        free(key);
+        return NULL;
+    }
+    return key;
+}
+
+static bool BuildTranslation(const wchar_t *src, wchar_t *dst, size_t dstSize) {
+    if (!src || !dst || dstSize == 0) return false;
+    dst[0] = L'\0';
+    const wchar_t *path = src;
+    size_t sourceLen = wcslen(src);
+    wchar_t unquoted[MAX_PATH_LEN] = {0};
+    if (sourceLen >= 2 && src[0] == L'"' && src[sourceLen - 1] == L'"') {
+        if (sourceLen - 2 >= _countof(unquoted)) return false;
+        wcsncpy_s(unquoted, _countof(unquoted), src + 1, sourceLen - 2);
+        path = unquoted;
+    }
+
+    wchar_t translated[MAX_PATH_LEN] = {0};
+    if (_wcsicmp(path, L"/dev/null") == 0 || _wcsicmp(path, L"\\dev\\null") == 0 ||
+        _wcsicmp(path, L"dev/null") == 0 || _wcsicmp(path, L"dev\\null") == 0) {
+        return wcscpy_s(dst, dstSize, L"NUL") == 0;
+    }
+    if (_wcsicmp(path, L"/tmp") == 0 || _wcsicmp(path, L"\\tmp") == 0) {
+        GetTempPathW(_countof(translated), translated);
+    } else if (_wcsnicmp(path, L"/tmp/", 5) == 0 || _wcsnicmp(path, L"\\tmp\\", 5) == 0) {
+        wchar_t temp[MAX_PATH_LEN] = {0};
+        if (!GetTempPathW(_countof(temp), temp)) return false;
+        swprintf_s(translated, _countof(translated), L"%s%s", temp, path + 5);
+    } else if (path[0] == L'/' && iswalpha(path[1]) && (path[2] == L'/' || path[2] == L'\0')) {
+        if (path[2] == L'/') swprintf_s(translated, _countof(translated), L"%c:\\%s", (wchar_t)towupper(path[1]), path + 3);
+        else swprintf_s(translated, _countof(translated), L"%c:\\", (wchar_t)towupper(path[1]));
+    } else {
+        wcscpy_s(translated, _countof(translated), path);
+    }
+    for (wchar_t *p = translated; *p; p++) if (*p == L'/') *p = L'\\';
+    size_t len = wcslen(translated);
+    while (len > 3 && (translated[len - 1] == L'\\')) translated[--len] = L'\0';
+
+    DWORD fullLen = GetFullPathNameW(translated, (DWORD)dstSize, dst, NULL);
+    if (fullLen == 0 || fullLen >= dstSize) {
+        return wcscpy_s(dst, dstSize, translated) == 0;
+    }
+    return true;
+}
+
+bool CmdcPathCacheTranslate(const wchar_t *path, wchar_t *output, size_t outputSize) {
+    if (!path || !output || outputSize == 0) return false;
+    output[0] = L'\0';
+    wchar_t *key = PathKey(path);
+    if (!key) return BuildTranslation(path, output, outputSize);
+
+    AcquireSRWLockExclusive(&g_PathCacheLock);
+    for (size_t i = 0; i < CMDC_PATH_CACHE_CAPACITY; i++) {
+        CmdcCachedPathEntry *entry = &g_PathEntries[i];
+        if (entry->occupied && wcscmp(entry->key, key) == 0) {
+            entry->use = ++g_UseCounter;
+            errno_t copyResult = wcscpy_s(output, outputSize, entry->value);
+            g_PathHits++;
+            ReleaseSRWLockExclusive(&g_PathCacheLock);
+            free(key);
+            return copyResult == 0;
+        }
+    }
+    g_PathMisses++;
+    CmdcCachedPathEntry *entry = OldestPathEntry();
+    if (entry->occupied) FreePathEntry(entry);
+    wchar_t translated[MAX_PATH_LEN];
+    bool ok = BuildTranslation(path, translated, _countof(translated));
+    if (ok) {
+        entry->key = key;
+        entry->value = _wcsdup(translated);
+        entry->use = ++g_UseCounter;
+        entry->occupied = entry->value != NULL;
+        if (!entry->occupied) free(key);
+        else {
+            ok = wcscpy_s(output, outputSize, translated) == 0;
+            key = NULL;
+        }
+    } else {
+        free(key);
+        key = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_PathCacheLock);
+    free(key);
+    return ok;
+}
+
+static bool DirectoryTime(const wchar_t *directory, FILETIME *time) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(directory, GetFileExInfoStandard, &data) ||
+        !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    *time = data.ftLastWriteTime;
+    return true;
+}
+
+static int ComparePaths(const void *left, const void *right) {
+    const wchar_t *const *a = (const wchar_t *const *)left;
+    const wchar_t *const *b = (const wchar_t *const *)right;
+    return wcscmp(*a, *b);
+}
+
+static bool BuildGlobEntry(const wchar_t *directory, const wchar_t *namePattern,
+                           const wchar_t *displayPrefix, GlobCacheEntry *entry,
+                           const FILETIME *directoryTime) {
+    wchar_t search[MAX_PATH_LEN] = {0};
+    if (swprintf_s(search, _countof(search), L"%s\\*", directory) < 0) return false;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(search, &data);
+    if (find == INVALID_HANDLE_VALUE) return true;
+
+    wchar_t **paths = NULL;
+    size_t count = 0, capacity = 0, bytes = 0;
+    bool ok = true;
+    do {
+        if (count == CMDC_GLOB_ENTRY_MAX_NAMES) break;
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+        if (data.cFileName[0] == L'.' && namePattern[0] != L'.') continue;
+        if (wcscmp(namePattern, data.cFileName) != 0 &&
+            !CmdcPosixMatchWildcard(namePattern, data.cFileName)) continue;
+        size_t len = wcslen(displayPrefix) + wcslen(data.cFileName);
+        size_t itemBytes = (len + 1) * sizeof(wchar_t);
+        if (itemBytes > CMDC_GLOB_CACHE_MAX_BYTES - bytes) { ok = false; break; }
+        if (count == capacity) {
+            size_t next = capacity ? capacity * 2 : 16;
+            if (next < capacity || next > CMDC_GLOB_ENTRY_MAX_NAMES) next = CMDC_GLOB_ENTRY_MAX_NAMES;
+            wchar_t **grown = (wchar_t **)realloc(paths, next * sizeof(*paths));
+            if (!grown) { ok = false; break; }
+            paths = grown;
+            capacity = next;
+        }
+        paths[count] = (wchar_t *)malloc(itemBytes);
+        if (!paths[count]) { ok = false; break; }
+        swprintf_s(paths[count], len + 1, L"%s%s", displayPrefix, data.cFileName);
+        bytes += itemBytes;
+        count++;
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    if (!ok) {
+        for (size_t i = 0; i < count; i++) free(paths[i]);
+        free(paths);
+        return false;
+    }
+    if (count > 1) qsort(paths, count, sizeof(*paths), ComparePaths);
+    entry->paths = paths;
+    entry->count = count;
+    entry->bytes = bytes;
+    entry->directoryTime = *directoryTime;
+    entry->generation = g_Generation;
+    return true;
+}
+
+int CmdcPathCacheGlob(const wchar_t *pattern, CmdcPathCacheGlobSink sink, void *context) {
+    if (!pattern || !sink) return -1;
+    wchar_t full[MAX_PATH_LEN] = {0};
+    if (!CmdcPathCacheTranslate(pattern, full, _countof(full))) return 0;
+
+    const wchar_t *slash = wcsrchr(full, L'\\');
+    wchar_t directory[MAX_PATH_LEN] = {0};
+    wchar_t displayPrefix[MAX_PATH_LEN] = {0};
+    const wchar_t *namePattern = slash ? slash + 1 : full;
+    if (slash) {
+        size_t dirLen = (size_t)(slash - full);
+        if (dirLen == 2 && full[1] == L':') dirLen = 3;
+        wcsncpy_s(directory, _countof(directory), full, dirLen);
+        directory[dirLen] = L'\0';
+        const wchar_t *originalSlash = wcsrchr(pattern, L'\\');
+        const wchar_t *forwardSlash = wcsrchr(pattern, L'/');
+        if (forwardSlash > originalSlash) originalSlash = forwardSlash;
+        if (originalSlash) {
+            wcsncpy_s(displayPrefix, _countof(displayPrefix), pattern,
+                      (size_t)(originalSlash - pattern + 1));
+        }
+    } else {
+        GetCurrentDirectoryW(_countof(directory), directory);
+    }
+    FILETIME directoryTime = {0};
+    if (!DirectoryTime(directory, &directoryTime)) return 0;
+
+    size_t keySize = wcslen(full) + wcslen(pattern) + 96;
+    wchar_t *key = (wchar_t *)malloc((keySize + 1) * sizeof(wchar_t));
+    if (!key || swprintf_s(key, keySize + 1, L"%zu:%s%zu:%s",
+                           wcslen(full), full, wcslen(pattern), pattern) < 0) {
+        free(key);
+        return 0;
+    }
+    wchar_t **copy = NULL;
+    size_t count = 0;
+    AcquireSRWLockExclusive(&g_PathCacheLock);
+    GlobCacheEntry *found = NULL;
+    for (size_t i = 0; i < CMDC_GLOB_CACHE_CAPACITY; i++) {
+        GlobCacheEntry *entry = &g_GlobEntries[i];
+        if (entry->occupied && wcscmp(entry->key, key) == 0 &&
+            entry->generation == g_Generation &&
+            CompareFileTime(&entry->directoryTime, &directoryTime) == 0) {
+            found = entry;
+            found->use = ++g_UseCounter;
+            break;
+        }
+    }
+    if (found) g_GlobHits++;
+    else {
+        g_GlobMisses++;
+        found = OldestGlobEntry();
+        if (found->occupied) FreeGlobEntry(found);
+        found->key = key;
+        key = NULL;
+        found->occupied = BuildGlobEntry(directory, namePattern, displayPrefix, found, &directoryTime);
+        if (!found->occupied) {
+            free(found->key);
+            found->key = NULL;
+        } else {
+            found->use = ++g_UseCounter;
+            g_GlobBytes += found->bytes;
+            while (g_GlobBytes > CMDC_GLOB_CACHE_MAX_BYTES) {
+                GlobCacheEntry *old = NULL;
+                for (size_t i = 0; i < CMDC_GLOB_CACHE_CAPACITY; i++) {
+                    GlobCacheEntry *candidate = &g_GlobEntries[i];
+                    if (!candidate->occupied || candidate == found) continue;
+                    if (!old || candidate->use < old->use) old = candidate;
+                }
+                if (!old) break;
+                FreeGlobEntry(old);
+            }
+        }
+    }
+    if (found->occupied) {
+        copy = (wchar_t **)calloc(found->count, sizeof(*copy));
+        if (copy) {
+            count = found->count;
+            for (size_t i = 0; i < count; i++) {
+                copy[i] = _wcsdup(found->paths[i]);
+                if (!copy[i]) {
+                    for (size_t j = 0; j < i; j++) free(copy[j]);
+                    free(copy);
+                    copy = NULL;
+                    count = 0;
+                    break;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_PathCacheLock);
+    free(key);
+    if (count == 0 && !copy) return 0;
+    for (size_t i = 0; i < count; i++) {
+        bool keepGoing = sink(context, copy[i]);
+        free(copy[i]);
+        if (!keepGoing) {
+            for (; ++i < count;) free(copy[i]);
+            free(copy);
+            return -1;
+        }
+    }
+    free(copy);
+    return (int)count;
+}
+
+void CmdcPathCacheInvalidate(void) {
+    AcquireSRWLockExclusive(&g_PathCacheLock);
+    g_Generation++;
+    for (size_t i = 0; i < CMDC_PATH_CACHE_CAPACITY; i++)
+        if (g_PathEntries[i].occupied) FreePathEntry(&g_PathEntries[i]);
+    for (size_t i = 0; i < CMDC_GLOB_CACHE_CAPACITY; i++)
+        if (g_GlobEntries[i].occupied) FreeGlobEntry(&g_GlobEntries[i]);
+    ReleaseSRWLockExclusive(&g_PathCacheLock);
+}
+
+void CmdcPathCacheInvalidateCurrentDirectory(void) {
+    CmdcPathCacheInvalidate();
+}
+
+void CmdcPathCacheReset(void) {
+    AcquireSRWLockExclusive(&g_PathCacheLock);
+    for (size_t i = 0; i < CMDC_PATH_CACHE_CAPACITY; i++)
+        if (g_PathEntries[i].occupied) FreePathEntry(&g_PathEntries[i]);
+    for (size_t i = 0; i < CMDC_GLOB_CACHE_CAPACITY; i++)
+        if (g_GlobEntries[i].occupied) FreeGlobEntry(&g_GlobEntries[i]);
+    g_PathHits = g_PathMisses = g_GlobHits = g_GlobMisses = 0;
+    g_GlobBytes = 0;
+    g_UseCounter = 0;
+    g_Generation++;
+    ReleaseSRWLockExclusive(&g_PathCacheLock);
+}
+
+void CmdcPathCacheGetStats(CmdcPathCacheStats *stats) {
+    if (!stats) return;
+    ZeroMemory(stats, sizeof(*stats));
+    AcquireSRWLockShared(&g_PathCacheLock);
+    stats->pathHits = g_PathHits;
+    stats->pathMisses = g_PathMisses;
+    stats->globHits = g_GlobHits;
+    stats->globMisses = g_GlobMisses;
+    for (size_t i = 0; i < CMDC_PATH_CACHE_CAPACITY; i++)
+        if (g_PathEntries[i].occupied) stats->pathEntries++;
+    for (size_t i = 0; i < CMDC_GLOB_CACHE_CAPACITY; i++)
+        if (g_GlobEntries[i].occupied) stats->globEntries++;
+    stats->globBytes = g_GlobBytes;
+    stats->generation = g_Generation;
+    ReleaseSRWLockShared(&g_PathCacheLock);
+}
+
 /* --- cmdc_core_utils.c --- */
 
 
@@ -589,11 +2844,12 @@ ScriptContext *g_CurrentScript = NULL;
 AliasEntry g_Aliases[64] = {0};
 wchar_t g_DirStack[16][MAX_PATH_LEN] = {{0}};
 size_t g_DirStackSize = 0;
-wchar_t g_CommandHistory[HISTORY_SIZE][MAX_CMD_LEN] = {{0}};
+wchar_t *g_CommandHistory[HISTORY_SIZE] = {NULL};
 size_t g_HistoryStart = 0;
 size_t g_HistoryCount = 0;
 SetlocalFrame *g_SetlocalStack = NULL;
 bool g_DelayedExpansion = false;
+bool g_PrivilegedMode = false;
 JobEntry g_Jobs[MAX_JOBS] = {{0}};
 size_t g_JobCount = 0;
 int g_CurrentJobId = 0;
@@ -611,35 +2867,7 @@ wchar_t *TrimWhitespace(wchar_t *str) {
 }
 
 bool ReadTokenEx(wchar_t **pCursor, wchar_t *outTok, size_t maxLen, bool stripQuotes) {
-    if (!pCursor || !*pCursor || !**pCursor || !outTok || maxLen == 0) return false;
-    wchar_t *p = *pCursor;
-    while (*p == L' ' || *p == L'\t') p++;
-    if (!*p) {
-        *pCursor = p;
-        return false;
-    }
-
-    size_t ti = 0;
-    bool inQuote = false;
-
-    while (*p && (inQuote || (*p != L' ' && *p != L'\t'))) {
-        if (*p == L'\"') {
-            inQuote = !inQuote;
-            if (!stripQuotes && ti < maxLen - 1) {
-                outTok[ti++] = *p;
-            }
-            p++;
-            continue;
-        }
-        if (ti < maxLen - 1) {
-            outTok[ti++] = *p;
-        }
-        p++;
-    }
-    outTok[ti] = L'\0';
-    while (*p == L' ' || *p == L'\t') p++;
-    *pCursor = p;
-    return true;
+    return CmdcPosixReadToken(pCursor, outTok, maxLen, stripQuotes);
 }
 
 bool ReadPathToken(wchar_t **pCursor, wchar_t *outTok, size_t maxLen) {
@@ -669,26 +2897,7 @@ bool ParseUnsignedCount(const wchar_t *text, unsigned long long *value) {
 }
 
 bool MatchWildcard(const wchar_t *pat, const wchar_t *str) {
-    if (!pat || !str) return false;
-    const wchar_t *starPat = NULL;
-    const wchar_t *starStr = NULL;
-
-    while (*str) {
-        if (*pat == L'*') {
-            starPat = ++pat;
-            starStr = str;
-        } else if (*pat == L'?' || towlower(*pat) == towlower(*str)) {
-            pat++;
-            str++;
-        } else if (starPat) {
-            pat = starPat;
-            str = ++starStr;
-        } else {
-            return false;
-        }
-    }
-    while (*pat == L'*') pat++;
-    return *pat == L'\0';
+    return CmdcPosixMatchWildcard(pat, str);
 }
 
 void EnsureExtendedPathPrefix(wchar_t *path, size_t maxLen) {
@@ -726,6 +2935,50 @@ bool ParseSinglePath(const wchar_t *rawPath, wchar_t *outPath, size_t outCount) 
     bool ok = (wcscpy_s(outPath, outCount, trimmed) == 0);
     if (ok) EnsureExtendedPathPrefix(outPath, outCount);
     return ok;
+}
+
+bool PathHasReparseComponent(const wchar_t *path) {
+    if (!path || !*path || wcslen(path) >= MAX_PATH_LEN) return true;
+
+    wchar_t full[MAX_PATH_LEN];
+    DWORD fullLen = GetFullPathNameW(path, _countof(full), full, NULL);
+    if (fullLen == 0 || fullLen >= _countof(full)) return true;
+
+    size_t prefix = 0;
+    if (wcsncmp(full, L"\\\\?\\UNC\\", 8) == 0) {
+        const wchar_t *p = full + 8;
+        while (*p && *p != L'\\') p++;
+        if (*p) p++;
+        while (*p && *p != L'\\') p++;
+        prefix = (size_t)(p - full);
+    } else if (wcsncmp(full, L"\\\\?\\", 4) == 0) {
+        prefix = (wcslen(full) > 6 && full[5] == L':' && full[6] == L'\\') ? 6 : 4;
+    } else if (full[0] == L'\\' && full[1] == L'\\') {
+        const wchar_t *p = full + 2;
+        while (*p && *p != L'\\') p++;
+        if (*p) p++;
+        while (*p && *p != L'\\') p++;
+        prefix = (size_t)(p - full);
+    } else if (iswalpha(full[0]) && full[1] == L':') {
+        prefix = 2;
+    }
+
+    for (wchar_t *p = full + prefix; *p; p++) {
+        if (*p != L'\\') continue;
+        *p = L'\0';
+        if (full[0]) {
+            DWORD attrs = GetFileAttributesW(full);
+            *p = L'\\';
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+        } else {
+            *p = L'\\';
+        }
+    }
+
+    DWORD attrs = GetFileAttributesW(full);
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
 bool ParsePathPair(wchar_t *args, wchar_t *source, wchar_t *destination) {
@@ -771,6 +3024,7 @@ int ReadWideLine(FILE *stream, wchar_t **lineBuf, size_t *capacity) {
             break;
         }
         if (pos + 2 >= *capacity) {
+            if (*capacity > SIZE_MAX / (2 * sizeof(wchar_t))) return -1;
             size_t newCap = *capacity * 2;
             wchar_t *newBuf = (wchar_t *)realloc(*lineBuf, newCap * sizeof(wchar_t));
             if (!newBuf) {
@@ -803,69 +3057,39 @@ bool EnsureParentDirectories(const wchar_t *filePath) {
             *p = L'\\';
         }
     }
+    CmdcPathCacheInvalidate();
     return true;
 }
 
 void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
-    if (!src || !dst || dstSize == 0) return;
-    dst[0] = L'\0';
+    (void)CmdcPathCacheTranslate(src, dst, dstSize);
+}
 
-    /* Strip surrounding quotes if present */
-    const wchar_t *s = src;
-    size_t sLen = wcslen(src);
-    wchar_t unquoted[MAX_PATH_LEN] = {0};
-    if (sLen >= 2 && s[0] == L'"' && s[sLen - 1] == L'"') {
-        if (sLen - 2 >= _countof(unquoted)) return;
-        wcsncpy_s(unquoted, _countof(unquoted), s + 1, sLen - 2);
-        s = unquoted;
-        sLen = wcslen(s);
-    }
+typedef struct CmdcGlobAdapter {
+    CmdcPosixWordSink emit;
+    void *context;
+} CmdcGlobAdapter;
 
-    /* 1. /dev/null, \dev\null, dev/null -> NUL */
-    if (_wcsicmp(s, L"/dev/null") == 0 || _wcsicmp(s, L"\\dev\\null") == 0 ||
-        _wcsicmp(s, L"dev/null") == 0 || _wcsicmp(s, L"dev\\null") == 0) {
-        wcscpy_s(dst, dstSize, L"NUL");
-        return;
-    }
+static bool CmdcEmitCachedGlob(void *context, const wchar_t *path) {
+    CmdcGlobAdapter *adapter = (CmdcGlobAdapter *)context;
+    return adapter->emit(adapter->context, path);
+}
 
-    /* 2. /tmp, \tmp, /tmp/..., \tmp\... -> %TEMP%\... */
-    if (_wcsicmp(s, L"/tmp") == 0 || _wcsicmp(s, L"\\tmp") == 0) {
-        wchar_t tempDir[MAX_PATH_LEN] = {0};
-        DWORD tlen = GetTempPathW(_countof(tempDir), tempDir);
-        while (tlen > 0 && (tempDir[tlen - 1] == L'\\' || tempDir[tlen - 1] == L'/')) {
-            tempDir[--tlen] = L'\0';
-        }
-        wcscpy_s(dst, dstSize, tempDir);
-        return;
-    }
-    if (_wcsnicmp(s, L"/tmp/", 5) == 0 || _wcsnicmp(s, L"\\tmp\\", 5) == 0) {
-        wchar_t tempDir[MAX_PATH_LEN] = {0};
-        GetTempPathW(_countof(tempDir), tempDir);
-        swprintf_s(dst, dstSize, L"%s%s", tempDir, s + 5);
-        for (wchar_t *p = dst; *p; p++) {
-            if (*p == L'/') *p = L'\\';
-        }
-        return;
-    }
+static int CmdcExpandWindowsGlob(void *context, const wchar_t *token,
+                                 CmdcPosixWordSink emit, void *emitContext) {
+    CmdcGlobAdapter adapter = {emit, emitContext};
+    (void)context;
+    return CmdcPathCacheGlob(token, CmdcEmitCachedGlob, &adapter);
+}
 
-    /* 3. Unix drive letters: /[a-zA-Z]/... -> [A-Z]:\... */
-    if (s[0] == L'/' && iswalpha(s[1]) && (s[2] == L'/' || s[2] == L'\0')) {
-        wchar_t drive = (wchar_t)towupper(s[1]);
-        if (s[2] == L'/') {
-            swprintf_s(dst, dstSize, L"%c:\\%s", drive, s + 3);
-        } else {
-            swprintf_s(dst, dstSize, L"%c:", drive);
-        }
-        for (wchar_t *p = dst; *p; p++) {
-            if (*p == L'/') *p = L'\\';
-        }
-        return;
+bool ExpandPosixCommandWords(const wchar_t *src, wchar_t *dst, size_t dstSize) {
+    wchar_t configuredIfs[MAX_CMD_LEN] = {0};
+    const wchar_t *ifs = NULL;
+    if (ShellGetVariable(L"IFS", configuredIfs, _countof(configuredIfs))) {
+        ifs = configuredIfs;
     }
-
-    /* 4. Default: copy verbatim */
-    if (wcslen(s) < dstSize) {
-        wcscpy_s(dst, dstSize, s);
-    }
+    return CmdcPosixExpandWords(src, dst, dstSize, ifs,
+                                CmdcExpandWindowsGlob, NULL);
 }
 
 /* ========================================================================= */
@@ -875,6 +3099,7 @@ void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
 void CmdcSbInit(CmdcStringBuilder *sb, size_t initialCapacity) {
     if (!sb) return;
     if (initialCapacity == 0) initialCapacity = 128;
+    if (initialCapacity > SIZE_MAX / sizeof(wchar_t) - 1) initialCapacity = 128;
     sb->data = (wchar_t *)malloc((initialCapacity + 1) * sizeof(wchar_t));
     if (sb->data) {
         sb->data[0] = L'\0';
@@ -893,6 +3118,7 @@ void CmdcSbAppend(CmdcStringBuilder *sb, const wchar_t *str) {
 void CmdcSbAppendChar(CmdcStringBuilder *sb, wchar_t ch) {
     if (!sb) return;
     if (sb->length + 1 >= sb->capacity) {
+        if (sb->capacity > SIZE_MAX / (2 * sizeof(wchar_t)) - 1) return;
         size_t newCap = sb->capacity ? sb->capacity * 2 : 128;
         wchar_t *newData = (wchar_t *)realloc(sb->data, (newCap + 1) * sizeof(wchar_t));
         if (!newData) return;
@@ -906,10 +3132,17 @@ void CmdcSbAppendChar(CmdcStringBuilder *sb, wchar_t ch) {
 void CmdcSbAppendN(CmdcStringBuilder *sb, const wchar_t *str, size_t n) {
     if (!sb || !str || n == 0) return;
     /* Bound lengths so capacity doubling and byte-size math cannot overflow size_t. */
-    if (n > SIZE_MAX / 8 || sb->length > SIZE_MAX / 8 - n) return;
+    if (n > SIZE_MAX / sizeof(wchar_t) - 1 ||
+        sb->length > SIZE_MAX / sizeof(wchar_t) - n - 1) return;
     if (sb->length + n >= sb->capacity) {
         size_t newCap = (sb->capacity ? sb->capacity * 2 : 128);
-        while (newCap <= sb->length + n) newCap *= 2;
+        while (newCap <= sb->length + n) {
+            if (newCap > SIZE_MAX / (2 * sizeof(wchar_t)) - 1) {
+                newCap = sb->length + n;
+                break;
+            }
+            newCap *= 2;
+        }
         wchar_t *newData = (wchar_t *)realloc(sb->data, (newCap + 1) * sizeof(wchar_t));
         if (!newData) return;
         sb->data = newData;
@@ -1411,7 +3644,7 @@ static int DecodeSymbol(BitReader *br, const HuffmanTree *tree) {
 }
 
 /* Maximum in-memory decompressed size per entry, to limit zip-bomb expansion. */
-#define CMDC_DEFLATE_MAX_OUTPUT ((size_t)256 * 1024 * 1024)
+#define CMDC_DEFLATE_MAX_OUTPUT ((size_t)1024 * 1024 * 1024)
 
 static bool AppendOutByte(uint8_t **outBuf, size_t *outLen, size_t *outCap, uint8_t b) {
     if (*outLen >= *outCap) {
@@ -1974,6 +4207,81 @@ static void Sha256Transform(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+void CmdcSha256(const uint8_t *data, size_t len, uint8_t outDigest[32]) {
+    uint32_t state[8] = {
+        0x6a09e667UL, 0xbb67ae85UL, 0x3c6ef372UL, 0xa54ff53aUL,
+        0x510e527fUL, 0x9b05688cUL, 0x1f83d9abUL, 0x5be0cd19UL
+    };
+    uint8_t block[64];
+    size_t bufLen = 0;
+    uint64_t totalBits = (uint64_t)len * 8ULL;
+    for (size_t i = 0; i < len; i++) {
+        block[bufLen++] = data[i];
+        if (bufLen == 64) {
+            Sha256Transform(state, block);
+            bufLen = 0;
+        }
+    }
+    block[bufLen++] = 0x80;
+    if (bufLen > 56) {
+        while (bufLen < 64) block[bufLen++] = 0;
+        Sha256Transform(state, block);
+        bufLen = 0;
+    }
+    while (bufLen < 56) block[bufLen++] = 0;
+    for (int i = 7; i >= 0; i--) {
+        block[bufLen++] = (uint8_t)((totalBits >> (i * 8)) & 0xFF);
+    }
+    Sha256Transform(state, block);
+    for (int i = 0; i < 8; i++) {
+        outDigest[i * 4 + 0] = (uint8_t)((state[i] >> 24) & 0xFF);
+        outDigest[i * 4 + 1] = (uint8_t)((state[i] >> 16) & 0xFF);
+        outDigest[i * 4 + 2] = (uint8_t)((state[i] >> 8) & 0xFF);
+        outDigest[i * 4 + 3] = (uint8_t)(state[i] & 0xFF);
+    }
+}
+
+void CmdcHmacSha256(const uint8_t *key, size_t keyLen,
+                    const uint8_t *data, size_t dataLen,
+                    uint8_t outMac[32]) {
+    uint8_t kPad[64];
+    memset(kPad, 0, sizeof(kPad));
+    if (key && keyLen > 64) {
+        CmdcSha256(key, keyLen, kPad);
+    } else if (key && keyLen > 0) {
+        memcpy(kPad, key, keyLen);
+    }
+
+    uint8_t innerInit[64];
+    uint8_t outerInit[64];
+    for (size_t i = 0; i < 64; i++) {
+        innerInit[i] = kPad[i] ^ 0x36;
+        outerInit[i] = kPad[i] ^ 0x5c;
+    }
+
+    uint8_t *innerBuf = (uint8_t *)malloc(64 + dataLen);
+    if (!innerBuf) {
+        memset(outMac, 0, 32);
+        return;
+    }
+    memcpy(innerBuf, innerInit, 64);
+    if (data && dataLen > 0) memcpy(innerBuf + 64, data, dataLen);
+
+    uint8_t innerHash[32];
+    CmdcSha256(innerBuf, 64 + dataLen, innerHash);
+    SecureZeroMemory(innerBuf, 64 + dataLen);
+    free(innerBuf);
+
+    uint8_t outerBuf[64 + 32];
+    memcpy(outerBuf, outerInit, 64);
+    memcpy(outerBuf + 64, innerHash, 32);
+    CmdcSha256(outerBuf, sizeof(outerBuf), outMac);
+    SecureZeroMemory(kPad, sizeof(kPad));
+    SecureZeroMemory(innerInit, sizeof(innerInit));
+    SecureZeroMemory(outerInit, sizeof(outerInit));
+    SecureZeroMemory(outerBuf, sizeof(outerBuf));
+}
+
 int Builtin_Sha256(wchar_t *args) {
     wchar_t target[MAX_PATH_LEN];
     if (!ParseSinglePath(args, target, MAX_PATH_LEN)) {
@@ -2110,17 +4418,33 @@ int Builtin_Base64(wchar_t *args) {
         int oldMode = _setmode(_fileno(stdout), _O_BINARY);
         int vals[4];
         int pad = 0, count = 0, ch;
+        bool invalid = false;
         while ((ch = fgetc(f)) != EOF) {
             if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') continue;
             if (ch == '=') {
+                if (count < 2 || pad >= 2) {
+                    invalid = true;
+                    break;
+                }
                 vals[count++] = 0;
                 pad++;
             } else {
                 int v = Base64CharVal(ch);
-                if (v < 0) continue;
+                if (v < 0 || pad > 0) {
+                    invalid = true;
+                    break;
+                }
                 vals[count++] = v;
             }
             if (count == 4) {
+                if (pad == 2 && vals[2] != 0) {
+                    invalid = true;
+                    break;
+                }
+                if (pad == 1 && (vals[3] != 0)) {
+                    invalid = true;
+                    break;
+                }
                 uint32_t triple = ((uint32_t)vals[0] << 18) | ((uint32_t)vals[1] << 12) |
                                   ((uint32_t)vals[2] << 6) | (uint32_t)vals[3];
                 fputc((int)((triple >> 16) & 0xFF), stdout);
@@ -2130,16 +4454,14 @@ int Builtin_Base64(wchar_t *args) {
                 pad = 0;
             }
         }
-        if (count == 2) {
-            uint32_t triple = ((uint32_t)vals[0] << 18) | ((uint32_t)vals[1] << 12);
-            fputc((int)((triple >> 16) & 0xFF), stdout);
-        } else if (count == 3) {
-            uint32_t triple = ((uint32_t)vals[0] << 18) | ((uint32_t)vals[1] << 12) | ((uint32_t)vals[2] << 6);
-            fputc((int)((triple >> 16) & 0xFF), stdout);
-            fputc((int)((triple >> 8) & 0xFF), stdout);
-        }
+        if (count != 0) invalid = true;
         fflush(stdout);
         if (oldMode != -1) _setmode(_fileno(stdout), oldMode);
+        if (invalid) {
+            fwprintf(stderr, L"base64: invalid input\n");
+            if (f != stdin) fclose(f);
+            return 1;
+        }
     }
 
     if (f != stdin) fclose(f);
@@ -2228,6 +4550,199 @@ int Builtin_Random(wchar_t *args) {
 /* --- cmdc_archive.c --- */
 
 
+typedef LONG NTSTATUS;
+
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} ArchiveUnicodeString;
+
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    ArchiveUnicodeString *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} ArchiveObjectAttributes;
+
+typedef struct {
+    NTSTATUS Status;
+    ULONG_PTR Information;
+} ArchiveIoStatusBlock;
+
+typedef NTSTATUS (WINAPI *ArchiveNtCreateFileFn)(
+    PHANDLE, ACCESS_MASK, ArchiveObjectAttributes *, ArchiveIoStatusBlock *,
+    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+
+#ifndef FILE_DIRECTORY_FILE
+#define FILE_DIRECTORY_FILE 0x00000001
+#endif
+#ifndef FILE_NON_DIRECTORY_FILE
+#define FILE_NON_DIRECTORY_FILE 0x00000040
+#endif
+#ifndef FILE_OPEN_REPARSE_POINT
+#define FILE_OPEN_REPARSE_POINT 0x00200000
+#endif
+#ifndef FILE_SYNCHRONOUS_IO_NONALERT
+#define FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
+#endif
+
+static ArchiveNtCreateFileFn ArchiveNtCreateFile(void) {
+    static ArchiveNtCreateFileFn fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        fn = ntdll
+            ? (ArchiveNtCreateFileFn)(void *)GetProcAddress(ntdll, "NtCreateFile")
+            : NULL;
+    }
+    return fn;
+}
+
+static bool ArchiveHandleIsSafe(HANDLE handle, bool expectDirectory) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) !=
+         expectDirectory)) {
+        return false;
+    }
+    return true;
+}
+
+static HANDLE OpenExtractionRoot(const wchar_t *baseDir) {
+    if (!baseDir || !*baseDir) return INVALID_HANDLE_VALUE;
+    EnsureParentDirectories(baseDir);
+    CreateDirectoryW(baseDir, NULL);
+    HANDLE root = CreateFileW(baseDir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS |
+                                  FILE_FLAG_OPEN_REPARSE_POINT,
+                              NULL);
+    if (root == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    if (!ArchiveHandleIsSafe(root, true)) {
+        CloseHandle(root);
+        return INVALID_HANDLE_VALUE;
+    }
+    return root;
+}
+
+static bool OpenExtractionRelative(HANDLE root, const wchar_t *relative,
+                                   bool directory, bool failIfExists,
+                                   HANDLE *outHandle) {
+    if (!outHandle) return false;
+    *outHandle = INVALID_HANDLE_VALUE;
+    ArchiveNtCreateFileFn ntCreate = ArchiveNtCreateFile();
+    if (!ntCreate || root == INVALID_HANDLE_VALUE || !relative || !*relative) {
+        return false;
+    }
+
+    wchar_t clean[MAX_PATH_LEN] = {0};
+    wcscpy_s(clean, _countof(clean), relative);
+    for (wchar_t *p = clean; *p; p++) if (*p == L'/') *p = L'\\';
+    size_t length = wcslen(clean);
+    while (length > 0 && clean[length - 1] == L'\\') clean[--length] = L'\0';
+    if (length == 0) return false;
+
+    HANDLE parent = root;
+    HANDLE ownedParent = INVALID_HANDLE_VALUE;
+    wchar_t *component = clean;
+    for (;;) {
+        wchar_t *separator = wcschr(component, L'\\');
+        if (separator) *separator = L'\0';
+        bool last = separator == NULL;
+        if (wcscmp(component, L".") == 0 ||
+            wcscmp(component, L"..") == 0 || !*component) {
+            if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+            return false;
+        }
+
+        ArchiveUnicodeString unicode = {0};
+        unicode.Length = (USHORT)(wcslen(component) * sizeof(wchar_t));
+        unicode.MaximumLength = unicode.Length;
+        unicode.Buffer = component;
+        ArchiveObjectAttributes attributes = {0};
+        attributes.Length = sizeof(attributes);
+        attributes.RootDirectory = parent;
+        attributes.ObjectName = &unicode;
+        attributes.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+        ArchiveIoStatusBlock io = {0};
+        HANDLE created = INVALID_HANDLE_VALUE;
+        bool wantDirectory = !last || directory;
+        ULONG disposition = wantDirectory
+            ? 3 /* FILE_OPEN_IF */
+            : (failIfExists ? 2 /* FILE_CREATE */ : 5 /* FILE_OVERWRITE_IF */);
+        ULONG options = FILE_SYNCHRONOUS_IO_NONALERT |
+                        FILE_OPEN_REPARSE_POINT |
+                        (wantDirectory ? FILE_DIRECTORY_FILE
+                                       : FILE_NON_DIRECTORY_FILE);
+        ACCESS_MASK access = wantDirectory
+            ? (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            : (GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        NTSTATUS status = ntCreate(&created, access, &attributes, &io,
+                                   NULL, FILE_ATTRIBUTE_NORMAL,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                       FILE_SHARE_DELETE,
+                                   disposition, options, NULL, 0);
+        if (status < 0 || created == INVALID_HANDLE_VALUE ||
+            !ArchiveHandleIsSafe(created, wantDirectory)) {
+            if (created != INVALID_HANDLE_VALUE) CloseHandle(created);
+            if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+            return false;
+        }
+        if (last) {
+            if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+            *outHandle = created;
+            return true;
+        }
+        if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+        parent = created;
+        ownedParent = created;
+        component = separator + 1;
+    }
+}
+
+static FILE *OpenExtractionFile(HANDLE root, const wchar_t *relativePath,
+                                bool failIfExists) {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    if (!OpenExtractionRelative(root, relativePath, false, failIfExists,
+                                &hFile)) {
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)hFile, _O_WRONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+    return file;
+}
+
+static bool EnsureExtractionDirectory(HANDLE root, const wchar_t *relativePath) {
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    if (!OpenExtractionRelative(root, relativePath, true, false, &directory)) {
+        return false;
+    }
+    CloseHandle(directory);
+    return true;
+}
+
+static void DeleteOpenedExtractionFile(FILE *file) {
+    if (!file) return;
+    fflush(file);
+    intptr_t raw = _get_osfhandle(_fileno(file));
+    if (raw >= 0) {
+        FILE_DISPOSITION_INFO disposition = { TRUE };
+        SetFileInformationByHandle((HANDLE)raw, FileDispositionInfo,
+                                   &disposition, sizeof(disposition));
+    }
+}
+
 bool IsPathSafeForExtraction(const wchar_t *baseDir, const wchar_t *relPath) {
     if (!baseDir || !*baseDir) return false;
     if (!relPath || !*relPath) return false;
@@ -2292,7 +4807,7 @@ bool IsPathSafeForExtraction(const wchar_t *baseDir, const wchar_t *relPath) {
     if (_wcsnicmp(canonical, canonicalBase, baseLen) != 0) return false;
     if (canonical[baseLen] != L'\\' && canonical[baseLen] != L'\0') return false;
 
-    return true;
+    return !PathHasReparseComponent(baseDir) && !PathHasReparseComponent(combined);
 }
 
 /* ========================================================================= */
@@ -2325,10 +4840,69 @@ static void WriteTarHeader(FILE *archive, const wchar_t *arcPath, uint64_t size,
     TarHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
 
-    char utf8Name[100] = {0};
-    WideCharToMultiByte(CP_UTF8, 0, arcPath, -1, utf8Name, sizeof(utf8Name) - 1, NULL, NULL);
+    char utf8Name[MAX_PATH_LEN * 3] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, arcPath, -1, utf8Name,
+                        _countof(utf8Name), NULL, NULL);
     for (size_t i = 0; utf8Name[i]; i++) if (utf8Name[i] == '\\') utf8Name[i] = '/';
-    strncpy_s(hdr.name, sizeof(hdr.name), utf8Name, _TRUNCATE);
+    size_t nameLength = strlen(utf8Name);
+    const char *bestSplit = NULL;
+    if (nameLength <= sizeof(hdr.name)) {
+        memcpy(hdr.name, utf8Name, nameLength);
+    } else {
+        for (const char *slash = utf8Name; *slash; slash++) {
+            if (*slash != '/') continue;
+            size_t prefixLength = (size_t)(slash - utf8Name);
+            size_t suffixLength = nameLength - prefixLength - 1;
+            if (prefixLength > 0 && prefixLength <= sizeof(hdr.prefix) &&
+                suffixLength > 0 && suffixLength <= sizeof(hdr.name)) {
+                bestSplit = slash;
+            }
+        }
+        if (bestSplit) {
+            size_t prefixLength = (size_t)(bestSplit - utf8Name);
+            size_t suffixLength = nameLength - prefixLength - 1;
+            memcpy(hdr.name, bestSplit + 1, suffixLength);
+            memcpy(hdr.prefix, utf8Name, prefixLength);
+        } else {
+            memcpy(hdr.name, utf8Name, sizeof(hdr.name));
+        }
+    }
+
+    if (nameLength > sizeof(hdr.name) && !bestSplit) {
+        char paxRecord[MAX_PATH_LEN * 3 + 64] = {0};
+        size_t recordLength = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            recordLength = (size_t)snprintf(
+                paxRecord, _countof(paxRecord), "%zu path=%s\n",
+                recordLength, utf8Name);
+            if (recordLength >= _countof(paxRecord)) return;
+        }
+        TarHeader pax;
+        memset(&pax, 0, sizeof(pax));
+        memcpy(pax.name, "PaxHeaders/entry", 16);
+        sprintf_s(pax.mode, sizeof(pax.mode), "%07o", 0644);
+        sprintf_s(pax.uid, sizeof(pax.uid), "%07o", 0);
+        sprintf_s(pax.gid, sizeof(pax.gid), "%07o", 0);
+        sprintf_s(pax.size, sizeof(pax.size), "%011llo",
+                  (unsigned long long)recordLength);
+        sprintf_s(pax.mtime, sizeof(pax.mtime), "%011llo",
+                  (unsigned long long)time(NULL));
+        pax.typeflag = 'x';
+        memcpy(pax.magic, "ustar\0", 6);
+        memcpy(pax.version, "00", 2);
+        memset(pax.chksum, ' ', 8);
+        unsigned int paxSum = 0;
+        const unsigned char *paxBytes = (const unsigned char *)&pax;
+        for (size_t i = 0; i < sizeof(pax); i++) paxSum += paxBytes[i];
+        sprintf_s(pax.chksum, sizeof(pax.chksum), "%06o", paxSum);
+        fwrite(&pax, 1, sizeof(pax), archive);
+        fwrite(paxRecord, 1, recordLength, archive);
+        size_t padding = (512 - (recordLength % 512)) % 512;
+        if (padding) {
+            char zeroes[512] = {0};
+            fwrite(zeroes, 1, padding, archive);
+        }
+    }
 
     sprintf_s(hdr.mode, sizeof(hdr.mode), "%07o", isDir ? 0755 : 0644);
     sprintf_s(hdr.uid, sizeof(hdr.uid), "%07o", 0);
@@ -2357,6 +4931,7 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         if (verbose) wprintf(L"a %s/\n", arcPath);
         WriteTarHeader(archive, arcPath, 0, true);
+        if (ferror(archive)) return false;
 
         wchar_t search[MAX_PATH_LEN];
         swprintf_s(search, _countof(search), L"%s\\*", fsPath);
@@ -2370,11 +4945,14 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
                 wchar_t subFs[MAX_PATH_LEN], subArc[MAX_PATH_LEN];
                 swprintf_s(subFs, _countof(subFs), L"%s\\%s", fsPath, fd.cFileName);
                 swprintf_s(subArc, _countof(subArc), L"%s/%s", arcPath, fd.cFileName);
-                TarAddEntryRecursive(archive, subFs, subArc, verbose, depth + 1);
+                if (!TarAddEntryRecursive(archive, subFs, subArc, verbose, depth + 1)) {
+                    FindClose(hFind);
+                    return false;
+                }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
         }
-        return true;
+        return !ferror(archive);
     }
 
     if (verbose) wprintf(L"a %s\n", arcPath);
@@ -2392,6 +4970,7 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
         fwrite(buf, 1, n, archive);
         totalWritten += n;
     }
+    bool inputOk = !ferror(in) && totalWritten == sz.QuadPart;
     fclose(in);
 
     size_t rem = (size_t)(totalWritten % 512);
@@ -2399,7 +4978,7 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
         uint8_t zero[512] = {0};
         fwrite(zero, 1, 512 - rem, archive);
     }
-    return true;
+    return inputOk && !ferror(archive);
 }
 
 /* Writes an RFC 1952 gzip stream of `in`, compressing with RFC 1951 deflate when <= 64MB */
@@ -2583,16 +5162,28 @@ int Builtin_Tar(wchar_t *args) {
             return 1;
         }
         for (size_t i = 0; i < inputCount; i++) {
-            TarAddEntryRecursive(arc, inputs[i], inputs[i], verbose, 0);
+            if (!TarAddEntryRecursive(arc, inputs[i], inputs[i], verbose, 0)) {
+                wprintf(L"tar: failed to add %s\n", inputs[i]);
+                fclose(arc);
+                DeleteFileW(tarPath);
+                for (size_t j = 0; j < inputCount; j++) free(inputs[j]);
+                free(inputs);
+                return 1;
+            }
         }
         uint8_t eofBlocks[1024] = {0};
-        fwrite(eofBlocks, 1, sizeof(eofBlocks), arc);
-        fclose(arc);
+        bool writeOk = fwrite(eofBlocks, 1, sizeof(eofBlocks), arc) == sizeof(eofBlocks) && !ferror(arc);
+        if (fclose(arc) != 0) writeOk = false;
         if (inputs) {
             for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
             free(inputs);
             inputs = NULL;
             inputCount = 0;
+        }
+        if (!writeOk) {
+            DeleteFileW(tarPath);
+            wprintf(L"tar: cannot write %s\n", archivePath);
+            return 1;
         }
         if (!gzipped) return 0;
 
@@ -2647,7 +5238,21 @@ int Builtin_Tar(wchar_t *args) {
         return 1;
     }
 
+    HANDLE extractionRoot = INVALID_HANDLE_VALUE;
+    if (modeExtract && !dryRun) {
+        extractionRoot = OpenExtractionRoot(outDir);
+        if (extractionRoot == INVALID_HANDLE_VALUE) {
+            fclose(arc);
+            if (gzipped) DeleteFileW(readPath);
+            wprintf(L"tar: cannot securely open extraction directory %s\n",
+                    outDir);
+            return 1;
+        }
+    }
+
     TarHeader hdr;
+    int extractRc = 0;
+    wchar_t paxPath[MAX_PATH_LEN] = {0};
     while (!g_Interrupted && fread(&hdr, 1, sizeof(hdr), arc) == sizeof(hdr)) {
         if (hdr.name[0] == '\0') break;
         char sizeBuf[13] = {0};
@@ -2655,13 +5260,57 @@ int Builtin_Tar(wchar_t *args) {
         unsigned long long fileSize = strtoull(sizeBuf, NULL, 8);
         if (fileSize > (1ULL << 40)) {
             wprintf(L"tar: corrupted or oversized entry in archive.\n");
+            extractRc = 1;
             break;
         }
         char nameBuf[101] = {0};
         memcpy(nameBuf, hdr.name, 100);
+        char fullNameBuf[512] = {0};
+        char prefixBuf[156] = {0};
+        memcpy(prefixBuf, hdr.prefix, sizeof(hdr.prefix));
+        if (prefixBuf[0]) {
+            snprintf(fullNameBuf, sizeof(fullNameBuf), "%s/%s",
+                     prefixBuf, nameBuf);
+        } else {
+            strncpy_s(fullNameBuf, sizeof(fullNameBuf), nameBuf, _TRUNCATE);
+        }
         wchar_t wName[MAX_PATH_LEN] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, nameBuf, -1, wName, _countof(wName));
+        MultiByteToWideChar(CP_UTF8, 0, fullNameBuf, -1, wName, _countof(wName));
         uint64_t skip = ((fileSize + 511ULL) / 512ULL) * 512ULL;
+
+        if (hdr.typeflag == 'x' && fileSize < _countof(paxPath) * 3) {
+            char paxData[MAX_PATH_LEN * 3] = {0};
+            if (fread(paxData, 1, (size_t)fileSize, arc) != fileSize) {
+                extractRc = 1;
+                break;
+            }
+            paxData[fileSize] = L'\0';
+            const char *pathRecord = strstr(paxData, " path=");
+            if (pathRecord) {
+                pathRecord += 6;
+                const char *recordEnd = strchr(pathRecord, '\n');
+                if (recordEnd) {
+                    size_t valueLength = (size_t)(recordEnd - pathRecord);
+                    if (valueLength >= _countof(paxData)) valueLength =
+                        _countof(paxData) - 1;
+                    MultiByteToWideChar(CP_UTF8, 0, pathRecord,
+                                        (int)valueLength, paxPath,
+                                        _countof(paxPath));
+                    paxPath[_countof(paxPath) - 1] = L'\0';
+                }
+            }
+            uint64_t padding = skip - fileSize;
+            if (padding > 0 &&
+                _fseeki64(arc, (long long)padding, SEEK_CUR) != 0) {
+                extractRc = 1;
+                break;
+            }
+            continue;
+        }
+        if (paxPath[0]) {
+            wcscpy_s(wName, _countof(wName), paxPath);
+            paxPath[0] = L'\0';
+        }
 
         if (modeList) {
             if (verbose) wprintf(L"%10llu  %s\n", fileSize, wName);
@@ -2671,6 +5320,7 @@ int Builtin_Tar(wchar_t *args) {
             if (!IsPathSafeForExtraction(outDir, wName)) {
                 wprintf(L"tar: skipping dangerous entry with path traversal: %s\n", wName);
                 if (_fseeki64(arc, (long long)skip, SEEK_CUR) != 0) break;
+                extractRc = 1;
                 continue;
             }
             if (dryRun) {
@@ -2689,8 +5339,7 @@ int Builtin_Tar(wchar_t *args) {
             for (wchar_t *p = fullOut; *p; p++) if (*p == L'/') *p = L'\\';
 
             if (hdr.typeflag == '5' || (wName[0] && wName[wcslen(wName) - 1] == L'/')) {
-                EnsureParentDirectories(fullOut);
-                CreateDirectoryW(fullOut, NULL);
+                EnsureExtractionDirectory(extractionRoot, wName);
             } else {
                 DWORD existAttr = GetFileAttributesW(fullOut);
                 if (existAttr != INVALID_FILE_ATTRIBUTES && !(existAttr & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -2705,6 +5354,8 @@ int Builtin_Tar(wchar_t *args) {
                         if (ch == L'c' || ch == L'C' || ch == L'q' || ch == L'Q') {
                             wprintf(L"tar: Operation cancelled.\n");
                             fclose(arc);
+                            if (extractionRoot != INVALID_HANDLE_VALUE)
+                                CloseHandle(extractionRoot);
                             if (gzipped) DeleteFileW(readPath);
                             return 1;
                         }
@@ -2720,12 +5371,13 @@ int Builtin_Tar(wchar_t *args) {
                     wprintf(L"tar: extraction exceeds %llu byte limit at %s (use --max-size to raise it)\n",
                             maxExtractBytes, wName);
                     fclose(arc);
+                    if (extractionRoot != INVALID_HANDLE_VALUE)
+                        CloseHandle(extractionRoot);
                     if (gzipped) DeleteFileW(readPath);
                     return 1;
                 }
-                EnsureParentDirectories(fullOut);
-                FILE *out = NULL;
-                if (_wfopen_s(&out, fullOut, L"wb") == 0 && out) {
+                FILE *out = OpenExtractionFile(extractionRoot, wName, noClobber);
+                if (out) {
                     uint64_t rem = fileSize;
                     uint64_t written = 0;
                     uint8_t buf[512];
@@ -2740,22 +5392,28 @@ int Builtin_Tar(wchar_t *args) {
                         rem -= chunk;
                         written += chunk;
                     }
+                    if (!readOk) {
+                        DeleteOpenedExtractionFile(out);
+                        wprintf(L"tar: unexpected EOF while extracting %s\n", wName);
+                        extractRc = 1;
+                    }
                     fclose(out);
                     extractedBytes += written;
                     if (!readOk) {
-                        wprintf(L"tar: unexpected EOF while extracting %s\n", wName);
-                        DeleteFileW(fullOut);
                         break;
                     }
                 } else {
                     if (_fseeki64(arc, (long long)skip, SEEK_CUR) != 0) break;
+                    extractRc = 1;
                 }
             }
         }
     }
     fclose(arc);
+    if (extractionRoot != INVALID_HANDLE_VALUE) CloseHandle(extractionRoot);
     if (gzipped) DeleteFileW(readPath);
-    return 0;
+    if (g_Interrupted) extractRc = 1;
+    return extractRc;
 }
 
 /* ========================================================================= */
@@ -2818,13 +5476,100 @@ typedef struct ZipEntryMeta {
     uint32_t offset;
 } ZipEntryMeta;
 
-static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wchar_t *arcPath,
+typedef struct ZipReadEntry {
+    char name[256];
+    uint32_t crc32;
+    uint32_t compSize;
+    uint32_t size;
+    uint32_t offset;
+    uint16_t method;
+    uint16_t flags;
+} ZipReadEntry;
+
+static bool ReadZipCentralEntries(FILE *file, ZipReadEntry **outEntries, size_t *outCount) {
+    if (!file || !outEntries || !outCount) return false;
+    *outEntries = NULL;
+    *outCount = 0;
+    if (_fseeki64(file, 0, SEEK_END) != 0) return false;
+    long long fileSize = _ftelli64(file);
+    if (fileSize < (long long)sizeof(ZipEndCentral)) return false;
+    size_t tailSize = (size_t)min(fileSize, (long long)(sizeof(ZipEndCentral) + UINT16_MAX));
+    uint8_t *tail = (uint8_t *)malloc(tailSize);
+    if (!tail) return false;
+    if (_fseeki64(file, fileSize - (long long)tailSize, SEEK_SET) != 0 ||
+        fread(tail, 1, tailSize, file) != tailSize) {
+        free(tail);
+        return false;
+    }
+
+    size_t eocdPos = SIZE_MAX;
+    for (size_t i = tailSize; i >= 4; i--) {
+        uint32_t signature = 0;
+        memcpy(&signature, tail + i - 4, sizeof(signature));
+        if (signature == 0x06054b50u) {
+            if (i - 4 + sizeof(ZipEndCentral) <= tailSize) {
+                ZipEndCentral candidate;
+                memcpy(&candidate, tail + i - 4, sizeof(candidate));
+                if (i - 4 + sizeof(candidate) + candidate.commentLen != tailSize) continue;
+                eocdPos = i - 4;
+                break;
+            }
+        }
+    }
+    if (eocdPos == SIZE_MAX) {
+        free(tail);
+        return false;
+    }
+    ZipEndCentral eocd;
+    memcpy(&eocd, tail + eocdPos, sizeof(eocd));
+    free(tail);
+    if (eocd.diskNum != 0 || eocd.diskStart != 0 ||
+        eocd.totalEntriesDisk != eocd.totalEntries || eocd.totalEntries == UINT16_MAX ||
+        (uint64_t)eocd.centralOffset + eocd.centralSize > (uint64_t)fileSize) {
+        return false;
+    }
+
+    ZipReadEntry *entries = (ZipReadEntry *)calloc(eocd.totalEntries ? eocd.totalEntries : 1,
+                                                     sizeof(ZipReadEntry));
+    if (!entries) return false;
+    if (_fseeki64(file, eocd.centralOffset, SEEK_SET) != 0) {
+        free(entries);
+        return false;
+    }
+    for (size_t i = 0; i < eocd.totalEntries; i++) {
+        ZipCentralHeader hdr;
+        if (fread(&hdr, 1, sizeof(hdr), file) != sizeof(hdr) ||
+            hdr.signature != 0x02014b50u || hdr.diskStart != 0) {
+            free(entries);
+            return false;
+        }
+        size_t nameRead = min((size_t)hdr.nameLen, sizeof(entries[i].name) - 1);
+        if (fread(entries[i].name, 1, nameRead, file) != nameRead ||
+            _fseeki64(file, (long long)(hdr.nameLen - nameRead + hdr.extraLen + hdr.commentLen),
+                      SEEK_CUR) != 0) {
+            free(entries);
+            return false;
+        }
+        entries[i].name[nameRead] = L'\0';
+        entries[i].crc32 = hdr.crc32;
+        entries[i].compSize = hdr.compSize;
+        entries[i].size = hdr.uncompSize;
+        entries[i].offset = hdr.localHeaderOffset;
+        entries[i].method = hdr.method;
+        entries[i].flags = hdr.flags;
+    }
+    *outEntries = entries;
+    *outCount = eocd.totalEntries;
+    return true;
+}
+
+static bool ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wchar_t *arcPath,
                                 ZipEntryMeta **entries, size_t *entryCount, size_t *entryCapacity, int depth,
                                 bool quiet, bool junkPaths) {
-    if (depth > 32 || g_Interrupted) return;
+    if (depth > 32 || g_Interrupted) return false;
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(fsPath, GetFileExInfoStandard, &fad)) return;
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return;
+    if (!GetFileAttributesExW(fsPath, GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return true;
 
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         wchar_t search[MAX_PATH_LEN];
@@ -2839,15 +5584,19 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
                 wchar_t subFs[MAX_PATH_LEN], subArc[MAX_PATH_LEN];
                 swprintf_s(subFs, _countof(subFs), L"%s\\%s", fsPath, fd.cFileName);
                 swprintf_s(subArc, _countof(subArc), L"%s/%s", arcPath, fd.cFileName);
-                ZipAddPathRecursive(zipFile, subFs, subArc, entries, entryCount, entryCapacity, depth + 1, quiet, junkPaths);
+                if (!ZipAddPathRecursive(zipFile, subFs, subArc, entries, entryCount, entryCapacity,
+                                         depth + 1, quiet, junkPaths)) {
+                    FindClose(hFind);
+                    return false;
+                }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
         }
-        return;
+        return !ferror(zipFile);
     }
 
     FILE *in = NULL;
-    if (_wfopen_s(&in, fsPath, L"rb") != 0 || !in) return;
+    if (_wfopen_s(&in, fsPath, L"rb") != 0 || !in) return false;
 
     uint32_t crc = 0;
     uint32_t size = 0;
@@ -2911,7 +5660,7 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     if (*entryCount >= *entryCapacity) {
         size_t newCap = (*entryCapacity == 0) ? 512 : (*entryCapacity * 2);
         ZipEntryMeta *newEntries = (ZipEntryMeta *)realloc(*entries, newCap * sizeof(ZipEntryMeta));
-        if (!newEntries) return;
+        if (!newEntries) return false;
         *entries = newEntries;
         *entryCapacity = newCap;
     }
@@ -2924,6 +5673,7 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     meta->method = method;
     meta->offset = localOffset;
     if (!quiet) wprintf(L"  adding: %S (%u -> %u bytes, %s)\n", utf8Name, size, compSize, method == 8 ? L"deflated" : L"stored");
+    return !ferror(zipFile);
 }
 
 int Builtin_Zip(wchar_t *args) {
@@ -2995,8 +5745,22 @@ int Builtin_Zip(wchar_t *args) {
     ZipEntryMeta *entries = (ZipEntryMeta *)calloc(entryCapacity, sizeof(ZipEntryMeta));
     size_t entryCount = 0;
     if (entries) {
+        bool addOk = true;
         for (size_t i = 0; i < inputCount; i++) {
-            ZipAddPathRecursive(zipFile, inputs[i], inputs[i], &entries, &entryCount, &entryCapacity, 0, quiet, junkPaths);
+            if (!ZipAddPathRecursive(zipFile, inputs[i], inputs[i], &entries, &entryCount,
+                                     &entryCapacity, 0, quiet, junkPaths)) {
+                wprintf(L"zip: failed to add %s\n", inputs[i]);
+                addOk = false;
+                break;
+            }
+        }
+        if (!addOk) {
+            fclose(zipFile);
+            DeleteFileW(archivePath);
+            free(entries);
+            for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
+            free(inputs);
+            return 1;
         }
         uint32_t centralOffset = (uint32_t)ftell(zipFile);
         for (size_t i = 0; i < entryCount; i++) {
@@ -3016,6 +5780,12 @@ int Builtin_Zip(wchar_t *args) {
         };
         fwrite(&eocd, 1, sizeof(eocd), zipFile);
         free(entries);
+    } else {
+        fclose(zipFile);
+        DeleteFileW(archivePath);
+        for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
+        free(inputs);
+        return 1;
     }
     fclose(zipFile);
     if (inputs) {
@@ -3085,14 +5855,53 @@ int Builtin_Unzip(wchar_t *args) {
         wprintf(L"---------  ----------  ----\n");
     }
 
-    ZipLocalHeader lhdr;
-    while (!g_Interrupted && fread(&lhdr, 1, sizeof(lhdr), zipFile) == sizeof(lhdr)) {
-        if (lhdr.signature != 0x04034b50u) break;
+    ZipReadEntry *centralEntries = NULL;
+    size_t centralCount = 0;
+    if (!ReadZipCentralEntries(zipFile, &centralEntries, &centralCount) || centralCount == 0) {
+        fclose(zipFile);
+        free(centralEntries);
+        wprintf(L"unzip: invalid or unsupported ZIP directory\n");
+        return 1;
+    }
+
+    HANDLE extractionRoot = INVALID_HANDLE_VALUE;
+    if (!listOnly && !dryRun) {
+        extractionRoot = OpenExtractionRoot(outDir);
+        if (extractionRoot == INVALID_HANDLE_VALUE) {
+            fclose(zipFile);
+            free(centralEntries);
+            wprintf(L"unzip: cannot securely open extraction directory %s\n",
+                    outDir);
+            return 1;
+        }
+    }
+
+    int extractRc = 0;
+    for (size_t entryIndex = 0; !g_Interrupted && entryIndex < centralCount; entryIndex++) {
+        const ZipReadEntry *central = &centralEntries[entryIndex];
+        if (_fseeki64(zipFile, central->offset, SEEK_SET) != 0) {
+            extractRc = 1;
+            break;
+        }
+        ZipLocalHeader lhdr;
+        if (fread(&lhdr, 1, sizeof(lhdr), zipFile) != sizeof(lhdr) ||
+            lhdr.signature != 0x04034b50u) {
+            extractRc = 1;
+            break;
+        }
         char utf8Name[256] = {0};
         uint16_t readName = lhdr.nameLen < 255 ? lhdr.nameLen : 255;
-        if (readName > 0 && fread(utf8Name, 1, readName, zipFile) != readName) break;
+        if (readName > 0 && fread(utf8Name, 1, readName, zipFile) != readName) {
+            extractRc = 1;
+            break;
+        }
         if (lhdr.nameLen > readName && _fseeki64(zipFile, (long long)(lhdr.nameLen - readName), SEEK_CUR) != 0) break;
         if (lhdr.extraLen > 0 && _fseeki64(zipFile, (long long)lhdr.extraLen, SEEK_CUR) != 0) break;
+        lhdr.method = central->method;
+        lhdr.flags = central->flags;
+        lhdr.crc32 = central->crc32;
+        lhdr.compSize = central->compSize;
+        lhdr.uncompSize = central->size;
 
         wchar_t wName[MAX_PATH_LEN] = {0};
         MultiByteToWideChar(CP_UTF8, 0, utf8Name, -1, wName, _countof(wName));
@@ -3117,6 +5926,7 @@ int Builtin_Unzip(wchar_t *args) {
                 if (base != wName) memmove(wName, base, (wcslen(base) + 1) * sizeof(wchar_t));
             }
             if (!IsPathSafeForExtraction(outDir, wName)) {
+                extractRc = 1;
                 if (_fseeki64(zipFile, (long long)lhdr.compSize, SEEK_CUR) != 0) break;
                 continue;
             }
@@ -3135,8 +5945,7 @@ int Builtin_Unzip(wchar_t *args) {
             for (wchar_t *p = fullOut; *p; p++) if (*p == L'/') *p = L'\\';
 
             if (wName[0] && (wName[wcslen(wName) - 1] == L'/' || wName[wcslen(wName) - 1] == L'\\')) {
-                EnsureParentDirectories(fullOut);
-                CreateDirectoryW(fullOut, NULL);
+                EnsureExtractionDirectory(extractionRoot, wName);
             } else {
                 DWORD existAttr = GetFileAttributesW(fullOut);
                 if (existAttr != INVALID_FILE_ATTRIBUTES && !(existAttr & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -3151,6 +5960,9 @@ int Builtin_Unzip(wchar_t *args) {
                         if (ch == L'c' || ch == L'C' || ch == L'q' || ch == L'Q') {
                             wprintf(L"unzip: Operation cancelled.\n");
                             fclose(zipFile);
+                            free(centralEntries);
+                            if (extractionRoot != INVALID_HANDLE_VALUE)
+                                CloseHandle(extractionRoot);
                             return 1;
                         }
                         if (ch == L'a' || ch == L'A') {
@@ -3164,32 +5976,39 @@ int Builtin_Unzip(wchar_t *args) {
                 if (lhdr.uncompSize > maxExtractBytes - extractedBytes) {
                     wprintf(L"unzip: extraction exceeds %llu byte limit at %s\n", maxExtractBytes, wName);
                     fclose(zipFile);
+                    free(centralEntries);
+                    if (extractionRoot != INVALID_HANDLE_VALUE)
+                        CloseHandle(extractionRoot);
                     return 1;
                 }
-                EnsureParentDirectories(fullOut);
                 if (!quiet) wprintf(L"  extracting: %s\n", wName);
-                FILE *out = NULL;
-                if (_wfopen_s(&out, fullOut, L"wb") == 0 && out) {
+                FILE *out = OpenExtractionFile(extractionRoot, wName, noClobber);
+                if (out) {
                     uint32_t outCrc = 0;
                     int rc = CmdcZipDecompressStream(zipFile, lhdr.compSize, lhdr.method, out, &outCrc);
-                    fclose(out);
                     if (rc != CMDC_DEFLATE_OK) {
                         wprintf(L"  error decompressing %s\n", wName);
-                        DeleteFileW(fullOut);
+                        DeleteOpenedExtractionFile(out);
+                        extractRc = 1;
                     } else if (lhdr.crc32 != 0 && outCrc != lhdr.crc32) {
                         wprintf(L"  unzip: CRC-32 checksum mismatch on %s (expected %08x, got %08x)\n", wName, lhdr.crc32, outCrc);
-                        DeleteFileW(fullOut);
+                        DeleteOpenedExtractionFile(out);
+                        extractRc = 1;
                     } else {
                         extractedBytes += lhdr.uncompSize;
                     }
+                    fclose(out);
                 } else {
                     if (_fseeki64(zipFile, (long long)lhdr.compSize, SEEK_CUR) != 0) break;
                 }
             }
         }
     }
+    free(centralEntries);
     fclose(zipFile);
-    return 0;
+    if (extractionRoot != INVALID_HANDLE_VALUE) CloseHandle(extractionRoot);
+    if (g_Interrupted) extractRc = 1;
+    return extractRc;
 }
 
 /* ========================================================================= */
@@ -3533,7 +6352,7 @@ void CmdcWriteAuditLog(const wchar_t *cmd, const wchar_t *action, const wchar_t 
     fclose(fp);
 }
 
-static bool RemoveDirectoryRecursiveW(const wchar_t *dirPath);
+bool RemoveDirectoryRecursiveW(const wchar_t *dirPath);
 
 bool CmdcRecycleFileOrDir(const wchar_t *path) {
     if (!path || !path[0]) return false;
@@ -3546,15 +6365,23 @@ bool CmdcRecycleFileOrDir(const wchar_t *path) {
     dblNull[len] = L'\0';
     dblNull[len + 1] = L'\0';
 
-    SHFILEOPSTRUCTW op;
-    ZeroMemory(&op, sizeof(op));
-    op.wFunc = FO_DELETE;
-    op.pFrom = dblNull;
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-    int rc = SHFileOperationW(&op);
-    if (rc == 0 && !op.fAnyOperationsAborted && GetFileAttributesW(dblNull) == INVALID_FILE_ATTRIBUTES) {
-        return true;
+    typedef int (WINAPI *PFN_SHFileOperationW)(LPSHFILEOPSTRUCTW);
+    HMODULE hShell32 = LoadLibraryW(L"shell32.dll");
+    PFN_SHFileOperationW pSHFileOp = hShell32 ? (PFN_SHFileOperationW)(void *)GetProcAddress(hShell32, "SHFileOperationW") : NULL;
+    if (pSHFileOp) {
+        SHFILEOPSTRUCTW op;
+        ZeroMemory(&op, sizeof(op));
+        op.wFunc = FO_DELETE;
+        op.pFrom = dblNull;
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+        int rc = pSHFileOp(&op);
+        if (rc == 0 && !op.fAnyOperationsAborted && GetFileAttributesW(dblNull) == INVALID_FILE_ATTRIBUTES) {
+            CmdcPathCacheInvalidate();
+            FreeLibrary(hShell32);
+            return true;
+        }
     }
+    if (hShell32) FreeLibrary(hShell32);
     /* Fallback in headless/sandboxed environments without Shell Recycle Bin service */
     DWORD attr = GetFileAttributesW(dblNull);
     if (attr == INVALID_FILE_ATTRIBUTES) return false;
@@ -3562,9 +6389,13 @@ bool CmdcRecycleFileOrDir(const wchar_t *path) {
         SetFileAttributesW(dblNull, attr & ~FILE_ATTRIBUTE_READONLY);
     }
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-        return RemoveDirectoryRecursiveW(dblNull);
+        bool ok = RemoveDirectoryRecursiveW(dblNull);
+        if (ok) CmdcPathCacheInvalidate();
+        return ok;
     }
-    return DeleteFileW(dblNull) != FALSE;
+    bool ok = DeleteFileW(dblNull) != FALSE;
+    if (ok) CmdcPathCacheInvalidate();
+    return ok;
 }
 
 static bool CheckOverwritePermission(const wchar_t *targetFile, bool promptOverwrite, bool noClobber,
@@ -3734,11 +6565,13 @@ static bool RemoveDirectoryRecursiveDepthW(const wchar_t *dirPath, int depth) {
     return ok;
 }
 
-static bool RemoveDirectoryRecursiveW(const wchar_t *dirPath) {
-    return RemoveDirectoryRecursiveDepthW(dirPath, 0);
+bool RemoveDirectoryRecursiveW(const wchar_t *dirPath) {
+    bool ok = RemoveDirectoryRecursiveDepthW(dirPath, 0);
+    if (ok) CmdcPathCacheInvalidate();
+    return ok;
 }
 
-static bool CreateDirectoryRecursiveW(const wchar_t *dirPath) {
+bool CreateDirectoryRecursiveW(const wchar_t *dirPath) {
     wchar_t temp[MAX_PATH_LEN];
     if (wcscpy_s(temp, MAX_PATH_LEN, dirPath) != 0) return false;
     size_t len = wcslen(temp);
@@ -3755,7 +6588,10 @@ static bool CreateDirectoryRecursiveW(const wchar_t *dirPath) {
             *p = saved;
         }
     }
-    if (CreateDirectoryW(temp, NULL)) return true;
+    if (CreateDirectoryW(temp, NULL)) {
+        CmdcPathCacheInvalidate();
+        return true;
+    }
     return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
@@ -3777,21 +6613,6 @@ static bool ResolveDestinationPath(const wchar_t *src, const wchar_t *dst, wchar
     return wcscpy_s(outPath, outSize, dst) == 0;
 }
 
-typedef struct TransferProgressContext {
-    const wchar_t *verb;       /* L"Copying", L"Moving", L"Syncing" */
-    const wchar_t *fileName;   /* Current file display name */
-    size_t fileIndex;          /* 1-based current file index */
-    size_t totalFiles;         /* Total files in batch */
-    uint64_t baseDoneBytes;    /* Bytes completed in previous files */
-    uint64_t grandTotalBytes;  /* Total bytes across all files in batch */
-    uint64_t currentFileBytes; /* Size of current file */
-    DWORD startTick;           /* GetTickCount() at start of batch */
-    DWORD lastRenderTick;      /* Throttle in-place console updates */
-    bool isTty;                /* Interactive console output */
-    bool showProgress;         /* Whether progress display is enabled */
-    bool renderedLine;         /* Whether an in-place line is active */
-} TransferProgressContext;
-
 static void FormatTransferBytes(uint64_t bytes, wchar_t *out, size_t outSize) {
     if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
         swprintf_s(out, outSize, L"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
@@ -3804,7 +6625,7 @@ static void FormatTransferBytes(uint64_t bytes, wchar_t *out, size_t outSize) {
     }
 }
 
-static void RenderTransferProgress(TransferProgressContext *ctx, uint64_t fileDone, uint64_t fileTotal, bool isFinal) {
+void RenderTransferProgress(TransferProgressContext *ctx, uint64_t fileDone, uint64_t fileTotal, bool isFinal) {
     if (!ctx || !ctx->showProgress) return;
 
     DWORD now = GetTickCount();
@@ -3903,7 +6724,7 @@ static DWORD CALLBACK Win32TransferProgressRoutine(
     return PROGRESS_CONTINUE;
 }
 
-static uint64_t QuerySingleFileSize(const wchar_t *path) {
+uint64_t QuerySingleFileSize(const wchar_t *path) {
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
         !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -3966,6 +6787,7 @@ static bool CopyOneFile(const wchar_t *src, const wchar_t *dst, TransferProgress
     } else if (g_CopyOpts.verbose) {
         wprintf(L"%s -> %s\n", src, dst);
     }
+    if (ok) CmdcPathCacheInvalidate();
     return ok;
 }
 
@@ -4033,6 +6855,7 @@ static bool CopyDirectoryRecursive(const wchar_t *srcDir, const wchar_t *dstDir,
     } while (FindNextFileW(h, &fd));
 
     FindClose(h);
+    if (progCtx) progCtx->fileName = NULL;
     return allOk;
 }
 
@@ -4105,6 +6928,7 @@ int Builtin_Cd(wchar_t *path) {
         }
         return 1;
     }
+    CmdcPathCacheInvalidateCurrentDirectory();
     if (iswalpha(target[0]) && target[1] == L':') {
         wchar_t driveEnv[8] = { L'=', (wchar_t)towupper(target[0]), L':', L'\0' };
         wchar_t fullTgt[MAX_PATH_LEN] = {0};
@@ -4119,7 +6943,7 @@ int Builtin_Pwd(void) {
     return Builtin_Cd(L"");
 }
 
-static void FormatNumberWithCommas(uint64_t val, wchar_t *out, size_t outLen) {
+void FormatNumberWithCommas(uint64_t val, wchar_t *out, size_t outLen) {
     wchar_t raw[32];
     swprintf_s(raw, _countof(raw), L"%llu", (unsigned long long)val);
     size_t len = wcslen(raw);
@@ -4154,7 +6978,7 @@ static int GetConsoleWidth(void) {
     return 80;
 }
 
-static int GetConsoleHeight(void) {
+int GetConsoleHeight(void) {
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut != INVALID_HANDLE_VALUE && hOut != NULL) {
         CONSOLE_SCREEN_BUFFER_INFO csbi;
@@ -4166,13 +6990,7 @@ static int GetConsoleHeight(void) {
     return 25;
 }
 
-typedef struct DirPager {
-    bool enabled;
-    int screenHeight;
-    int linesPrinted;
-} DirPager;
-
-static bool DirPagerLine(DirPager *pager) {
+bool DirPagerLine(DirPager *pager) {
     if (!pager || !pager->enabled) return true;
     pager->linesPrinted++;
     if (pager->linesPrinted >= pager->screenHeight - 1) {
@@ -4985,6 +7803,61 @@ int Builtin_Dir(wchar_t *target) {
     }
 }
 
+enum {
+    CMDC_S_IFREG = 0100000,
+    CMDC_S_IFDIR = 0040000,
+    CMDC_S_IFLNK = 0120000
+};
+
+static bool CmdcIsExecutablePath(const wchar_t *path) {
+    if (!path) return false;
+    const wchar_t *dot = wcsrchr(path, L'.');
+    return dot && (_wcsicmp(dot, L".exe") == 0 || _wcsicmp(dot, L".com") == 0 ||
+                   _wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0 ||
+                   _wcsicmp(dot, L".ps1") == 0);
+}
+
+static unsigned CmdcPosixMode(const wchar_t *path, DWORD attributes) {
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return CMDC_S_IFLNK | 0777;
+    bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    bool readOnly = (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    unsigned permissions = directory
+        ? (readOnly ? 0555 : 0777)
+        : (readOnly ? 0444 : 0666);
+    if (!directory && CmdcIsExecutablePath(path)) permissions |= 0111;
+    return (directory ? CMDC_S_IFDIR : CMDC_S_IFREG) | permissions;
+}
+
+static bool CmdcQueryFileInfo(const wchar_t *path, bool followLink, WIN32_FILE_ATTRIBUTE_DATA *info) {
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           (followLink ? 0 : FILE_FLAG_OPEN_REPARSE_POINT) |
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION handleInfo;
+    BOOL ok = GetFileInformationByHandle(h, &handleInfo);
+    CloseHandle(h);
+    if (!ok) return false;
+    info->dwFileAttributes = handleInfo.dwFileAttributes;
+    info->ftCreationTime = handleInfo.ftCreationTime;
+    info->ftLastAccessTime = handleInfo.ftLastAccessTime;
+    info->ftLastWriteTime = handleInfo.ftLastWriteTime;
+    info->nFileSizeHigh = handleInfo.nFileSizeHigh;
+    info->nFileSizeLow = handleInfo.nFileSizeLow;
+    return true;
+}
+
+static void CmdcModeString(unsigned mode, wchar_t text[11]) {
+    unsigned type = mode & 0170000;
+    text[0] = type == CMDC_S_IFLNK ? L'l' : type == CMDC_S_IFDIR ? L'd' : L'-';
+    static const unsigned bits[9] = {
+        0400, 0200, 0100, 0040, 0020, 0010, 0004, 0002, 0001
+    };
+    static const wchar_t letters[9] = {L'r', L'w', L'x', L'r', L'w', L'x', L'r', L'w', L'x'};
+    for (size_t i = 0; i < _countof(bits); i++) text[i + 1] = (mode & bits[i]) ? letters[i] : L'-';
+    text[10] = L'\0';
+}
+
 typedef enum LsSortKey { LS_SORT_NAME, LS_SORT_SIZE, LS_SORT_TIME } LsSortKey;
 typedef enum LsLayout { LS_LAYOUT_AUTO, LS_LAYOUT_COLUMNS, LS_LAYOUT_ACROSS, LS_LAYOUT_ONE } LsLayout;
 
@@ -5344,16 +8217,8 @@ static void LsPrintLong(const LsEntry *e, const LsOptions *o) {
     wchar_t owner[128] = L"";
     QueryFileOwnerEx(e->fullPath, o->showGroup, o->numericIds, owner, _countof(owner));
 
-    bool isDir = LsIsDirectory(e);
-    bool exec = isDir || LsIsExecutableName(e->name);
-    bool readOnly = (e->attributes & FILE_ATTRIBUTE_READONLY) != 0;
     wchar_t mode[12];
-    mode[0] = isDir ? L'd' : (LsIsLink(e) ? L'l' : L'-');
-    for (int t = 0; t < 3; t++) {
-        mode[1 + t * 3] = L'r';
-        mode[2 + t * 3] = readOnly ? L'-' : L'w';
-        mode[3 + t * 3] = exec ? L'x' : L'-';
-    }
+    CmdcModeString(CmdcPosixMode(e->fullPath, e->attributes), mode);
     size_t modeLen = 10;
     if (o->showAcl) {
         mode[modeLen++] = LsHasExplicitAcl(e->fullPath) ? L'+' : L' ';
@@ -5646,6 +8511,8 @@ int Builtin_Ls(wchar_t *args) {
         }
         if (!endOfOptions && (wcscmp(token, L"/?") == 0 || wcscmp(token, L"--help") == 0)) {
             LsPrintHelp();
+            LsFreeEntries(ops.files, ops.fileCount);
+            LsFreeEntries(ops.dirs, ops.dirCount);
             return 0;
         }
         if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
@@ -6185,6 +9052,7 @@ static int RenameFiles(wchar_t *args) {
         EnsureExtendedPathPrefix(fromLong, MAX_PATH_LEN);
         EnsureExtendedPathPrefix(toLong, MAX_PATH_LEN);
         if (MoveFileW(fromLong, toLong)) {
+            CmdcPathCacheInvalidate();
             renamed++;
             continue;
         }
@@ -6308,6 +9176,7 @@ static int MoveOperand(wchar_t *source, wchar_t *destination, bool *autoAll, boo
 
             if (MoveFileWithProgressW(sourceFile, targetFile, Win32TransferProgressRoutine, &progCtx,
                                       MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) {
+                CmdcPathCacheInvalidate();
                 moved++;
                 RenderTransferProgress(&progCtx, fsz.QuadPart, fsz.QuadPart, true);
                 progCtx.baseDoneBytes += fsz.QuadPart;
@@ -6360,6 +9229,7 @@ static int MoveOperand(wchar_t *source, wchar_t *destination, bool *autoAll, boo
         wprintf(L"The system cannot find the file specified.\n");
         return 1;
     }
+    CmdcPathCacheInvalidate();
     RenderTransferProgress(&progCtx, fsz, fsz, true);
     if (g_MoveOpts.verbose) wprintf(L"%s -> %s\n", source, finalDest);
     wprintf(L"        1 file(s) moved.\n");
@@ -6569,10 +9439,12 @@ static int DeleteWildcardFilesRecursiveDepth(const wchar_t *baseDir, const wchar
             }
             if (recycle) {
                 if (CmdcRecycleFileOrDir(fullFile)) {
+                    CmdcPathCacheInvalidate();
                     CmdcWriteAuditLog(L"del", L"RECYCLE", fullFile);
                     deleted++;
                 }
             } else if (DeleteFileW(fullFile)) {
+                CmdcPathCacheInvalidate();
                 CmdcWriteAuditLog(L"del", L"DELETE", fullFile);
                 deleted++;
             }
@@ -6791,6 +9663,7 @@ static int DelRun(wchar_t *args, bool unixMode) {
                 if (dryRun) {
                     wprintf(L"  [DRY-RUN] Would remove directory: %s\n", token);
                 } else if (RemoveDirectoryW(token)) {
+                    CmdcPathCacheInvalidate();
                     CmdcWriteAuditLog(L"del", L"DELETE_DIR", token);
                     if (verbose) wprintf(L"removed directory '%s'\n", token);
                 } else {
@@ -6811,6 +9684,7 @@ static int DelRun(wchar_t *args, bool unixMode) {
             } else if (dryRun) {
                 wprintf(L"  [DRY-RUN] Would %s directory tree: %s\n", recycle ? L"recycle" : L"remove", token);
             } else if (recycle ? CmdcRecycleFileOrDir(token) : RemoveDirectoryRecursiveW(token)) {
+                CmdcPathCacheInvalidate();
                 CmdcWriteAuditLog(L"del", recycle ? L"RECYCLE_DIR" : L"DELETE_DIR", token);
                 if (verbose) wprintf(L"removed directory '%s'\n", token);
             } else {
@@ -6825,6 +9699,7 @@ static int DelRun(wchar_t *args, bool unixMode) {
                     SetFileAttributesW(token, attr & ~FILE_ATTRIBUTE_READONLY);
                 }
                 if (recycle ? CmdcRecycleFileOrDir(token) : (DeleteFileW(token) != FALSE)) {
+                    CmdcPathCacheInvalidate();
                     CmdcWriteAuditLog(L"del", recycle ? L"RECYCLE" : L"DELETE", token);
                     if (verbose) wprintf(L"removed '%s'\n", token);
                 } else {
@@ -7012,11 +9887,13 @@ int Builtin_Rd(wchar_t *path) {
 
         if (parents && !recursive) {
             status |= RemoveDirAndParents(token, verbose);
+            CmdcPathCacheInvalidate();
             continue;
         }
         if (verbose) wprintf(L"rmdir: removing directory, '%s'\n", token);
         bool ok = recursive ? RemoveDirectoryRecursiveW(token) : (RemoveDirectoryW(token) != 0);
         if (ok) {
+            CmdcPathCacheInvalidate();
             CmdcWriteAuditLog(L"rmdir", recursive ? L"REMOVE_TREE" : L"REMOVE_DIR", token);
         } else {
             wprintf(L"The system cannot remove the directory %s.\n", token);
@@ -7038,7 +9915,9 @@ static void StatPrintFormat(const wchar_t *fmt, const wchar_t *path, const WIN32
     ft.HighPart = fad->ftLastWriteTime.dwHighDateTime;
     ft.LowPart = fad->ftLastWriteTime.dwLowDateTime;
     unsigned long long epoch = (ft.QuadPart - 116444736000000000ULL) / 10000000ULL;
-    bool isDir = (fad->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    unsigned mode = CmdcPosixMode(path, fad->dwFileAttributes);
+    bool isLink = (mode & 0170000) == CMDC_S_IFLNK;
+    bool isDir = (mode & 0170000) == CMDC_S_IFDIR;
 
     for (const wchar_t *p = fmt; *p; p++) {
         if (*p == L'\\' && p[1]) {
@@ -7054,7 +9933,15 @@ static void StatPrintFormat(const wchar_t *fmt, const wchar_t *path, const WIN32
             switch (*p) {
             case L'n': wprintf(L"%s", path); break;
             case L's': wprintf(L"%llu", sz.QuadPart); break;
-            case L'F': wprintf(L"%s", isDir ? L"directory" : L"regular file"); break;
+            case L'a': wprintf(L"%o", mode & 07777); break;
+            case L'A': {
+                wchar_t modeText[11];
+                CmdcModeString(mode, modeText);
+                wprintf(L"%s", modeText);
+                break;
+            }
+            case L'f': wprintf(L"%x", mode); break;
+            case L'F': wprintf(L"%s", isLink ? L"symbolic link" : isDir ? L"directory" : L"regular file"); break;
             case L'Y': wprintf(L"%llu", epoch); break;
             case L'y':
                 wprintf(L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
@@ -7075,12 +9962,15 @@ int Builtin_Stat(wchar_t *args) {
     wchar_t format[MAX_PATH_LEN] = {0};
     bool haveFormat = false;
     bool havePath = false;
+    bool followLink = false;
     bool endOfOptions = false;
     bool usageError = false;
 
     while (!usageError && ReadTokenEx(&cursor, token, MAX_PATH_LEN, true)) {
         if (!endOfOptions && wcscmp(token, L"--") == 0) {
             endOfOptions = true;
+        } else if (!endOfOptions && wcscmp(token, L"-L") == 0) {
+            followLink = true;
         } else if (!endOfOptions && wcscmp(token, L"-c") == 0) {
             if (!ReadTokenEx(&cursor, format, MAX_PATH_LEN, true)) usageError = true;
             haveFormat = true;
@@ -7095,11 +9985,11 @@ int Builtin_Stat(wchar_t *args) {
         }
     }
     if (usageError || !havePath) {
-        wprintf(L"Usage: stat [-c FORMAT] <path>\n");
+        wprintf(L"Usage: stat [-L] [-c FORMAT] <path>\n");
         return 1;
     }
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) {
+    if (!CmdcQueryFileInfo(path, followLink, &fad)) {
         wprintf(L"stat: cannot stat '%s': No such file or directory\n", path);
         return 1;
     }
@@ -7117,12 +10007,16 @@ int Builtin_Stat(wchar_t *args) {
     FileTimeToLocalFileTime(&fad.ftLastWriteTime, &lft);
     FileTimeToSystemTime(&lft, &st);
 
+    unsigned mode = CmdcPosixMode(path, fad.dwFileAttributes);
+    wchar_t modeText[11];
+    CmdcModeString(mode, modeText);
     wprintf(L"  File: %s\n", path);
     wprintf(L"  Size: %llu bytes\n", sz.QuadPart);
-    wprintf(L"  Type: %s\n", (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? L"Directory" : L"Regular File");
+    wprintf(L"  Type: %s\n", (mode & 0170000) == CMDC_S_IFLNK ? L"Symbolic Link" :
+            (mode & 0170000) == CMDC_S_IFDIR ? L"Directory" : L"Regular File");
+    wprintf(L"Access: (%04o/%s)\n", mode & 07777, modeText);
     wprintf(L"Modify: %04d-%02d-%02d %02d:%02d:%02d\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    wprintf(L" Access: %s%s%s%s\n",
-            (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? L"r--" : L"rw-",
+    wprintf(L" Windows attributes:%s%s%s\n",
             (fad.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) ? L" (hidden)" : L"",
             (fad.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) ? L" (system)" : L"",
             (fad.dwFileAttributes & FILE_ATTRIBUTE_ARCHIVE) ? L" (archive)" : L"");
@@ -7160,10 +10054,18 @@ static bool ParseTruncateSize(const wchar_t *text, long long *value, wchar_t *si
     return true;
 }
 
-static long long TruncateTargetSize(long long current, long long n, wchar_t sign) {
-    if (sign == L'+') return current + n;
-    if (sign == L'-') return current > n ? current - n : 0;
-    return n;
+static bool TruncateTargetSize(long long current, long long n, wchar_t sign, long long *out) {
+    if (sign == L'+' && current > LLONG_MAX - n) return false;
+    if (sign == L'+') {
+        *out = current + n;
+        return true;
+    }
+    if (sign == L'-') {
+        *out = current > n ? current - n : 0;
+        return true;
+    }
+    *out = n;
+    return true;
 }
 
 int Builtin_Truncate(wchar_t *args) {
@@ -7201,6 +10103,7 @@ int Builtin_Truncate(wchar_t *args) {
                     L"   /confirm  Ask before truncating each file (also /c, /p, -i).\n"
                     L"   /dryrun   Show what would be truncated without changing files.\n"
                     L"   /y, -f    Do not prompt.\n");
+            for (size_t i = 0; i < fileCount; i++) free(files[i]);
             free(files);
             return 0;
         } else if (_wcsicmp(token, L"/confirm") == 0 || _wcsicmp(token, L"--confirm") == 0 ||
@@ -7278,7 +10181,12 @@ int Builtin_Truncate(wchar_t *args) {
             continue;
         }
         long long current = exists ? (long long)(((ULONGLONG)info.nFileSizeHigh << 32) | info.nFileSizeLow) : 0;
-        long long target = TruncateTargetSize(current, n, sign);
+        long long target = 0;
+        if (!TruncateTargetSize(current, n, sign, &target)) {
+            wprintf(L"truncate: resulting size is too large for '%s'\n", name);
+            rc = 1;
+            continue;
+        }
 
         if (dryRun) {
             wprintf(L"  [DRY-RUN] Would truncate '%s' to %lld bytes\n", name, target);
@@ -7308,6 +10216,7 @@ int Builtin_Truncate(wchar_t *args) {
             rc = 1;
         } else {
             CmdcWriteAuditLog(L"truncate", L"TRUNCATE", name);
+            CmdcPathCacheInvalidate();
         }
         CloseHandle(h);
     }
@@ -7519,6 +10428,8 @@ int Builtin_Touch(wchar_t *args) {
         if (!SetFileTime(h, NULL, pAtime, pMtime)) {
             wprintf(L"touch: %s: Could not set times\n", files[i]);
             status = 1;
+        } else {
+            CmdcPathCacheInvalidate();
         }
         CloseHandle(h);
     }
@@ -7530,12 +10441,80 @@ int Builtin_Touch(wchar_t *args) {
 static bool g_AttribIncludeDirs = false;
 static bool g_AttribOnLink = false;
 static bool g_AttribVerbose = false;
+static wchar_t g_ChmodModeSpec[128] = {0};
+
+static bool ChmodModeResult(const wchar_t *path, DWORD attributes, const wchar_t *spec, unsigned *outMode) {
+    if (!path || !spec || !*spec || !outMode) return false;
+    unsigned mode = CmdcPosixMode(path, attributes) & 07777;
+    const wchar_t *octalEnd = spec;
+    unsigned numeric = 0;
+    while (iswdigit(*octalEnd) && *octalEnd <= L'7') {
+        numeric = numeric * 8 + (unsigned)(*octalEnd - L'0');
+        octalEnd++;
+    }
+    if (octalEnd != spec && *octalEnd == L'\0') {
+        if (numeric > 07777) return false;
+        *outMode = numeric;
+        return true;
+    }
+
+    for (const wchar_t *clause = spec; *clause;) {
+        unsigned who = 0;
+        while (*clause == L'u' || *clause == L'g' || *clause == L'o' || *clause == L'a') {
+            if (*clause == L'u') who |= 0700;
+            else if (*clause == L'g') who |= 0070;
+            else if (*clause == L'o') who |= 0007;
+            else who |= 0777;
+            clause++;
+        }
+        if (who == 0) who = 0777;
+        wchar_t operation = *clause++;
+        if (operation != L'+' && operation != L'-' && operation != L'=') return false;
+        unsigned permissions = 0;
+        while (*clause && *clause != L',') {
+            switch (*clause) {
+                case L'r': permissions |= 0444; break;
+                case L'w': permissions |= 0222; break;
+                case L'x':
+                case L'X': permissions |= 0111; break;
+                case L's':
+                case L't': break;
+                default: return false;
+            }
+            clause++;
+        }
+        unsigned affected = permissions & who;
+        if (operation == L'=' || operation == L'-') mode &= ~affected;
+        if (operation == L'+') mode |= affected;
+        else if (operation == L'=') mode |= affected;
+        if (*clause == L',') clause++;
+    }
+    *outMode = mode;
+    return true;
+}
+
+static DWORD ChmodAttributes(const wchar_t *path, DWORD attributes) {
+    unsigned mode = 0;
+    if (!g_ChmodModeSpec[0] || !ChmodModeResult(path, attributes, g_ChmodModeSpec, &mode)) {
+        return attributes;
+    }
+    DWORD result = attributes;
+    if (mode & 0222) result &= ~FILE_ATTRIBUTE_READONLY;
+    else result |= FILE_ATTRIBUTE_READONLY;
+    return result;
+}
 
 static bool AttribApply(const wchar_t *path, DWORD attr) {
-    if (!g_AttribOnLink) return SetFileAttributesW(path, attr) != 0;
-    HANDLE h = CreateFileW(path, FILE_WRITE_ATTRIBUTES,
+    DWORD existing = GetFileAttributesW(path);
+    if (!(existing & FILE_ATTRIBUTE_REPARSE_POINT) && !g_AttribOnLink) {
+        bool ok = SetFileAttributesW(path, attr) != 0;
+        if (ok) CmdcPathCacheInvalidate();
+        return ok;
+    }
+    HANDLE h = CreateFileW(path, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                           OPEN_EXISTING, (g_AttribOnLink ? FILE_FLAG_OPEN_REPARSE_POINT : 0) |
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
     FILE_BASIC_INFO info;
     ZeroMemory(&info, sizeof(info));
@@ -7544,6 +10523,7 @@ static bool AttribApply(const wchar_t *path, DWORD attr) {
     if (info.FileAttributes == 0) info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
     BOOL ok = SetFileInformationByHandle(h, FileBasicInfo, &info, sizeof(info));
     CloseHandle(h);
+    if (ok) CmdcPathCacheInvalidate();
     return ok != 0;
 }
 
@@ -7581,10 +10561,12 @@ static int ProcessAttribWildcardRecursiveDepth(const wchar_t *baseDir, const wch
             wchar_t fullCanonical[MAX_PATH_LEN];
             GetFullPathNameW(fullFile, MAX_PATH_LEN, fullCanonical, NULL);
 
-            if (setMask == 0 && clearMask == 0) {
+            if (setMask == 0 && clearMask == 0 && g_ChmodModeSpec[0] == L'\0') {
                 PrintAttribLine(fd.dwFileAttributes, fullCanonical);
             } else {
-                DWORD nextAttr = (fd.dwFileAttributes | setMask) & ~clearMask;
+                DWORD nextAttr = g_ChmodModeSpec[0]
+                    ? ChmodAttributes(fullCanonical, fd.dwFileAttributes)
+                    : (fd.dwFileAttributes | setMask) & ~clearMask;
                 if (nextAttr == 0) nextAttr = FILE_ATTRIBUTE_NORMAL;
                 if (AttribApply(fullCanonical, nextAttr) && g_AttribVerbose) wprintf(L"%s\n", fullCanonical);
             }
@@ -7636,6 +10618,7 @@ int Builtin_Attrib(wchar_t *args, bool isChmod) {
     g_AttribIncludeDirs = false;
     g_AttribOnLink = false;
     g_AttribVerbose = false;
+    g_ChmodModeSpec[0] = L'\0';
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
         if (_wcsicmp(token, L"/s") == 0) {
@@ -7671,10 +10654,25 @@ int Builtin_Attrib(wchar_t *args, bool isChmod) {
             g_AttribVerbose = true;
             continue;
         }
-        if (isChmod && (wcscmp(token, L"-w") == 0 || wcscmp(token, L"444") == 0)) {
-            setMask |= FILE_ATTRIBUTE_READONLY;
-        } else if (isChmod && (wcscmp(token, L"+w") == 0 || wcscmp(token, L"644") == 0 || wcscmp(token, L"755") == 0)) {
-            clearMask |= FILE_ATTRIBUTE_READONLY;
+        if (isChmod && wcscmp(token, L"-h") == 0) {
+            g_AttribOnLink = true;
+            continue;
+        }
+        if (isChmod && (iswdigit(token[0]) || token[0] == L'+' ||
+                        token[0] == L'-' || wcschr(token, L'=') != NULL)) {
+            unsigned parsedMode = 0;
+            DWORD dummyAttributes = FILE_ATTRIBUTE_NORMAL;
+            bool looksLikeMode = token[0] == L'+' || token[0] == L'-' ||
+                                 ChmodModeResult(L"x", dummyAttributes, token, &parsedMode);
+            if (looksLikeMode && (token[0] == L'+' || token[0] == L'-' ||
+                                  wcschr(token, L'=') != NULL || iswdigit(token[0]))) {
+                if (!ChmodModeResult(L"x", dummyAttributes, token, &parsedMode)) {
+                    if (!chmodQuiet) wprintf(L"chmod: invalid mode: '%s'\n", token);
+                    return 1;
+                }
+                wcscpy_s(g_ChmodModeSpec, _countof(g_ChmodModeSpec), token);
+                continue;
+            }
         } else if ((token[0] == L'+' || token[0] == L'-') && token[1] && !token[2]) {
             bool add = (token[0] == L'+');
             DWORD bit = 0;
@@ -7691,7 +10689,15 @@ int Builtin_Attrib(wchar_t *args, bool isChmod) {
             }
         } else if (!target[0]) {
             wcscpy_s(target, _countof(target), token);
+        } else if (isChmod) {
+            if (!chmodQuiet) wprintf(L"chmod: too many file operands: '%s'\n", token);
+            return 1;
         }
+    }
+
+    if (isChmod && !target[0]) {
+        wprintf(L"Usage: chmod [-Rfv] [-h] MODE FILE\n");
+        return 1;
     }
 
     if (!target[0] || wcspbrk(target, L"*?") != NULL) {
@@ -7725,12 +10731,14 @@ int Builtin_Attrib(wchar_t *args, bool isChmod) {
     wchar_t fullCanonical[MAX_PATH_LEN];
     GetFullPathNameW(target, MAX_PATH_LEN, fullCanonical, NULL);
 
-    if (setMask == 0 && clearMask == 0) {
+    if (setMask == 0 && clearMask == 0 && g_ChmodModeSpec[0] == L'\0') {
         PrintAttribLine(attr, fullCanonical);
         return 0;
     }
 
-    DWORD nextAttr = (attr | setMask) & ~clearMask;
+    DWORD nextAttr = g_ChmodModeSpec[0]
+        ? ChmodAttributes(target, attr)
+        : (attr | setMask) & ~clearMask;
     if (nextAttr == 0) nextAttr = FILE_ATTRIBUTE_NORMAL;
     if (!AttribApply(target, nextAttr)) {
         if (!chmodQuiet) wprintf(L"Unable to change attributes on %s (Error %lu).\n", target, GetLastError());
@@ -8274,6 +11282,7 @@ int Builtin_Pushd(wchar_t *args) {
         }
         return 1;
     }
+    CmdcPathCacheInvalidateCurrentDirectory();
     wcscpy_s(g_DirStack[g_DirStackSize++], MAX_PATH_LEN, cur);
     return Builtin_Dirs();
 }
@@ -8292,6 +11301,7 @@ int Builtin_Popd(wchar_t *args) {
     }
     g_DirStackSize--;
     SetCurrentDirectoryW(g_DirStack[g_DirStackSize]);
+    CmdcPathCacheInvalidateCurrentDirectory();
     return Builtin_Dirs();
 }
 
@@ -8306,7 +11316,7 @@ int Builtin_Dirs(void) {
     return 0;
 }
 
-static void EmitNameTerminated(const wchar_t *s, bool nulTerm) {
+void EmitNameTerminated(const wchar_t *s, bool nulTerm) {
     wprintf(L"%s", s);
     fputwc(nulTerm ? L'\0' : L'\n', stdout);
 }
@@ -8506,6 +11516,7 @@ static int LnRun(wchar_t *args, bool dosMessages) {
         DWORD flags = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 /* SYMBOLIC_LINK_FLAG_DIRECTORY */ : 0;
         flags |= 2 /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */;
         if (CreateSymbolicLinkW(finalLink, target, flags)) {
+            CmdcPathCacheInvalidate();
             if (verbose) wprintf(L"'%s' -> '%s'\n", finalLink, target);
             else if (dosMessages) wprintf(L"Symbolic link created: %s -> %s\n", finalLink, target);
             return 0;
@@ -8515,6 +11526,7 @@ static int LnRun(wchar_t *args, bool dosMessages) {
         }
     } else {
         if (CreateHardLinkW(finalLink, target, NULL)) {
+            CmdcPathCacheInvalidate();
             if (verbose) wprintf(L"'%s' => '%s'\n", finalLink, target);
             else if (dosMessages) wprintf(L"Hard link created: %s -> %s\n", finalLink, target);
             return 0;
@@ -8674,6 +11686,9 @@ int Builtin_Label(wchar_t *args) {
     wprintf(L"Could not set volume label (Error %lu).\n", GetLastError());
     return 1;
 }
+
+/* --- cmdc_fs_advanced.c --- */
+
 
 /* ========================================================================= */
 /* ROBOCOPY ENGINE                                                           */
@@ -9294,11 +12309,13 @@ static int Builtin_PosixFind(wchar_t *args) {
             /* Name matching is already case-insensitive, so -iname is an alias of -name. */
             if (!ReadTokenEx(&cursor, namePat, _countof(namePat), true)) {
                 wprintf(L"Usage: find [dir] [-name|-iname pattern] [-path pattern] [-type f|d] [-mindepth n] [-maxdepth n] [-print]\n");
+                FindFreeExecSpec(exec);
                 return 1;
             }
         } else if (_wcsicmp(token, L"-path") == 0) {
             if (!ReadTokenEx(&cursor, pathPat, _countof(pathPat), true)) {
                 wprintf(L"Usage: find [dir] [-name|-iname pattern] [-path pattern] [-type f|d] [-mindepth n] [-maxdepth n] [-print]\n");
+                FindFreeExecSpec(exec);
                 return 1;
             }
             for (wchar_t *p = pathPat; *p; p++) {
@@ -9309,17 +12326,20 @@ static int Builtin_PosixFind(wchar_t *args) {
             wchar_t t[16];
             if (!ReadTokenEx(&cursor, t, _countof(t), true) || (towlower(t[0]) != L'f' && towlower(t[0]) != L'd')) {
                 wprintf(L"Usage: find [dir] [-name|-iname pattern] [-path pattern] [-type f|d] [-mindepth n] [-maxdepth n] [-print]\n");
+                FindFreeExecSpec(exec);
                 return 1;
             }
             typeFilter = (wchar_t)towlower(t[0]);
         } else if (_wcsicmp(token, L"-mindepth") == 0) {
             if (!ParseFindDepth(&cursor, &minDepth)) {
                 wprintf(L"find: -mindepth requires a non-negative integer\n");
+                FindFreeExecSpec(exec);
                 return 1;
             }
         } else if (_wcsicmp(token, L"-maxdepth") == 0) {
             if (!ParseFindDepth(&cursor, &maxDepth)) {
                 wprintf(L"find: -maxdepth requires a non-negative integer\n");
+                FindFreeExecSpec(exec);
                 return 1;
             }
         } else if (_wcsicmp(token, L"-print") == 0) {
@@ -9327,6 +12347,7 @@ static int Builtin_PosixFind(wchar_t *args) {
         } else if (_wcsicmp(token, L"-exec") == 0) {
             if (exec) {
                 wprintf(L"find: only one -exec is supported\n");
+                FindFreeExecSpec(exec);
                 return 1;
             }
             exec = (FindExecSpec *)calloc(1, sizeof(FindExecSpec));
@@ -11247,8 +14268,15 @@ typedef struct {
 static bool XdelSecureWipeFile(const wchar_t *filePath, int passes) {
     if (passes <= 0) passes = 1;
     if (passes > 35) passes = 35;
-    HANDLE hFile = CreateFileW(filePath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hFile = CreateFileW(filePath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(hFile, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(hFile);
+        return false;
+    }
 
     LARGE_INTEGER sz;
     if (GetFileSizeEx(hFile, &sz) && sz.QuadPart > 0) {
@@ -11338,6 +14366,7 @@ static void XdelProcessDirectory(const wchar_t *dir, const wchar_t *filePat, Xde
         if (g_Interrupted || opts->cancelled) break;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         wchar_t itemPath[MAX_PATH_LEN];
         if (hasSlash) {
             swprintf_s(itemPath, _countof(itemPath), L"%s%s", dir, fd.cFileName);
@@ -11346,7 +14375,7 @@ static void XdelProcessDirectory(const wchar_t *dir, const wchar_t *filePat, Xde
         }
 
         if (isDir) {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            if (isReparse) {
                 /* Reparse point / junction guard: do NOT recurse into junctions or symlinks */
                 if (opts->removeEmptyDirs) {
                     if (opts->dryRun) {
@@ -11424,7 +14453,16 @@ static void XdelProcessDirectory(const wchar_t *dir, const wchar_t *filePat, Xde
         }
 
         if (opts->secureWipe) {
-            XdelSecureWipeFile(itemPath, opts->wipePasses);
+            if (isReparse) {
+                fwprintf(stderr, L"xdel: refusing to securely wipe reparse point: %s\n", itemPath);
+                opts->errors++;
+                continue;
+            }
+            if (!XdelSecureWipeFile(itemPath, opts->wipePasses)) {
+                fwprintf(stderr, L"xdel: secure wipe failed: %s\n", itemPath);
+                opts->errors++;
+                continue;
+            }
         }
 
         if (opts->recycle && !opts->secureWipe) {
@@ -11826,7 +14864,9 @@ static bool FilesyncSingleFile(const wchar_t *srcFile, const wchar_t *dstFile, F
     }
 
     WIN32_FILE_ATTRIBUTE_DATA srcData;
-    if (!GetFileAttributesExW(srcFile, GetFileExInfoStandard, &srcData)) {
+    if (!GetFileAttributesExW(srcFile, GetFileExInfoStandard, &srcData) ||
+        (srcData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        PathHasReparseComponent(srcFile)) {
         opt->errorCount++;
         if (!opt->quiet) fwprintf(stderr, L"filesync: cannot read source: %s\n", srcFile);
         return false;
@@ -11839,6 +14879,12 @@ static bool FilesyncSingleFile(const wchar_t *srcFile, const wchar_t *dstFile, F
 
     WIN32_FILE_ATTRIBUTE_DATA dstData;
     bool dstExists = GetFileAttributesExW(dstFile, GetFileExInfoStandard, &dstData);
+    if ((dstExists && (dstData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        PathHasReparseComponent(dstFile)) {
+        opt->errorCount++;
+        if (!opt->quiet) fwprintf(stderr, L"filesync: refusing reparse-point destination: %s\n", dstFile);
+        return false;
+    }
     if (dstExists && opt->updateOnly) {
         LARGE_INTEGER dstSize;
         dstSize.HighPart = (LONG)dstData.nFileSizeHigh;
@@ -11875,10 +14921,19 @@ static bool FilesyncSingleFile(const wchar_t *srcFile, const wchar_t *dstFile, F
     EnsureParentDirectories(dstFile);
 
     HANDLE hSrc = CreateFileW(srcFile, GENERIC_READ, FILE_SHARE_READ, NULL,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                              OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+                              NULL);
     if (hSrc == INVALID_HANDLE_VALUE) {
         opt->errorCount++;
         if (!opt->quiet) fwprintf(stderr, L"filesync: open failed: %s\n", srcFile);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION srcHandleInfo;
+    if (!GetFileInformationByHandle(hSrc, &srcHandleInfo) ||
+        (srcHandleInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(hSrc);
+        opt->errorCount++;
         return false;
     }
 
@@ -11888,11 +14943,22 @@ static bool FilesyncSingleFile(const wchar_t *srcFile, const wchar_t *dstFile, F
     }
 
     HANDLE hDst = CreateFileW(dstFile, GENERIC_WRITE, 0, NULL,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                              CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+                              NULL);
     if (hDst == INVALID_HANDLE_VALUE) {
         CloseHandle(hSrc);
         opt->errorCount++;
         if (!opt->quiet) fwprintf(stderr, L"filesync: destination write failed: %s\n", dstFile);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION dstHandleInfo;
+    if (!GetFileInformationByHandle(hDst, &dstHandleInfo) ||
+        (dstHandleInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(hSrc);
+        CloseHandle(hDst);
+        opt->errorCount++;
+        if (!opt->quiet) fwprintf(stderr, L"filesync: destination became a reparse point: %s\n", dstFile);
         return false;
     }
 
@@ -12353,8 +15419,20 @@ typedef struct {
     bool bytes;
     bool quiet;
     bool verbose;
+    bool fromStart;
+    bool excludeLast;
     unsigned long long count;
 } HeadTailOpts;
+
+static bool ParseHeadTailCount(const wchar_t *text, HeadTailOpts *o) {
+    bool plus = (*text == L'+');
+    bool minus = (*text == L'-');
+    if (plus || minus) text++;
+    if (!ParseUnsignedCount(text, &o->count)) return false;
+    o->fromStart = plus;
+    o->excludeLast = !o->tail && minus;
+    return true;
+}
 
 static int HeadTailWriteRaw(const void *data, size_t n) {
     fflush(stdout);
@@ -12375,7 +15453,18 @@ static int HeadTailLines(FILE *file, const HeadTailOpts *o) {
     int result = 0;
     int lineStatus = 0;
 
-    if (o->tail) {
+    if (o->fromStart) {
+        unsigned long long lineNo = 0;
+        unsigned long long first = o->count > 0 ? o->count : 1;
+        while (!g_Interrupted && (lineStatus = ReadWideLine(file, &line, &capacity)) > 0) {
+            lineNo++;
+            if (lineNo >= first && fputws(line, stdout) == WEOF) {
+                result = 1;
+                break;
+            }
+        }
+        if (lineStatus < 0 || ferror(file)) result = 1;
+    } else if (o->tail) {
         /* Sliding window of the last `count` lines, kept in a compacting array. */
         if (o->count == 0) return 0;
         wchar_t **items = NULL;
@@ -12415,6 +15504,35 @@ static int HeadTailLines(FILE *file, const HeadTailOpts *o) {
         }
         for (size_t i = start; i < n; i++) free(items[i]);
         free(items);
+    } else if (o->excludeLast && o->count > 0) {
+        if (o->count > (unsigned long long)SIZE_MAX / sizeof(wchar_t *) ||
+            o->count > (unsigned long long)(64 * 1024 * 1024)) {
+            result = 1;
+            free(line);
+            return result;
+        }
+        wchar_t **queue = calloc((size_t)o->count, sizeof(wchar_t *));
+        size_t at = 0;
+        unsigned long long held = 0;
+        if (!queue) result = 1;
+        while (!result && !g_Interrupted && (lineStatus = ReadWideLine(file, &line, &capacity)) > 0) {
+            wchar_t *copy = _wcsdup(line);
+            if (!copy) {
+                result = 1;
+                break;
+            }
+            if (held == o->count) {
+                if (fputws(queue[at], stdout) == WEOF) result = 1;
+                free(queue[at]);
+            } else {
+                held++;
+            }
+            queue[at] = copy;
+            at = (at + 1) % (size_t)o->count;
+        }
+        for (size_t i = 0; i < (size_t)o->count; i++) free(queue[i]);
+        free(queue);
+        if (lineStatus < 0 || ferror(file)) result = 1;
     } else {
         unsigned long long emitted = 0;
         while (!g_Interrupted && !result && (lineStatus = ReadWideLine(file, &line, &capacity)) > 0) {
@@ -12434,6 +15552,38 @@ static int HeadTailLines(FILE *file, const HeadTailOpts *o) {
 
 static int HeadTailBytesFd(int fd, const HeadTailOpts *o) {
     unsigned char buf[8192];
+    if (o->fromStart) {
+        unsigned long long skip = o->count > 0 ? o->count - 1 : 0;
+        int n;
+        while (skip > 0 && (n = _read(fd, buf, skip < sizeof(buf) ? (unsigned int)skip : (unsigned int)sizeof(buf))) > 0)
+            skip -= (unsigned long long)n;
+        if (skip > 0 && ferror(stdin)) return 1;
+        while ((n = _read(fd, buf, sizeof(buf))) > 0) {
+            if (HeadTailWriteRaw(buf, (size_t)n) != 0) return 1;
+        }
+        return n < 0 ? 1 : 0;
+    }
+    if (o->excludeLast && o->count > 0) {
+        if (o->count > SIZE_MAX || o->count > (unsigned long long)(256 * 1024 * 1024)) return 1;
+        unsigned char *ring = malloc((size_t)o->count);
+        if (!ring) return 1;
+        unsigned long long held = 0;
+        size_t at = 0;
+        int n, result = 0;
+        while ((n = _read(fd, buf, sizeof(buf))) > 0) {
+            for (int i = 0; i < n; i++) {
+                if (held == o->count && !result) {
+                    if (HeadTailWriteRaw(ring + at, 1) != 0) result = 1;
+                } else if (held < o->count) {
+                    held++;
+                }
+                ring[at] = buf[i];
+                at = (at + 1) % (size_t)o->count;
+            }
+        }
+        free(ring);
+        return result || n < 0 ? 1 : 0;
+    }
     if (!o->tail) {
         unsigned long long remaining = o->count;
         while (remaining > 0 && !g_Interrupted) {
@@ -12532,19 +15682,19 @@ int Builtin_HeadTail(wchar_t *args, bool tail) {
                 o.quiet = false;
             } else if (wcscmp(tok, L"-n") == 0 || wcscmp(tok, L"-c") == 0) {
                 wchar_t num[64];
-                if (!ReadPathToken(&cursor, num, _countof(num)) || !ParseUnsignedCount(num, &o.count)) usageError = true;
+                if (!ReadPathToken(&cursor, num, _countof(num)) || !ParseHeadTailCount(num, &o)) usageError = true;
                 o.bytes = (tok[1] == L'c');
             } else if ((tok[1] == L'n' || tok[1] == L'c') && tok[2] != L'\0') {
-                if (!ParseUnsignedCount(tok + 2, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 2, &o)) usageError = true;
                 o.bytes = (tok[1] == L'c');
             } else if (_wcsnicmp(tok, L"--lines=", 8) == 0) {
-                if (!ParseUnsignedCount(tok + 8, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 8, &o)) usageError = true;
                 o.bytes = false;
             } else if (_wcsnicmp(tok, L"--bytes=", 8) == 0) {
-                if (!ParseUnsignedCount(tok + 8, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 8, &o)) usageError = true;
                 o.bytes = true;
             } else if (iswdigit(tok[1])) {
-                if (!ParseUnsignedCount(tok + 1, &o.count)) usageError = true;
+                if (!ParseHeadTailCount(tok + 1, &o)) usageError = true;
                 o.bytes = false;
             } else {
                 usageError = true;
@@ -13018,6 +16168,25 @@ static void PrintFindstrHelp(bool isGrep) {
     }
 }
 
+static wchar_t *GrepEreToBre(const wchar_t *pattern) {
+    size_t len = wcslen(pattern);
+    if (len > (SIZE_MAX / 2) - 1) return NULL;
+    wchar_t *converted = malloc((len * 2 + 1) * sizeof(wchar_t));
+    if (!converted) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (pattern[i] == L'\\' && pattern[i + 1] != L'\0') {
+            converted[out++] = pattern[i++];
+            converted[out++] = pattern[i];
+        } else {
+            if (wcschr(L"+?|(){}", pattern[i]) != NULL) converted[out++] = L'\\';
+            converted[out++] = pattern[i];
+        }
+    }
+    converted[out] = L'\0';
+    return converted;
+}
+
 int Builtin_Findstr(wchar_t *args, bool isGrep) {
     wchar_t *cursor = args;
     wchar_t token[MAX_CMD_LEN];
@@ -13029,7 +16198,8 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     FindstrFileList_Init(&files);
 
     bool ignoreCase = false;
-    bool useRegex = false;
+    bool useRegex = isGrep;
+    bool extendedRegex = false;
     bool showLineNumbers = false;
     bool invertMatch = false;
     bool countOnly = false;
@@ -13042,20 +16212,39 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     bool hadWildcardInArgs = false;
     bool onlyMatching = false;
     bool noFilename = false;
+    bool withFilename = false;
+    bool quiet = false;
+    bool endOfOptions = false;
+    bool fixedStrings = false;
+    bool usageError = false;
 
     while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, true)) {
-        if ((token[0] == L'-' || token[0] == L'/') && token[1] != L'\0') {
+        if (isGrep && !endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && (token[0] == L'-' || token[0] == L'/') && token[1] != L'\0') {
             if (isGrep && token[1] == L'e') {
                 if (token[2] == L'\0') {
                     if (ReadTokenEx(&cursor, token, MAX_CMD_LEN, true)) {
                         FindstrFileList_Add(&patterns, token);
                         hasPattern = true;
+                    } else {
+                        usageError = true;
                     }
                 } else {
                     FindstrFileList_Add(&patterns, token + 2);
                     hasPattern = true;
                 }
                 continue;
+            }
+            if (isGrep && (token[1] == L'E' || token[1] == L'F' || token[1] == L'G')) {
+                wchar_t mode = token[1];
+                useRegex = (mode != L'F');
+                extendedRegex = (mode == L'E');
+                fixedStrings = (mode == L'F');
+                if (token[2] == L'\0') continue;
+                memmove(token + 1, token + 2, (wcslen(token + 2) + 1) * sizeof(wchar_t));
             }
             if (wcscmp(token + 1, L"?") == 0 || _wcsicmp(token + 1, L"help") == 0 ||
                 _wcsicmp(token, L"--help") == 0 || (!isGrep && _wcsicmp(token + 1, L"h") == 0)) {
@@ -13107,6 +16296,10 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 else if (opt == L'x') matchExact = true;
                 else if (opt == L's' || (isGrep && opt == L'r')) recursive = true;
                 else if (isGrep && opt == L'o') onlyMatching = true;
+                else if (isGrep && token[i] == L'H') withFilename = true;
+                else if (isGrep && opt == L'q') {
+                    quiet = true;
+                }
                 else if (isGrep && opt == L'h') noFilename = true;
                 else if (opt == L'r') useRegex = true;
                 else if (opt == L'l') useRegex = false;
@@ -13118,9 +16311,14 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 }
             }
             if (recognized) continue;
+            if (isGrep) {
+                fwprintf(stderr, L"grep: invalid option -- %s\n", token + 1);
+                usageError = true;
+                continue;
+            }
         }
 
-        if (!hasPattern) {
+        if (!hasPattern || usageError) {
             FindstrFileList_Add(&patterns, token);
             hasPattern = true;
         } else {
@@ -13129,7 +16327,7 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
         }
     }
 
-    if (!hasPattern) {
+    if (!hasPattern || usageError) {
         PrintFindstrHelp(isGrep);
         FindstrFileList_Free(&patterns);
         FindstrFileList_Free(&rawFiles);
@@ -13163,16 +16361,39 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
     size_t capacity = 0;
     size_t totalTargets = (files.count == 0) ? 1 : files.count;
     bool isStdin = (files.count == 0);
-    bool prefixFile = (files.count > 1) || recursive || hadWildcardInArgs;
+    bool prefixFile = withFilename || (files.count > 1) || recursive || hadWildcardInArgs;
 
     RegexProgram *compiledRe[64] = {0};
     size_t compiledReCount = 0;
-    if (useRegex) {
+    if (useRegex && !fixedStrings) {
         size_t limit = patterns.count < 64 ? patterns.count : 64;
         for (size_t pi = 0; pi < limit; pi++) {
-            compiledRe[pi] = RegexCompile(patterns.items[pi]);
-            if (compiledRe[pi]) compiledReCount++;
+            wchar_t *converted = extendedRegex ? GrepEreToBre(patterns.items[pi]) : NULL;
+            if (extendedRegex && !converted) hasError = true;
+            const wchar_t *regexText = converted ? converted : patterns.items[pi];
+            if (ignoreCase) {
+                wchar_t *folded = _wcsdup(regexText);
+                if (folded) {
+                    for (wchar_t *p = folded; *p; p++) *p = (wchar_t)towlower(*p);
+                    compiledRe[pi] = RegexCompile(folded);
+                    free(folded);
+                }
+            } else {
+                compiledRe[pi] = RegexCompile(regexText);
+            }
+            free(converted);
+            if (!compiledRe[pi]) {
+                fwprintf(stderr, L"grep: invalid regular expression: %s\n", patterns.items[pi]);
+                hasError = true;
+                break;
+            }
+            compiledReCount++;
         }
+    }
+    if (useRegex && compiledReCount != patterns.count) {
+        /* Invalid/too-many patterns are diagnosed as grep error (status 2). */
+        hasError = true;
+        totalTargets = 0;
     }
 
     for (size_t fi = 0; fi < totalTargets; fi++) {
@@ -13180,21 +16401,14 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
         bool closeFile = false;
         const wchar_t *fname = isStdin ? L"" : files.items[fi];
 
-        if (isStdin) {
-            if (_isatty(_fileno(stdin))) {
-                PrintFindstrHelp(isGrep);
-                FindstrFileList_Free(&patterns);
-                FindstrFileList_Free(&rawFiles);
-                FindstrFileList_Free(&files);
-                free(line);
-                return 2;
-            }
+        if (isStdin || wcscmp(fname, L"-") == 0) {
             f = stdin;
             filesSuccessfullyRead++;
+            closeFile = false;
         } else {
             DWORD attr = GetFileAttributesW(fname);
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                wprintf(L"FINDSTR: Cannot open %s\n", fname);
+                fwprintf(stderr, L"%s: Is a directory\n", fname);
                 hasError = true;
                 continue;
             }
@@ -13204,11 +16418,27 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
             EnsureExtendedPathPrefix(extendedPath, MAX_PATH_LEN);
 
             if (_wfopen_s(&f, extendedPath, L"rt, ccs=UTF-8") != 0 || !f) {
-                wprintf(L"FINDSTR: Cannot open %s\n", fname);
+                fwprintf(stderr, isGrep ? L"grep: %s: No such file or directory\n"
+                                        : L"FINDSTR: Cannot open %s\n", fname);
                 hasError = true;
                 continue;
             }
             closeFile = true;
+            filesSuccessfullyRead++;
+        }
+        if (isStdin) {
+            if (_isatty(_fileno(stdin))) {
+                PrintFindstrHelp(isGrep);
+                FindstrFileList_Free(&patterns);
+                FindstrFileList_Free(&rawFiles);
+                FindstrFileList_Free(&files);
+                free(line);
+                for (size_t pi = 0; pi < 64; pi++) {
+                    if (compiledRe[pi]) RegexFree(compiledRe[pi]);
+                }
+                return 2;
+            }
+            f = stdin;
             filesSuccessfullyRead++;
         }
 
@@ -13221,15 +16451,31 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
             while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) {
                 line[--len] = L'\0';
             }
+            if (status < 0 || ferror(f)) hasError = true;
 
             bool matched = false;
             if (useRegex && compiledReCount > 0) {
+                wchar_t *regexLine = NULL;
+                const wchar_t *matchLine = line;
+                if (ignoreCase) {
+                    regexLine = _wcsdup(line);
+                    if (regexLine) {
+                        for (wchar_t *p = regexLine; *p; p++) *p = (wchar_t)towlower(*p);
+                        matchLine = regexLine;
+                    }
+                }
                 for (size_t pi = 0; pi < patterns.count && pi < 64; pi++) {
-                    if (compiledRe[pi] && RegexSearch(compiledRe[pi], line) == 1) {
+                    int regexStatus = compiledRe[pi] ? RegexSearch(compiledRe[pi], matchLine) : 0;
+                    if (regexStatus < 0) {
+                        hasError = true;
+                        break;
+                    }
+                    if (regexStatus == 1) {
                         matched = true;
                         break;
                     }
                 }
+                free(regexLine);
             } else {
                 matched = MatchesAnyFindstrPattern(line, &patterns, ignoreCase, matchBeg, matchEnd, matchExact);
             }
@@ -13238,6 +16484,9 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
             if (matched) {
                 matchedAny = true;
                 fileMatchCount++;
+                if (quiet) {
+                    break;
+                }
                 if (filesOnly) {
                     if (isStdin) {
                         if (isGrep) wprintf(L"(standard input)\n");
@@ -13263,7 +16512,8 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
                 }
             }
         }
-        if (countOnly) {
+        if (status < 0 || ferror(f)) hasError = true;
+        if (countOnly && !quiet) {
             if (prefixFile && !isStdin && !noFilename) wprintf(L"%s:%llu\n", fname, fileMatchCount);
             else wprintf(L"%llu\n", fileMatchCount);
         }
@@ -13284,21 +16534,23 @@ int Builtin_Findstr(wchar_t *args, bool isGrep) {
         if (compiledRe[pi]) RegexFree(compiledRe[pi]);
     }
 
-    if (matchedAny) return 0;
-    return 1;
+    if (hasError && isGrep) return 2;
+    return matchedAny ? 0 : 1;
 }
 
 typedef struct {
-    unsigned long long lines, words, chars;
+    unsigned long long lines, words, chars, bytes;
 } WcCounts;
 
 static void WcCountStream(FILE *f, WcCounts *c) {
     bool inWord = false;
-    wint_t ch;
-    while ((ch = fgetwc(f)) != WEOF) {
-        c->chars++;
-        if (ch == L'\n') c->lines++;
-        if (iswspace(ch)) {
+    int ch;
+    while ((ch = getc(f)) != EOF) {
+        unsigned char byte = (unsigned char)ch;
+        c->bytes++;
+        if ((byte & 0xc0) != 0x80) c->chars++;
+        if (byte == '\n') c->lines++;
+        if (isspace(ch)) {
             inWord = false;
         } else if (!inWord) {
             inWord = true;
@@ -13307,11 +16559,12 @@ static void WcCountStream(FILE *f, WcCounts *c) {
     }
 }
 
-static void WcPrintCounts(const WcCounts *c, bool showLines, bool showWords, bool showBytes, const wchar_t *label) {
+static void WcPrintCounts(const WcCounts *c, bool showLines, bool showWords, bool showBytes, bool showChars, const wchar_t *label) {
     bool first = true;
     if (showLines) { wprintf(L"%llu", c->lines); first = false; }
     if (showWords) { wprintf(L"%s%llu", first ? L"" : L" ", c->words); first = false; }
-    if (showBytes) { wprintf(L"%s%llu", first ? L"" : L" ", c->chars); }
+    if (showBytes) { wprintf(L"%s%llu", first ? L"" : L" ", c->bytes); first = false; }
+    if (showChars) { wprintf(L"%s%llu", first ? L"" : L" ", c->chars); }
     if (label) wprintf(L" %s", label);
     wprintf(L"\n");
 }
@@ -13321,27 +16574,33 @@ int Builtin_Wc(wchar_t *args) {
     wchar_t token[MAX_PATH_LEN];
     wchar_t **files = NULL;
     size_t fileCount = 0, fileCap = 0;
-    bool showLines = false, showWords = false, showBytes = false;
-    const wchar_t *usage = L"Usage: wc [-l] [-w] [-c] [file ...]\n";
+    bool showLines = false, showWords = false, showBytes = false, showChars = false;
+    bool endOfOptions = false;
+    const wchar_t *usage = L"Usage: wc [-clmw] [file ...]\n";
 
     while (ReadPathToken(&cursor, token, MAX_PATH_LEN)) {
-        if (token[0] == L'-' && token[1] != L'\0') {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
             for (size_t i = 1; token[i]; i++) {
                 if (token[i] == L'l') showLines = true;
                 else if (token[i] == L'w') showWords = true;
                 else if (token[i] == L'c') showBytes = true;
+                else if (token[i] == L'm') showChars = true;
                 else {
                     wprintf(L"%s", usage);
                     if (files) {
                         for (size_t fi = 0; fi < fileCount; fi++) free(files[fi]);
                         free(files);
                     }
-                    return 1;
+                    return 2;
                 }
             }
             continue;
         }
-        EnsureExtendedPathPrefix(token, MAX_PATH_LEN);
+        if (wcscmp(token, L"-") != 0) EnsureExtendedPathPrefix(token, MAX_PATH_LEN);
         if (fileCount == fileCap) {
             size_t newCap = fileCap ? fileCap * 2 : 4;
             wchar_t **grown = (wchar_t **)realloc(files, newCap * sizeof(wchar_t *));
@@ -13364,12 +16623,12 @@ int Builtin_Wc(wchar_t *args) {
         fileCount++;
     }
 
-    if (!showLines && !showWords && !showBytes) {
+    if (!showLines && !showWords && !showBytes && !showChars) {
         showLines = showWords = showBytes = true;
     }
 
     int status = 0;
-    WcCounts total = {0, 0, 0};
+    WcCounts total = {0};
 
     if (fileCount == 0) {
         if (_isatty(_fileno(stdin))) {
@@ -13377,31 +16636,40 @@ int Builtin_Wc(wchar_t *args) {
             free(files);
             return 1;
         }
-        WcCounts c = {0, 0, 0};
+        int prev = _setmode(_fileno(stdin), _O_BINARY);
+        WcCounts c = {0};
         WcCountStream(stdin, &c);
-        WcPrintCounts(&c, showLines, showWords, showBytes, NULL);
+        status = ferror(stdin) ? 1 : 0;
+        if (prev != -1) _setmode(_fileno(stdin), prev);
+        WcPrintCounts(&c, showLines, showWords, showBytes, showChars, NULL);
         free(files);
-        return 0;
+        return status;
     }
 
     for (size_t i = 0; i < fileCount; i++) {
         FILE *f = NULL;
-        if (_wfopen_s(&f, files[i], L"rt, ccs=UTF-8") != 0 || !f) {
-            wprintf(L"Could not open %s.\n", files[i]);
+        bool isStdin = wcscmp(files[i], L"-") == 0;
+        f = isStdin ? stdin : NULL;
+        if (!isStdin && (_wfopen_s(&f, files[i], L"rb") != 0 || !f)) {
+            fwprintf(stderr, L"wc: %s: No such file or directory\n", files[i]);
             status = 1;
             continue;
         }
-        WcCounts c = {0, 0, 0};
+        int prev = isStdin ? _setmode(_fileno(stdin), _O_BINARY) : -1;
+        WcCounts c = {0};
         WcCountStream(f, &c);
-        fclose(f);
-        WcPrintCounts(&c, showLines, showWords, showBytes, files[i]);
+        if (ferror(f)) status = 1;
+        if (prev != -1) _setmode(_fileno(stdin), prev);
+        if (!isStdin) fclose(f);
+        WcPrintCounts(&c, showLines, showWords, showBytes, showChars, files[i]);
         total.lines += c.lines;
         total.words += c.words;
         total.chars += c.chars;
+        total.bytes += c.bytes;
     }
 
     if (fileCount > 1) {
-        WcPrintCounts(&total, showLines, showWords, showBytes, L"total");
+        WcPrintCounts(&total, showLines, showWords, showBytes, showChars, L"total");
     }
 
     for (size_t i = 0; i < fileCount; i++) free(files[i]);
@@ -13549,22 +16817,29 @@ static int CompareSortKeys(const wchar_t *la, const wchar_t *lb, bool lastResort
     size_t lenB = wcslen(lb);
     for (size_t i = 0; i < g_SortKeyCount; i++) {
         const SortKey *k = &g_SortKeys[i];
-        const SortFlags *fl = k->hasFlags ? &k->flags : &g_SortGlobalFlags;
-        wchar_t *ka = ExtractSortKey(la, lenA, k, fl, g_SortSeparator);
-        wchar_t *kb = ExtractSortKey(lb, lenB, k, fl, g_SortSeparator);
+        SortFlags effective = g_SortGlobalFlags;
+        if (k->hasFlags) {
+            effective.numeric |= k->flags.numeric;
+            effective.reverse ^= k->flags.reverse;
+            effective.ignoreCase |= k->flags.ignoreCase;
+            effective.ignoreBlanks |= k->flags.ignoreBlanks;
+            effective.dictionary |= k->flags.dictionary;
+        }
+        wchar_t *ka = ExtractSortKey(la, lenA, k, &effective, g_SortSeparator);
+        wchar_t *kb = ExtractSortKey(lb, lenB, k, &effective, g_SortSeparator);
         int cmp = 0;
         if (ka && kb) {
-            if (fl->numeric) {
+            if (effective.numeric) {
                 long long na = _wcstoll_l(ka, NULL, 10, NULL);
                 long long nb = _wcstoll_l(kb, NULL, 10, NULL);
                 cmp = (na < nb) ? -1 : (na > nb);
             } else {
-                cmp = fl->ignoreCase ? _wcsicmp(ka, kb) : wcscmp(ka, kb);
+                cmp = effective.ignoreCase ? _wcsicmp(ka, kb) : wcscmp(ka, kb);
             }
         }
         free(ka);
         free(kb);
-        if (fl->reverse) cmp = -cmp;
+        if (effective.reverse) cmp = -cmp;
         if (cmp != 0) return cmp;
     }
     if (!lastResort) return 0;
@@ -13576,6 +16851,44 @@ static bool g_SortReverse = false;
 static bool g_SortIgnoreCase = false;
 static bool g_SortNumeric = false;
 static size_t g_SortColOffset = 1;
+
+static int CompareSortText(const wchar_t *a, const wchar_t *b) {
+    if (g_SortGlobalFlags.ignoreBlanks) {
+        while (SortIsBlank(*a)) a++;
+        while (SortIsBlank(*b)) b++;
+    }
+
+    size_t lenA = wcslen(a), lenB = wcslen(b);
+    wchar_t *da = NULL, *db = NULL;
+    if (g_SortGlobalFlags.dictionary) {
+        da = malloc((lenA + 1) * sizeof(wchar_t));
+        db = malloc((lenB + 1) * sizeof(wchar_t));
+        if (!da || !db) {
+            free(da);
+            free(db);
+            return g_SortIgnoreCase ? _wcsicmp(a, b) : wcscmp(a, b);
+        }
+        size_t ai = 0, bi = 0;
+        for (size_t i = 0; i < lenA; i++)
+            if (iswalnum(a[i]) || SortIsBlank(a[i])) da[ai++] = a[i];
+        for (size_t i = 0; i < lenB; i++)
+            if (iswalnum(b[i]) || SortIsBlank(b[i])) db[bi++] = b[i];
+        da[ai] = db[bi] = L'\0';
+        a = da;
+        b = db;
+    }
+
+    int cmp = 0;
+    if (g_SortNumeric) {
+        long long na = _wcstoll_l(a, NULL, 10, NULL);
+        long long nb = _wcstoll_l(b, NULL, 10, NULL);
+        cmp = (na < nb) ? -1 : (na > nb);
+    }
+    if (cmp == 0) cmp = g_SortIgnoreCase ? _wcsicmp(a, b) : wcscmp(a, b);
+    free(da);
+    free(db);
+    return cmp;
+}
 
 static int CompareWideLines(const void *a, const void *b) {
     const wchar_t *la = *(const wchar_t *const *)a;
@@ -13600,40 +16913,11 @@ static int CompareWideLines(const void *a, const void *b) {
         } else {
             const wchar_t *sa = la + skip;
             const wchar_t *sb = lb + skip;
-            if (g_SortNumeric) {
-                long long na = _wcstoll_l(sa, NULL, 10, NULL);
-                long long nb = _wcstoll_l(sb, NULL, 10, NULL);
-                if (na < nb) cmp = -1;
-                else if (na > nb) cmp = 1;
-                else cmp = 0;
-            }
-            if (cmp == 0) {
-                cmp = _wcsicmp(sa, sb);
-                if (cmp == 0 && !g_SortIgnoreCase) {
-                    cmp = wcscmp(sa, sb);
-                }
-                if (cmp == 0) {
-                    cmp = _wcsicmp(la, lb);
-                    if (cmp == 0 && !g_SortIgnoreCase) {
-                        cmp = wcscmp(la, lb);
-                    }
-                }
-            }
+            cmp = CompareSortText(sa, sb);
+            if (cmp == 0) cmp = g_SortIgnoreCase ? _wcsicmp(la, lb) : wcscmp(la, lb);
         }
     } else {
-        if (g_SortNumeric) {
-            long long na = _wcstoll_l(la, NULL, 10, NULL);
-            long long nb = _wcstoll_l(lb, NULL, 10, NULL);
-            if (na < nb) cmp = -1;
-            else if (na > nb) cmp = 1;
-            else cmp = 0;
-        }
-        if (cmp == 0) {
-            cmp = _wcsicmp(la, lb);
-            if (cmp == 0 && !g_SortIgnoreCase) {
-                cmp = wcscmp(la, lb);
-            }
-        }
+        cmp = CompareSortText(la, lb);
     }
 
     return g_SortReverse ? -cmp : cmp;
@@ -13642,15 +16926,28 @@ static int CompareWideLines(const void *a, const void *b) {
 int Builtin_Sort(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
-    wchar_t filename[MAX_PATH_LEN] = {0};
     wchar_t outFile[MAX_PATH_LEN] = {0};
+    FindstrFileList inputFiles;
+    FindstrFileList_Init(&inputFiles);
     bool reverse = false, unique = false, ignoreCase = false, numeric = false;
     bool ignoreBlanks = false, dictionary = false;
+    bool endOfOptions = false;
     size_t colOffset = 1;
     g_SortKeyCount = 0;
     g_SortSeparator = L'\0';
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (endOfOptions) {
+            if (!FindstrFileList_Add(&inputFiles, token)) {
+                FindstrFileList_Free(&inputFiles);
+                return 1;
+            }
+            continue;
+        }
         if (_wcsicmp(token, L"/?") == 0 || _wcsicmp(token, L"-help") == 0 || _wcsicmp(token, L"--help") == 0) {
             wprintf(L"SORT [/R] [/+n] [/O outputfile] [-u] [-n] [-i] [-b] [-d] [-k pos1[,pos2]] [-t sep] [drive:][path]filename\n\n");
             wprintf(L"  /+n, +n                     Specifies the character number, n, to\n");
@@ -13664,6 +16961,7 @@ int Builtin_Sort(wchar_t *args) {
             wprintf(L"  -d                          Dictionary order: only letters, digits, and blanks.\n");
             wprintf(L"  -k pos1[,pos2][bdfinr]      Sort by key from field pos1 to pos2 (1-based).\n");
             wprintf(L"  -t sep                      Use sep as the field separator.\n");
+            FindstrFileList_Free(&inputFiles);
             return 0;
         }
 
@@ -13684,6 +16982,7 @@ int Builtin_Sort(wchar_t *args) {
             _wcsicmp(token, L"/output") == 0 || _wcsicmp(token, L"--output") == 0) {
             if (!ReadTokenEx(&cursor, outFile, _countof(outFile), true)) {
                 fwprintf(stderr, L"sort: missing output filename after %s\n", token);
+                FindstrFileList_Free(&inputFiles);
                 return 1;
             }
             continue;
@@ -13742,16 +17041,19 @@ int Builtin_Sort(wchar_t *args) {
                     if (*spec == L'\0') {
                         if (!ReadTokenEx(&cursor, kVal, _countof(kVal), true)) {
                             fwprintf(stderr, L"sort: option requires an argument -- k\n");
+                            FindstrFileList_Free(&inputFiles);
                             return 1;
                         }
                         spec = kVal;
                     }
                     if (g_SortKeyCount >= SORT_MAX_KEYS) {
                         fwprintf(stderr, L"sort: too many keys\n");
+                        FindstrFileList_Free(&inputFiles);
                         return 1;
                     }
                     if (!ParseSortKeySpec(spec, &g_SortKeys[g_SortKeyCount])) {
                         fwprintf(stderr, L"sort: invalid field specification: %s\n", spec);
+                        FindstrFileList_Free(&inputFiles);
                         return 1;
                     }
                     g_SortKeyCount++;
@@ -13762,12 +17064,14 @@ int Builtin_Sort(wchar_t *args) {
                     if (*val == L'\0') {
                         if (!ReadTokenEx(&cursor, tVal, _countof(tVal), true)) {
                             fwprintf(stderr, L"sort: option requires an argument -- t\n");
+                            FindstrFileList_Free(&inputFiles);
                             return 1;
                         }
                         val = tVal;
                     }
                     if (val[0] == L'\0' || val[1] != L'\0') {
                         fwprintf(stderr, L"sort: the field separator must be a single character: %s\n", val);
+                        FindstrFileList_Free(&inputFiles);
                         return 1;
                     }
                     g_SortSeparator = val[0];
@@ -13788,46 +17092,15 @@ int Builtin_Sort(wchar_t *args) {
                 }
             }
             if (handled) continue;
+            fwprintf(stderr, L"sort: invalid option -- %s\n", token + 1);
+            FindstrFileList_Free(&inputFiles);
+            return 2;
         }
 
-        /* Non-switch argument: input filename */
-        if (filename[0] == L'\0') {
-            wcscpy_s(filename, _countof(filename), token);
-        } else {
-            fwprintf(stderr, L"sort: unexpected argument: %s\n", token);
+        if (!FindstrFileList_Add(&inputFiles, token)) {
+            FindstrFileList_Free(&inputFiles);
             return 1;
         }
-    }
-
-    FILE *fIn = NULL;
-    bool closeIn = false;
-    if (filename[0] != L'\0') {
-        wchar_t cleanIn[MAX_PATH_LEN];
-        if (!ParseSinglePath(filename, cleanIn, _countof(cleanIn))) {
-            wcscpy_s(cleanIn, _countof(cleanIn), filename);
-        }
-        if (_wfopen_s(&fIn, cleanIn, L"rt, ccs=UTF-8") != 0 || !fIn) {
-            fwprintf(stderr, L"The system cannot find the file specified: %s\n", cleanIn);
-            return 1;
-        }
-        closeIn = true;
-    } else {
-        fIn = stdin;
-    }
-
-    FILE *fOut = stdout;
-    bool closeOut = false;
-    if (outFile[0] != L'\0') {
-        wchar_t cleanOut[MAX_PATH_LEN];
-        if (!ParseSinglePath(outFile, cleanOut, _countof(cleanOut))) {
-            wcscpy_s(cleanOut, _countof(cleanOut), outFile);
-        }
-        if (_wfopen_s(&fOut, cleanOut, L"wt, ccs=UTF-8") != 0 || !fOut) {
-            fwprintf(stderr, L"Access is denied or cannot open output file: %s\n", cleanOut);
-            if (closeIn) fclose(fIn);
-            return 1;
-        }
-        closeOut = true;
     }
 
     size_t listCap = 64, listCount = 0;
@@ -13837,34 +17110,50 @@ int Builtin_Sort(wchar_t *args) {
     int status = 0;
 
     if (!lines) {
-        if (closeIn) fclose(fIn);
-        if (closeOut) fclose(fOut);
+        FindstrFileList_Free(&inputFiles);
         return 1;
     }
 
-    while (!g_Interrupted && (status = ReadWideLine(fIn, &line, &lineCap)) > 0) {
-        size_t len = wcslen(line);
-        while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) {
-            line[--len] = L'\0';
+    size_t inputCount = inputFiles.count ? inputFiles.count : 1;
+    bool hadInputError = false;
+    for (size_t fi = 0; fi < inputCount && !g_Interrupted && status >= 0; fi++) {
+        FILE *fIn = stdin;
+        bool closeIn = false;
+        const wchar_t *name = inputFiles.count ? inputFiles.items[fi] : L"-";
+        if (wcscmp(name, L"-") != 0) {
+            wchar_t cleanIn[MAX_PATH_LEN];
+            if (!ParseSinglePath(name, cleanIn, _countof(cleanIn))) wcscpy_s(cleanIn, _countof(cleanIn), name);
+            if (_wfopen_s(&fIn, cleanIn, L"rt, ccs=UTF-8") != 0 || !fIn) {
+                fwprintf(stderr, L"sort: %s: No such file or directory\n", name);
+                hadInputError = true;
+                continue;
+            }
+            closeIn = true;
         }
-        if (listCount >= listCap) {
-            size_t newCap = listCap * 2;
-            wchar_t **newLines = (wchar_t **)realloc(lines, newCap * sizeof(wchar_t *));
-            if (!newLines) { status = -1; break; }
-            lines = newLines;
-            listCap = newCap;
+        while (!g_Interrupted && (status = ReadWideLine(fIn, &line, &lineCap)) > 0) {
+            size_t len = wcslen(line);
+            while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) line[--len] = L'\0';
+            if (listCount >= listCap) {
+                size_t newCap = listCap * 2;
+                wchar_t **newLines = (wchar_t **)realloc(lines, newCap * sizeof(wchar_t *));
+                if (!newLines) { status = -1; break; }
+                lines = newLines;
+                listCap = newCap;
+            }
+            lines[listCount] = _wcsdup(line);
+            if (!lines[listCount]) { status = -1; break; }
+            listCount++;
         }
-        lines[listCount] = _wcsdup(line);
-        if (!lines[listCount]) { status = -1; break; }
-        listCount++;
+        if (status < 0 || ferror(fIn)) hadInputError = true;
+        if (closeIn) fclose(fIn);
+        status = 0;
     }
     free(line);
-    if (closeIn) fclose(fIn);
+    FindstrFileList_Free(&inputFiles);
 
     if (status < 0 || g_Interrupted) {
         for (size_t i = 0; i < listCount; i++) free(lines[i]);
         free(lines);
-        if (closeOut) fclose(fOut);
         return 1;
     }
 
@@ -13879,18 +17168,40 @@ int Builtin_Sort(wchar_t *args) {
     g_SortGlobalFlags.dictionary = dictionary;
     qsort(lines, listCount, sizeof(wchar_t *), CompareWideLines);
 
+    FILE *fOut = stdout;
+    bool closeOut = false;
+    if (outFile[0] != L'\0') {
+        wchar_t cleanOut[MAX_PATH_LEN];
+        if (!ParseSinglePath(outFile, cleanOut, _countof(cleanOut))) wcscpy_s(cleanOut, _countof(cleanOut), outFile);
+        if (_wfopen_s(&fOut, cleanOut, L"wt, ccs=UTF-8") != 0 || !fOut) {
+            fwprintf(stderr, L"sort: cannot create %s\n", cleanOut);
+            for (size_t i = 0; i < listCount; i++) free(lines[i]);
+            free(lines);
+            return 1;
+        }
+        closeOut = true;
+    }
+
     for (size_t i = 0; i < listCount && !g_Interrupted; i++) {
         if (unique && i > 0) {
-            int same = CompareWideLines(&lines[i - 1], &lines[i]);
+            int same = g_SortKeyCount > 0
+                ? CompareSortKeys(lines[i - 1], lines[i], false)
+                : CompareWideLines(&lines[i - 1], &lines[i]);
             if (same == 0) continue;
         }
-        fwprintf(fOut, L"%s\n", lines[i]);
+        if (fwprintf(fOut, L"%s\n", lines[i]) < 0) hadInputError = true;
     }
 
     for (size_t i = 0; i < listCount; i++) free(lines[i]);
     free(lines);
-    if (closeOut) fclose(fOut);
-    return 0;
+    bool outputError = ferror(fOut) != 0;
+    if (closeOut) {
+        if (fclose(fOut) != 0) outputError = true;
+    } else if (fflush(fOut) != 0) {
+        outputError = true;
+    }
+    if (outputError) hadInputError = true;
+    return hadInputError ? 1 : 0;
 }
 
 static bool UniqGroupSelected(size_t count, bool onlyDups, bool onlyUniq) {
@@ -13899,75 +17210,137 @@ static bool UniqGroupSelected(size_t count, bool onlyDups, bool onlyUniq) {
     return true;
 }
 
+static const wchar_t *UniqComparisonKey(const wchar_t *line, size_t skipFields, size_t skipChars) {
+    const wchar_t *p = line;
+    for (size_t field = 0; field < skipFields; field++) {
+        while (iswspace(*p)) p++;
+        while (*p && !iswspace(*p)) p++;
+    }
+    while (iswspace(*p)) p++;
+    while (skipChars-- > 0 && *p) p++;
+    return p;
+}
+
 int Builtin_Uniq(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
     wchar_t filePath[MAX_PATH_LEN] = {0};
+    wchar_t outPath[MAX_PATH_LEN] = {0};
     bool showCount = false, ignoreCase = false, onlyDups = false, onlyUniq = false;
+    bool endOfOptions = false, usageError = false;
+    size_t skipFields = 0, skipChars = 0;
 
-    while (ReadTokenEx(&cursor, token, _countof(token), true)) {
-        if (token[0] == L'-' && token[1] != L'\0') {
+    while (!usageError && ReadTokenEx(&cursor, token, _countof(token), true)) {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
             for (size_t i = 1; token[i]; i++) {
                 wchar_t c = (wchar_t)towlower(token[i]);
                 if (c == L'c') showCount = true;
                 else if (c == L'i') ignoreCase = true;
                 else if (c == L'd') onlyDups = true;
                 else if (c == L'u') onlyUniq = true;
+                else if (c == L'f' || c == L's') {
+                    const wchar_t *value = token + i + 1;
+                    wchar_t arg[64];
+                    if (!*value) {
+                        if (!ReadTokenEx(&cursor, arg, _countof(arg), true)) {
+                            usageError = true;
+                            break;
+                        }
+                        value = arg;
+                    }
+                    unsigned long long parsed;
+                    if (!ParseUnsignedCount(value, &parsed) || parsed > SIZE_MAX) {
+                        usageError = true;
+                        break;
+                    }
+                    if (c == L'f') skipFields = (size_t)parsed;
+                    else skipChars = (size_t)parsed;
+                    break;
+                } else {
+                    usageError = true;
+                    break;
+                }
             }
         } else if (!filePath[0]) {
             wcscpy_s(filePath, _countof(filePath), token);
+        } else if (!outPath[0]) {
+            wcscpy_s(outPath, _countof(outPath), token);
+        } else {
+            usageError = true;
         }
+    }
+    if (usageError) {
+        fwprintf(stderr, L"usage: uniq [-cdiu] [-f fields] [-s chars] [input [output]]\n");
+        return 2;
     }
 
     FILE *f = stdin;
-    if (filePath[0]) {
+    if (filePath[0] && wcscmp(filePath, L"-") != 0) {
         if (_wfopen_s(&f, filePath, L"rt, ccs=UTF-8") != 0 || !f) {
-            wprintf(L"The system cannot find the file specified: %s\n", filePath);
+            fwprintf(stderr, L"uniq: %s: No such file or directory\n", filePath);
             return 1;
         }
     }
-
-    wchar_t *prev = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    wchar_t *curr = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!prev || !curr) {
-        free(prev);
-        free(curr);
-        if (f != stdin) fclose(f);
-        return 1;
+    FILE *out = stdout;
+    bool closeOut = false;
+    if (outPath[0] && wcscmp(outPath, L"-") != 0) {
+        if (_wfopen_s(&out, outPath, L"wt, ccs=UTF-8") != 0 || !out) {
+            if (f != stdin) fclose(f);
+            fwprintf(stderr, L"uniq: cannot create %s\n", outPath);
+            return 1;
+        }
+        closeOut = true;
     }
+
+    wchar_t *prev = NULL;
+    wchar_t *curr = NULL;
+    size_t currCap = 0;
 
     bool hasPrev = false;
     size_t count = 0;
-    while (fgetws(curr, MAX_CMD_LEN, f)) {
+    int lineStatus = 0;
+    while ((lineStatus = ReadWideLine(f, &curr, &currCap)) > 0) {
         size_t len = wcslen(curr);
         while (len > 0 && (curr[len - 1] == L'\n' || curr[len - 1] == L'\r')) curr[--len] = L'\0';
         if (!hasPrev) {
-            wcscpy_s(prev, MAX_CMD_LEN, curr);
+            prev = _wcsdup(curr);
+            if (!prev) break;
             hasPrev = true;
             count = 1;
         } else {
-            int cmp = ignoreCase ? _wcsicmp(prev, curr) : wcscmp(prev, curr);
+            const wchar_t *prevKey = UniqComparisonKey(prev, skipFields, skipChars);
+            const wchar_t *currKey = UniqComparisonKey(curr, skipFields, skipChars);
+            int cmp = ignoreCase ? _wcsicmp(prevKey, currKey) : wcscmp(prevKey, currKey);
             if (cmp == 0) {
                 count++;
             } else {
                 if (UniqGroupSelected(count, onlyDups, onlyUniq)) {
-                    if (showCount) wprintf(L"%7zu %s\n", count, prev);
-                    else wprintf(L"%s\n", prev);
+                    if (showCount) fwprintf(out, L"%7zu %s\n", count, prev);
+                    else fwprintf(out, L"%s\n", prev);
                 }
-                wcscpy_s(prev, MAX_CMD_LEN, curr);
+                wchar_t *next = _wcsdup(curr);
+                if (!next) break;
+                free(prev);
+                prev = next;
                 count = 1;
             }
         }
     }
     if (hasPrev && UniqGroupSelected(count, onlyDups, onlyUniq)) {
-        if (showCount) wprintf(L"%7zu %s\n", count, prev);
-        else wprintf(L"%s\n", prev);
+        if (showCount) fwprintf(out, L"%7zu %s\n", count, prev);
+        else fwprintf(out, L"%s\n", prev);
     }
 
     free(prev);
     free(curr);
     if (f != stdin) fclose(f);
-    return 0;
+    bool failed = lineStatus < 0 || ferror(out);
+    if (closeOut && fclose(out) != 0) failed = true;
+    return failed ? 1 : 0;
 }
 
 #define CUT_MAX_RANGES 64
@@ -13985,6 +17358,7 @@ typedef struct {
     size_t operandCount;
     wchar_t delim;
     bool byFields;
+    bool byBytes;
     bool suppress;
     bool haveList;
 } CutOpts;
@@ -14098,6 +17472,7 @@ static bool ParseCutArgs(wchar_t *args, CutOpts *o) {
                     }
                     o->haveList = true;
                     o->byFields = (opt == L'f');
+                    o->byBytes = (opt == L'b');
                 }
                 break;
             } else if (opt == L's') {
@@ -14114,10 +17489,11 @@ static bool ParseCutArgs(wchar_t *args, CutOpts *o) {
 }
 
 static int CutProcessStream(FILE *f, const CutOpts *o) {
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!line) return 1;
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int status = 0;
 
-    while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+    while (!g_Interrupted && (status = ReadWideLine(f, &line, &lineCap)) > 0) {
         size_t len = wcslen(line);
         while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) line[--len] = L'\0';
 
@@ -14152,7 +17528,45 @@ static int CutProcessStream(FILE *f, const CutOpts *o) {
     }
 
     free(line);
-    return 0;
+    return status < 0 ? 1 : 0;
+}
+
+static int CutProcessBytes(FILE *f, const CutOpts *o) {
+    unsigned char *line = NULL;
+    size_t len = 0, cap = 0;
+    int ch;
+    int status = 0;
+    while (!g_Interrupted && (ch = fgetc(f)) != EOF) {
+        if (len + 1 > cap) {
+            size_t newCap = cap ? cap * 2 : 1024;
+            unsigned char *grown = realloc(line, newCap);
+            if (!grown) { status = 1; break; }
+            line = grown;
+            cap = newCap;
+        }
+        if (ch == '\n') {
+            if (len > 0 && line[len - 1] == '\r') len--;
+            for (size_t i = 0; i < len; i++) {
+                if (CutSelected(i + 1, o->ranges, o->rangeCount) &&
+                    fputc(line[i], stdout) == EOF) status = 1;
+            }
+            if (fputc('\n', stdout) == EOF) status = 1;
+            len = 0;
+        } else {
+            line[len++] = (unsigned char)ch;
+        }
+        if (status) break;
+    }
+    if (!status && len > 0) {
+        if (len > 0 && line[len - 1] == '\r') len--;
+        for (size_t i = 0; i < len; i++) {
+            if (CutSelected(i + 1, o->ranges, o->rangeCount) &&
+                fputc(line[i], stdout) == EOF) status = 1;
+        }
+        if (!status && fputc('\n', stdout) == EOF) status = 1;
+    }
+    free(line);
+    return status || ferror(f) ? 1 : 0;
 }
 
 int Builtin_Cut(wchar_t *args) {
@@ -14168,21 +17582,32 @@ int Builtin_Cut(wchar_t *args) {
         fwprintf(stderr, L"cut: -s is only valid with -f\n");
         rc = 1;
     } else if (o.operandCount == 0) {
-        rc = CutProcessStream(stdin, &o);
+        int prevIn = o.byBytes ? _setmode(_fileno(stdin), _O_BINARY) : -1;
+        int prevOut = o.byBytes ? _setmode(_fileno(stdout), _O_BINARY) : -1;
+        rc = o.byBytes ? CutProcessBytes(stdin, &o) : CutProcessStream(stdin, &o);
+        if (prevOut != -1) { fflush(stdout); _setmode(_fileno(stdout), prevOut); }
+        if (prevIn != -1) _setmode(_fileno(stdin), prevIn);
     } else {
         for (size_t i = 0; i < o.operandCount && !g_Interrupted; i++) {
             const wchar_t *name = o.operands[i];
             if (wcscmp(name, L"-") == 0) {
-                rc |= CutProcessStream(stdin, &o);
+                int prevIn = o.byBytes ? _setmode(_fileno(stdin), _O_BINARY) : -1;
+                int prevOut = o.byBytes ? _setmode(_fileno(stdout), _O_BINARY) : -1;
+                rc |= o.byBytes ? CutProcessBytes(stdin, &o) : CutProcessStream(stdin, &o);
+                if (prevOut != -1) { fflush(stdout); _setmode(_fileno(stdout), prevOut); }
+                if (prevIn != -1) _setmode(_fileno(stdin), prevIn);
                 continue;
             }
             FILE *f = NULL;
-            if (_wfopen_s(&f, name, L"rt, ccs=UTF-8") != 0 || !f) {
+            const wchar_t *mode = o.byBytes ? L"rb" : L"rt, ccs=UTF-8";
+            if (_wfopen_s(&f, name, mode) != 0 || !f) {
                 fwprintf(stderr, L"cut: %s: No such file or directory\n", name);
                 rc = 1;
                 continue;
             }
-            rc |= CutProcessStream(f, &o);
+            int prevOut = o.byBytes ? _setmode(_fileno(stdout), _O_BINARY) : -1;
+            rc |= o.byBytes ? CutProcessBytes(f, &o) : CutProcessStream(f, &o);
+            if (prevOut != -1) { fflush(stdout); _setmode(_fileno(stdout), prevOut); }
             fclose(f);
         }
     }
@@ -14306,16 +17731,17 @@ int Builtin_Tee(wchar_t *args) {
         return 1;
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (line) {
-        while (fgetws(line, MAX_CMD_LEN, stdin)) {
-            fputws(line, stdout);
-            fputws(line, out);
-        }
-        free(line);
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int status = 0;
+    while ((status = ReadWideLine(stdin, &line, &lineCap)) > 0) {
+        fputws(line, stdout);
+        fputws(line, out);
     }
+    free(line);
+    bool failed = status < 0 || ferror(out);
     fclose(out);
-    return 0;
+    return failed ? 1 : 0;
 }
 
 #define MAX_DIFF_LINES 1024
@@ -14440,9 +17866,10 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
 
     DiffEntry *block1 = (DiffEntry *)calloc(MAX_DIFF_LINES, sizeof(DiffEntry));
     DiffEntry *block2 = (DiffEntry *)calloc(MAX_DIFF_LINES, sizeof(DiffEntry));
-    wchar_t *l1 = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    wchar_t *l2 = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!block1 || !block2 || !l1 || !l2) {
+    wchar_t *l1 = NULL;
+    wchar_t *l2 = NULL;
+    size_t l1Cap = 0, l2Cap = 0;
+    if (!block1 || !block2) {
         free(block1);
         free(block2);
         free(l1);
@@ -14464,30 +17891,44 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
     DiffQueueItem *q2 = (DiffQueueItem *)calloc(DIFF_WIN, sizeof(DiffQueueItem));
     size_t q1Len = 0, q2Len = 0;
     bool eof1 = false, eof2 = false;
+    bool readError = false;
 
     while (!g_Interrupted && q1 && q2) {
         while (q1Len < DIFF_WIN && !eof1) {
-            if (fgetws(l1, MAX_CMD_LEN, f1)) {
+            int status = ReadWideLine(f1, &l1, &l1Cap);
+            if (status > 0) {
                 size_t n = wcslen(l1);
                 while (n > 0 && (l1[n - 1] == L'\n' || l1[n - 1] == L'\r')) l1[--n] = L'\0';
+                if (n >= MAX_CMD_LEN) {
+                    readError = true;
+                    break;
+                }
                 q1[q1Len].lineNo = ++lineNo1;
                 wcscpy_s(q1[q1Len].text, MAX_CMD_LEN, l1);
                 q1Len++;
             } else {
+                if (status < 0) readError = true;
                 eof1 = true;
             }
         }
         while (q2Len < DIFF_WIN && !eof2) {
-            if (fgetws(l2, MAX_CMD_LEN, f2)) {
+            int status = ReadWideLine(f2, &l2, &l2Cap);
+            if (status > 0) {
                 size_t n = wcslen(l2);
                 while (n > 0 && (l2[n - 1] == L'\n' || l2[n - 1] == L'\r')) l2[--n] = L'\0';
+                if (n >= MAX_CMD_LEN) {
+                    readError = true;
+                    break;
+                }
                 q2[q2Len].lineNo = ++lineNo2;
                 wcscpy_s(q2[q2Len].text, MAX_CMD_LEN, l2);
                 q2Len++;
             } else {
+                if (status < 0) readError = true;
                 eof2 = true;
             }
         }
+        if (readError) break;
 
         if (q1Len == 0 && q2Len == 0) {
             FlushDiffBlock(file1, file2, block1, &count1, block2, &count2, showLineNumbers, abbreviate);
@@ -14584,6 +18025,10 @@ static int DoSingleFileComp(const wchar_t *file1, const wchar_t *file2,
     fclose(f1);
     fclose(f2);
 
+    if (readError) {
+        wprintf(L"diff: input contains a line exceeding %d characters\n", MAX_CMD_LEN - 1);
+        return 2;
+    }
     if (diffs == 0) {
         wprintf(L"FC: no differences encountered\n");
         return 0;
@@ -14969,14 +18414,12 @@ int Builtin_More(wchar_t *args) {
     }
     bool interactiveOut = _isatty(_fileno(stdout)) != 0;
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!line) {
-        if (f != stdin) fclose(f);
-        return 1;
-    }
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int lineStatus = 0;
 
     int printedInPage = 0;
-    while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+    while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
         fputws(line, stdout);
         printedInPage++;
         if (interactiveOut && printedInPage >= pageRows) {
@@ -14995,7 +18438,7 @@ int Builtin_More(wchar_t *args) {
 
     free(line);
     if (f != stdin) fclose(f);
-    return 0;
+    return lineStatus < 0 ? 1 : 0;
 }
 
 static void SedUnescapeDelim(wchar_t *str, wchar_t delim) {
@@ -15015,33 +18458,55 @@ int Builtin_Sed(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
     wchar_t expr[512] = {0};
-    wchar_t filePath[MAX_PATH_LEN] = {0};
+    wchar_t filePaths[64][MAX_PATH_LEN] = {{0}};
     wchar_t backupSuffix[64] = {0};
     bool inPlace = false;
     bool dryRun = false;
+    bool silent = false;
+    bool haveExpressionOption = false;
+    bool endOfOptions = false;
+    size_t fileCount = 0;
 
     while (ReadTokenEx(&cursor, token, _countof(token), true)) {
-        if (wcscmp(token, L"-i") == 0 || _wcsicmp(token, L"--in-place") == 0) {
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
+        } else if (!endOfOptions && wcscmp(token, L"-n") == 0) {
+            silent = true;
+        } else if (!endOfOptions && wcscmp(token, L"-e") == 0) {
+            if (haveExpressionOption || !ReadTokenEx(&cursor, token, _countof(token), true)) {
+                fwprintf(stderr, L"sed: -e requires an argument\n");
+                return 2;
+            }
+            wcsncpy_s(expr, _countof(expr), token, _TRUNCATE);
+            haveExpressionOption = true;
+        } else if (!endOfOptions && (wcscmp(token, L"-i") == 0 || _wcsicmp(token, L"--in-place") == 0)) {
             inPlace = true;
-        } else if (wcsncmp(token, L"-i", 2) == 0 && token[2] != L'\0') {
+        } else if (!endOfOptions && wcsncmp(token, L"-i", 2) == 0 && token[2] != L'\0') {
             inPlace = true;
             wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 2, _TRUNCATE);
-        } else if (_wcsnicmp(token, L"--in-place=", 11) == 0) {
+        } else if (!endOfOptions && _wcsnicmp(token, L"--in-place=", 11) == 0) {
             inPlace = true;
             wcsncpy_s(backupSuffix, _countof(backupSuffix), token + 11, _TRUNCATE);
-        } else if (_wcsicmp(token, L"/dryrun") == 0 || _wcsicmp(token, L"--dry-run") == 0 ||
-                   _wcsicmp(token, L"/whatif") == 0 || _wcsicmp(token, L"--what-if") == 0) {
+        } else if (!endOfOptions && (_wcsicmp(token, L"/dryrun") == 0 || _wcsicmp(token, L"--dry-run") == 0 ||
+                   _wcsicmp(token, L"/whatif") == 0 || _wcsicmp(token, L"--what-if") == 0)) {
             dryRun = true;
+        } else if (!endOfOptions && token[0] == L'-' && token[1] != L'\0') {
+            fwprintf(stderr, L"sed: invalid option -- %s\n", token + 1);
+            return 2;
         } else if (!expr[0]) {
             wcsncpy_s(expr, _countof(expr), token, _TRUNCATE);
-        } else if (!filePath[0]) {
-            wcsncpy_s(filePath, _countof(filePath), token, _TRUNCATE);
+        } else {
+            if (fileCount >= _countof(filePaths)) {
+                fwprintf(stderr, L"sed: too many input files\n");
+                return 2;
+            }
+            wcsncpy_s(filePaths[fileCount++], MAX_PATH_LEN, token, _TRUNCATE);
         }
     }
 
     if (expr[0] != L's' || !expr[1]) {
         wprintf(L"Usage: sed [-i[suffix]] [/dryrun] \"s/<old>/<new>/[g][i]\" [file]\n");
-        return 1;
+        return 2;
     }
 
     wchar_t delim = expr[1];
@@ -15059,7 +18524,7 @@ int Builtin_Sed(wchar_t *args) {
     }
     if (!p2) {
         wprintf(L"Usage: sed [-i] \"s/<old>/<new>/[g][i]\" [file]\n");
-        return 1;
+        return 2;
     }
     *p2 = L'\0';
     wchar_t *p3 = NULL;
@@ -15087,10 +18552,15 @@ int Builtin_Sed(wchar_t *args) {
     size_t oldLen = wcslen(oldPat);
     if (oldLen == 0) return 1;
 
-    bool global = false, ignoreCase = false;
+    bool global = false, ignoreCase = false, printMatch = false;
     for (size_t i = 0; flags[i]; i++) {
         if (towlower(flags[i]) == L'g') global = true;
         else if (towlower(flags[i]) == L'i') ignoreCase = true;
+        else if (towlower(flags[i]) == L'p') printMatch = true;
+        else {
+            fwprintf(stderr, L"sed: unknown flag: %c\n", flags[i]);
+            return 2;
+        }
     }
 
     if (backupSuffix[0] && (wcspbrk(backupSuffix, L"\\/:") != NULL || wcsstr(backupSuffix, L"..") != NULL)) {
@@ -15098,63 +18568,72 @@ int Builtin_Sed(wchar_t *args) {
         return 1;
     }
 
-    if (inPlace && (wcslen(filePath) + wcslen(backupSuffix) + 6 >= MAX_PATH_LEN)) {
-        wprintf(L"sed: file path too long for in-place edit.\n");
-        return 1;
-    }
-
-    if (inPlace && filePath[0] && XdelIsProtectedSystemPath(filePath, L"*", true)) {
-        wprintf(L"sed: Security guard blocked in-place modification on protected path '%s'.\n", filePath);
-        return 1;
-    }
-
-    FILE *f = stdin;
-    if (filePath[0]) {
-        if (_wfopen_s(&f, filePath, L"rt, ccs=UTF-8") != 0 || !f) {
-            wprintf(L"Could not open %s.\n", filePath);
-            return 1;
-        }
-    } else if (inPlace) {
+    if (inPlace && fileCount == 0) {
         wprintf(L"sed -i requires a file path.\n");
         return 1;
     }
-
-    if (inPlace && dryRun) {
-        fclose(f);
-        wprintf(L"  [DRY-RUN] Would edit in-place: %s%s%s\n",
-                filePath,
-                backupSuffix[0] ? L" (backup: " : L"",
-                backupSuffix[0] ? backupSuffix : L"");
-        return 0;
+    if (fileCount == 0) {
+        wcscpy_s(filePaths[fileCount++], MAX_PATH_LEN, L"-");
     }
 
-    wchar_t tempOut[MAX_PATH_LEN] = {0};
-    FILE *out = stdout;
-    if (inPlace) {
-        swprintf_s(tempOut, _countof(tempOut), L"%s.tmp", filePath);
-        if (_wfopen_s(&out, tempOut, L"wt, ccs=UTF-8") != 0 || !out) {
-            fclose(f);
+    for (size_t fileIndex = 0; fileIndex < fileCount; fileIndex++) {
+        wchar_t *filePath = filePaths[fileIndex];
+        if (inPlace && (wcslen(filePath) + wcslen(backupSuffix) + 6 >= MAX_PATH_LEN)) {
+            wprintf(L"sed: file path too long for in-place edit.\n");
             return 1;
         }
-    }
 
-    size_t newLen = wcslen(newPat);
-    size_t lineCap = MAX_CMD_LEN;
-    wchar_t *line = (wchar_t *)calloc(lineCap, sizeof(wchar_t));
-    size_t resCap = MAX_CMD_LEN;
-    wchar_t *res = (wchar_t *)calloc(resCap, sizeof(wchar_t));
-    if (!line || !res) {
-        free(line);
-        free(res);
-        if (f != stdin) fclose(f);
-        if (inPlace) {
-            fclose(out);
-            DeleteFileW(tempOut);
+        if (inPlace && XdelIsProtectedSystemPath(filePath, L"*", true)) {
+            wprintf(L"sed: Security guard blocked in-place modification on protected path '%s'.\n", filePath);
+            return 1;
         }
-        return 1;
-    }
 
-    while (!g_Interrupted && fgetws(line, (int)lineCap, f)) {
+        FILE *f = stdin;
+        if (wcscmp(filePath, L"-") != 0) {
+            if (_wfopen_s(&f, filePath, L"rt, ccs=UTF-8") != 0 || !f) {
+                wprintf(L"Could not open %s.\n", filePath);
+                return 1;
+            }
+        } else if (inPlace) {
+            wprintf(L"sed -i requires a file path; '-' is not supported.\n");
+            return 1;
+        }
+
+        if (inPlace && dryRun) {
+            fclose(f);
+            wprintf(L"  [DRY-RUN] Would edit in-place: %s%s%s\n",
+                    filePath,
+                    backupSuffix[0] ? L" (backup: " : L"",
+                    backupSuffix[0] ? backupSuffix : L"");
+            continue;
+        }
+
+        wchar_t tempOut[MAX_PATH_LEN] = {0};
+        FILE *out = stdout;
+        if (inPlace) {
+            swprintf_s(tempOut, _countof(tempOut), L"%s.tmp", filePath);
+            if (_wfopen_s(&out, tempOut, L"wt, ccs=UTF-8") != 0 || !out) {
+                fclose(f);
+                return 1;
+            }
+        }
+
+        size_t lineCap = 0;
+        wchar_t *line = NULL;
+        size_t resCap = MAX_CMD_LEN;
+        wchar_t *res = (wchar_t *)calloc(resCap, sizeof(wchar_t));
+        if (!res) {
+            free(line);
+            if (f != stdin) fclose(f);
+            if (inPlace) {
+                fclose(out);
+                DeleteFileW(tempOut);
+            }
+            return 1;
+        }
+
+        int lineStatus = 0;
+        while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
         size_t resLen = 0;
         res[0] = L'\0';
         const wchar_t *scan = line;
@@ -15181,46 +18660,75 @@ int Builtin_Sed(wchar_t *args) {
                 break;
             }
             size_t segLen = (size_t)(match - scan);
-            while (resLen + segLen + newLen + 1 > resCap) {
+            size_t replacementLen = 0;
+            for (const wchar_t *rp = newPat; *rp; rp++) {
+                if (*rp == L'\\' && rp[1] == L'&') {
+                    replacementLen++;
+                    rp++;
+                } else if (*rp == L'&') {
+                    replacementLen += oldLen;
+                } else {
+                    replacementLen++;
+                }
+            }
+            while (resLen + segLen + replacementLen + 1 > resCap) {
                 size_t nextCap = resCap * 2;
                 wchar_t *newRes = (wchar_t *)realloc(res, nextCap * sizeof(wchar_t));
                 if (!newRes) break;
                 res = newRes;
                 resCap = nextCap;
             }
-            if (resLen + segLen + newLen + 1 <= resCap) {
+            if (resLen + segLen + replacementLen + 1 <= resCap) {
                 if (segLen > 0) {
                     memcpy(res + resLen, scan, segLen * sizeof(wchar_t));
                     resLen += segLen;
                 }
-                if (newLen > 0) {
-                    memcpy(res + resLen, newPat, newLen * sizeof(wchar_t));
-                    resLen += newLen;
+                for (const wchar_t *rp = newPat; *rp; rp++) {
+                    if (*rp == L'\\' && rp[1] == L'&') {
+                        res[resLen++] = L'&';
+                        rp++;
+                    } else if (*rp == L'&') {
+                        memcpy(res + resLen, match, oldLen * sizeof(wchar_t));
+                        resLen += oldLen;
+                    } else {
+                        res[resLen++] = *rp;
+                    }
                 }
                 res[resLen] = L'\0';
             }
             scan = match + oldLen;
             replacedOnce = true;
         }
-        fputws(res, out);
-    }
-    free(line);
-    free(res);
-
-    if (f != stdin) fclose(f);
-    if (inPlace) {
-        fclose(out);
-        if (g_Interrupted) {
-            DeleteFileW(tempOut);
-        } else {
-            if (backupSuffix[0]) {
-                wchar_t bakPath[MAX_PATH_LEN];
-                swprintf_s(bakPath, _countof(bakPath), L"%s%s", filePath, backupSuffix);
-                CopyFileW(filePath, bakPath, FALSE);
-            }
-            MoveFileExW(tempOut, filePath, MOVEFILE_REPLACE_EXISTING);
-            CmdcWriteAuditLog(L"sed", L"INPLACE_EDIT", filePath);
+        if (!silent && fputws(res, out) == WEOF) lineStatus = -1;
+        if (printMatch && replacedOnce && silent && fputws(res, out) == WEOF) lineStatus = -1;
+        if (printMatch && replacedOnce && !silent && fputws(res, out) == WEOF) lineStatus = -1;
         }
+        free(line);
+        free(res);
+
+        if (f != stdin) fclose(f);
+        bool writeFailed = lineStatus < 0 || (inPlace && ferror(out));
+        if (inPlace) {
+            if (fclose(out) != 0) writeFailed = true;
+            if (g_Interrupted || writeFailed) {
+                DeleteFileW(tempOut);
+            } else {
+                if (backupSuffix[0]) {
+                    wchar_t bakPath[MAX_PATH_LEN];
+                    if (swprintf_s(bakPath, _countof(bakPath), L"%s%s", filePath, backupSuffix) < 0 ||
+                        !CopyFileW(filePath, bakPath, FALSE)) {
+                        DeleteFileW(tempOut);
+                        return 1;
+                    }
+                }
+                if (!MoveFileExW(tempOut, filePath, MOVEFILE_REPLACE_EXISTING)) {
+                    DeleteFileW(tempOut);
+                    return 1;
+                }
+                CmdcWriteAuditLog(L"sed", L"INPLACE_EDIT", filePath);
+            }
+        }
+        if (writeFailed || g_Interrupted) return 1;
     }
     return 0;
 }
@@ -15538,13 +19046,15 @@ int Builtin_Nl(wchar_t *args) {
         }
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
     long long current = start;
     long long blankRun = 0;
     bool tooComplex = false;
-    if (line) {
+    {
         int section = 0; /* 0 = body, 1 = header, 2 = footer */
-        while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+        int lineStatus = 0;
+        while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
             size_t len = wcslen(line);
             bool hadNewline = len > 0 && line[len - 1] == L'\n';
             if (hadNewline) line[--len] = L'\0';
@@ -15592,6 +19102,7 @@ int Builtin_Nl(wchar_t *args) {
             wprintf(L"\n");
         }
         free(line);
+        if (lineStatus < 0) tooComplex = true;
     }
     if (f != stdin) fclose(f);
     RegexFree(bodyRe);
@@ -15610,9 +19121,11 @@ int Builtin_Rev(wchar_t *args) {
         }
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (line) {
-        while (!g_Interrupted && fgetws(line, MAX_CMD_LEN, f)) {
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int lineStatus = 0;
+    {
+        while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
             size_t len = wcslen(line);
             while (len > 0 && (line[len - 1] == L'\n' || line[len - 1] == L'\r')) line[--len] = L'\0';
             for (size_t i = len; i > 0; i--) {
@@ -15623,7 +19136,7 @@ int Builtin_Rev(wchar_t *args) {
         free(line);
     }
     if (f != stdin) fclose(f);
-    return 0;
+    return lineStatus < 0 ? 1 : 0;
 }
 
 int Builtin_Printf(wchar_t *args) {
@@ -15634,37 +19147,54 @@ int Builtin_Printf(wchar_t *args) {
         return 1;
     }
 
-    for (size_t i = 0; fmt[i]; i++) {
-        if (fmt[i] == L'\\' && fmt[i + 1]) {
-            i++;
-            switch (fmt[i]) {
-                case L'n': fputwc(L'\n', stdout); break;
-                case L't': fputwc(L'\t', stdout); break;
-                case L'r': fputwc(L'\r', stdout); break;
-                case L'\\': fputwc(L'\\', stdout); break;
-                default: fputwc(fmt[i], stdout); break;
-            }
-        } else if (fmt[i] == L'%' && fmt[i + 1]) {
-            i++;
-            if (fmt[i] == L'%') {
-                fputwc(L'%', stdout);
-            } else {
-                wchar_t arg[512] = {0};
-                ReadTokenEx(&cursor, arg, _countof(arg), true);
-                if (fmt[i] == L'd' || fmt[i] == L'i') {
-                    wprintf(L"%lld", _wtoll(arg));
-                } else if (fmt[i] == L'x') {
-                    wprintf(L"%llx", (unsigned long long)_wtoll(arg));
-                } else if (fmt[i] == L'X') {
-                    wprintf(L"%llX", (unsigned long long)_wtoll(arg));
-                } else {
-                    wprintf(L"%s", arg);
-                }
-            }
-        } else {
-            fputwc(fmt[i], stdout);
-        }
+    wchar_t (*arguments)[512] = (wchar_t (*)[512])calloc(64, sizeof(*arguments));
+    if (!arguments) return 1;
+    size_t argumentCount = 0;
+    while (ReadTokenEx(&cursor, arguments[argumentCount], sizeof(arguments[0]) / sizeof(wchar_t), true)) {
+        if (++argumentCount >= 64) break;
     }
+
+    size_t argumentIndex = 0;
+    bool firstPass = true;
+    do {
+        bool consumed = false;
+        for (size_t i = 0; fmt[i]; i++) {
+            if (fmt[i] == L'\\' && fmt[i + 1]) {
+                i++;
+                switch (fmt[i]) {
+                    case L'n': fputwc(L'\n', stdout); break;
+                    case L't': fputwc(L'\t', stdout); break;
+                    case L'r': fputwc(L'\r', stdout); break;
+                    case L'\\': fputwc(L'\\', stdout); break;
+                    default: fputwc(fmt[i], stdout); break;
+                }
+            } else if (fmt[i] == L'%' && fmt[i + 1]) {
+                i++;
+                if (fmt[i] == L'%') {
+                    fputwc(L'%', stdout);
+                } else {
+                    const wchar_t *arg = argumentIndex < argumentCount ?
+                                          arguments[argumentIndex++] : L"";
+                    consumed = true;
+                    if (fmt[i] == L'd' || fmt[i] == L'i') {
+                        wprintf(L"%lld", _wtoll(arg));
+                    } else if (fmt[i] == L'x') {
+                        wprintf(L"%llx", (unsigned long long)_wtoll(arg));
+                    } else if (fmt[i] == L'X') {
+                        wprintf(L"%llX", (unsigned long long)_wtoll(arg));
+                    } else {
+                        wprintf(L"%s", arg);
+                    }
+                }
+            } else {
+                fputwc(fmt[i], stdout);
+            }
+        }
+        firstPass = false;
+        if (!consumed) break;
+    } while (argumentIndex < argumentCount);
+    (void)firstPass;
+    free(arguments);
     return 0;
 }
 
@@ -15942,16 +19472,14 @@ int Builtin_Split(wchar_t *args) {
         return 1;
     }
 
-    wchar_t *line = calloc(MAX_CMD_LEN, sizeof(wchar_t));
-    if (!line) {
-        fclose(in);
-        return 1;
-    }
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
 
     size_t partIdx = 0, curLines = 0;
     FILE *out = NULL;
     bool hasError = false;
-    while (fgetws(line, MAX_CMD_LEN, in)) {
+    int lineStatus = 0;
+    while ((lineStatus = ReadWideLine(in, &line, &lineCap)) > 0) {
         if (!out) {
             wchar_t partName[MAX_PATH_LEN];
             if (!SplitPartName(partName, _countof(partName), prefix, suffixLen, partIdx)) {
@@ -15977,7 +19505,7 @@ int Builtin_Split(wchar_t *args) {
         if (ferror(out)) hasError = true;
         fclose(out);
     }
-    if (ferror(in)) hasError = true;
+    if (ferror(in) || lineStatus < 0) hasError = true;
     free(line);
     fclose(in);
     return hasError ? 1 : 0;
@@ -16022,16 +19550,26 @@ int Builtin_Strip(wchar_t *args) {
     }
 
     if (fileCount == 0) {
-        wchar_t lineBuf[MAX_CMD_LEN];
-        while (fgetws(lineBuf, _countof(lineBuf), stdin)) {
+        wchar_t *lineBuf = NULL;
+        size_t lineCap = 0;
+        int lineStatus = 0;
+        size_t pendingBlankLines = 0;
+        while ((lineStatus = ReadWideLine(stdin, &lineBuf, &lineCap)) > 0) {
             size_t len = wcslen(lineBuf);
             while (len > 0 && (lineBuf[len - 1] == L'\n' || lineBuf[len - 1] == L'\r')) lineBuf[--len] = L'\0';
             if (stripTrailingSpaces) {
                 while (len > 0 && (lineBuf[len - 1] == L' ' || lineBuf[len - 1] == L'\t')) lineBuf[--len] = L'\0';
             }
-            wprintf(L"%s\n", lineBuf);
+            if (stripTrailingBlankLines && len == 0) {
+                pendingBlankLines++;
+            } else {
+                while (pendingBlankLines-- > 0) wprintf(L"\n");
+                pendingBlankLines = 0;
+                wprintf(L"%s\n", lineBuf);
+            }
         }
-        return 0;
+        free(lineBuf);
+        return lineStatus < 0 ? 1 : 0;
     }
 
     int overallStatus = 0;
@@ -16061,11 +19599,13 @@ int Builtin_Strip(wchar_t *args) {
 
         size_t capLines = 256, numLines = 0;
         wchar_t **allLines = (wchar_t **)malloc(capLines * sizeof(wchar_t *));
-        wchar_t lineBuf[MAX_CMD_LEN];
+        wchar_t *lineBuf = NULL;
+        size_t lineCap = 0;
         size_t origBytes = 0, newBytes = 0;
         bool readOk = allLines != NULL;
+        int lineStatus = 0;
 
-        while (readOk && fgetws(lineBuf, _countof(lineBuf), in)) {
+        while (readOk && (lineStatus = ReadWideLine(in, &lineBuf, &lineCap)) > 0) {
             size_t len = wcslen(lineBuf);
             origBytes += len * sizeof(wchar_t);
             while (len > 0 && (lineBuf[len - 1] == L'\n' || lineBuf[len - 1] == L'\r')) lineBuf[--len] = L'\0';
@@ -16083,7 +19623,9 @@ int Builtin_Strip(wchar_t *args) {
             if (!allLines[numLines]) { readOk = false; break; }
             numLines++;
         }
+        if (lineStatus < 0) readOk = false;
         fclose(in);
+        free(lineBuf);
 
         if (stripTrailingBlankLines && allLines) {
             while (numLines > 0 && allLines[numLines - 1][0] == L'\0') {
@@ -16741,7 +20283,7 @@ int Builtin_Awk(wchar_t *args) {
             return 0;
         } else if (!gotProg && wcscmp(token, L"-F") == 0) {
             AwkReadArg(&cursor, st->fs, _countof(st->fs));
-        } else if (!gotProg && wcsncmp(token, L"-F", 2) == 0 && token[2] != L'\0') {
+        } else if (!gotProg && wcslen(token) > 2 && wcsncmp(token, L"-F", 2) == 0) {
             wcsncpy_s(st->fs, _countof(st->fs), token + 2, _TRUNCATE);
         } else if (!gotProg && wcscmp(token, L"-v") == 0) {
             wchar_t vSpec[512] = {0};
@@ -16750,7 +20292,8 @@ int Builtin_Awk(wchar_t *args) {
                 if (eq) {
                     *eq = L'\0';
                     double nv = 0.0;
-                    wchar_t *endP = NULL;
+                    wchar_t *endP = eq + 1;
+                    errno = 0;
                     nv = wcstod(eq + 1, &endP);
                     if (endP && endP != (eq + 1) && *endP == L'\0') {
                         AwkSetVarNum(st, vSpec, nv);
@@ -16868,7 +20411,8 @@ int Builtin_Awk(wchar_t *args) {
 
     if (needInput) {
         int totalInputs = fileCount > 0 ? fileCount : 1;
-        wchar_t lineBuf[MAX_CMD_LEN];
+        wchar_t *lineBuf = NULL;
+        size_t lineCap = 0;
         for (int fi = 0; fi < totalInputs && !g_Interrupted; fi++) {
             FILE *fp = stdin;
             if (fileCount > 0) {
@@ -16879,12 +20423,13 @@ int Builtin_Awk(wchar_t *args) {
                             for (size_t i = 0; i < fileCount; i++) free(files[i]);
                             free(files);
                         }
+                        free(lineBuf);
                         free(st);
                         return 1;
                     }
                 }
             }
-            while (!g_Interrupted && fgetws(lineBuf, _countof(lineBuf), fp)) {
+            while (!g_Interrupted && ReadWideLine(fp, &lineBuf, &lineCap) > 0) {
                 size_t l = wcslen(lineBuf);
                 while (l > 0 && (lineBuf[l - 1] == L'\r' || lineBuf[l - 1] == L'\n')) lineBuf[--l] = L'\0';
                 st->nr++;
@@ -16899,6 +20444,7 @@ int Builtin_Awk(wchar_t *args) {
             }
             if (fileCount > 0 && fp != stdin) fclose(fp);
         }
+        free(lineBuf);
     }
 
     /* Run END rules */
@@ -16973,8 +20519,9 @@ int Builtin_Column(wchar_t *args) {
         return 1;
     }
 
-    wchar_t line[4096];
-    while (!g_Interrupted && fgetws(line, _countof(line), f)) {
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    while (!g_Interrupted && ReadWideLine(f, &line, &lineCap) > 0) {
         size_t l = wcslen(line);
         while (l > 0 && (line[l - 1] == L'\r' || line[l - 1] == L'\n')) line[--l] = L'\0';
         if (l == 0) continue;
@@ -17044,6 +20591,7 @@ int Builtin_Column(wchar_t *args) {
     }
 
     if (f != stdin) fclose(f);
+    free(line);
 
     /* Print aligned table */
     for (size_t r = 0; r < rowCount; r++) {
@@ -17101,8 +20649,9 @@ int Builtin_Ts(wchar_t *args) {
         }
     }
 
-    wchar_t line[4096];
-    while (!g_Interrupted && fgetws(line, _countof(line), f)) {
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    while (!g_Interrupted && ReadWideLine(f, &line, &lineCap) > 0) {
         SYSTEMTIME st;
         GetLocalTime(&st);
         wchar_t timeBuf[128] = {0};
@@ -17130,6 +20679,7 @@ int Builtin_Ts(wchar_t *args) {
     }
 
     if (f != stdin) fclose(f);
+    free(line);
     return 0;
 }
 
@@ -17163,16 +20713,18 @@ int Builtin_Envsubst(wchar_t *args) {
         }
     }
 
-    wchar_t line[4096];
-    while (!g_Interrupted && fgetws(line, _countof(line), f)) {
-        wchar_t out[8192] = {0};
-        size_t oi = 0;
+    wchar_t *line = NULL;
+    size_t lineCap = 0;
+    int lineStatus = 0;
+    while (!g_Interrupted && (lineStatus = ReadWideLine(f, &line, &lineCap)) > 0) {
+        CmdcStringBuilder out;
+        CmdcSbInit(&out, wcslen(line) + 1);
         const wchar_t *p = line;
 
-        while (*p && oi + 2 < _countof(out)) {
+        while (*p) {
             if (*p == L'$') {
                 if (*(p + 1) == L'$') {
-                    out[oi++] = L'$';
+                    CmdcSbAppendChar(&out, L'$');
                     p += 2;
                 } else if (*(p + 1) == L'{') {
                     p += 2;
@@ -17185,10 +20737,7 @@ int Builtin_Envsubst(wchar_t *args) {
                     varName[vi] = L'\0';
                     wchar_t val[MAX_CMD_LEN] = {0};
                     if (GetEnvironmentVariableW(varName, val, _countof(val)) > 0) {
-                        size_t vl = wcslen(val);
-                        for (size_t k = 0; k < vl && oi + 1 < _countof(out); k++) {
-                            out[oi++] = val[k];
-                        }
+                        CmdcSbAppend(&out, val);
                     }
                 } else if (iswalpha(*(p + 1)) || *(p + 1) == L'_') {
                     p++;
@@ -17200,25 +20749,23 @@ int Builtin_Envsubst(wchar_t *args) {
                     varName[vi] = L'\0';
                     wchar_t val[MAX_CMD_LEN] = {0};
                     if (GetEnvironmentVariableW(varName, val, _countof(val)) > 0) {
-                        size_t vl = wcslen(val);
-                        for (size_t k = 0; k < vl && oi + 1 < _countof(out); k++) {
-                            out[oi++] = val[k];
-                        }
+                        CmdcSbAppend(&out, val);
                     }
                 } else {
-                    out[oi++] = *p++;
+                    CmdcSbAppendChar(&out, *p++);
                 }
             } else {
-                out[oi++] = *p++;
+                CmdcSbAppendChar(&out, *p++);
             }
         }
-        out[oi] = L'\0';
-        wprintf(L"%s", out);
+        wprintf(L"%s", out.data ? out.data : L"");
         fflush(stdout);
+        CmdcSbFree(&out);
     }
 
+    free(line);
     if (f != stdin) fclose(f);
-    return 0;
+    return lineStatus < 0 ? 1 : 0;
 }
 
 /* --- cmdc_sys_net.c --- */
@@ -17475,18 +21022,119 @@ int Builtin_Ps(wchar_t *args) {
     return 0;
 }
 
-/* Windows has no signal delivery; TERM and KILL both map to TerminateProcess. */
-static bool IsKillSignalSupported(const wchar_t *name) {
-    if (_wcsnicmp(name, L"SIG", 3) == 0) name += 3;
-    return _wcsicmp(name, L"TERM") == 0 || _wcsicmp(name, L"KILL") == 0 ||
-           wcscmp(name, L"15") == 0 || wcscmp(name, L"9") == 0;
+typedef struct {
+    int number;
+    const wchar_t *name;
+    const wchar_t *alias;
+} PosixSignal;
+
+static const PosixSignal k_PosixSignals[] = {
+    {1, L"HUP", NULL},    {2, L"INT", NULL},     {3, L"QUIT", NULL},
+    {4, L"ILL", NULL},    {5, L"TRAP", NULL},    {6, L"ABRT", L"IOT"},
+    {7, L"BUS", NULL},    {8, L"FPE", NULL},     {CMDC_SIG_KILL, L"KILL", NULL},
+    {10, L"USR1", NULL},  {11, L"SEGV", NULL},   {12, L"USR2", NULL},
+    {13, L"PIPE", NULL},  {14, L"ALRM", NULL},   {CMDC_SIG_TERM, L"TERM", NULL},
+    {17, L"CHLD", L"CLD"}, {CMDC_SIG_CONT, L"CONT", NULL},
+    {CMDC_SIG_STOP, L"STOP", NULL}, {CMDC_SIG_TSTP, L"TSTP", NULL},
+    {21, L"TTIN", NULL},   {22, L"TTOU", NULL},
+};
+
+static const PosixSignal *FindKillSignal(const wchar_t *text) {
+    if (!text || !*text) return NULL;
+    if (_wcsnicmp(text, L"SIG", 3) == 0) text += 3;
+    if (_wcsicmp(text, L"ABRT") == 0) text = L"ABRT";
+    if (_wcsicmp(text, L"EXIT") == 0) {
+        static const PosixSignal exitSignal = {0, L"EXIT", NULL};
+        return &exitSignal;
+    }
+    if (iswdigit(*text)) {
+        unsigned long long number = 0;
+        if (!ParseUnsignedCount(text, &number)) return NULL;
+        if (number >= 128ULL) number -= 128ULL;
+        if (number == 0) {
+            static const PosixSignal zeroSignal = {0, L"EXIT", NULL};
+            return &zeroSignal;
+        }
+        for (size_t i = 0; i < _countof(k_PosixSignals); i++) {
+            if ((unsigned long long)k_PosixSignals[i].number == number) return &k_PosixSignals[i];
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < _countof(k_PosixSignals); i++) {
+        if (_wcsicmp(text, k_PosixSignals[i].name) == 0 ||
+            (k_PosixSignals[i].alias && _wcsicmp(text, k_PosixSignals[i].alias) == 0)) {
+            return &k_PosixSignals[i];
+        }
+    }
+    return NULL;
 }
+
+static int KillOpenPid(DWORD pid, int signal) {
+    if (pid == 0) {
+        wprintf(L"kill: PID 0 is not supported on Windows\n");
+        return 1;
+    }
+    if (signal == CMDC_SIG_CONT || signal == CMDC_SIG_STOP ||
+        signal == CMDC_SIG_TSTP) {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) {
+            wprintf(L"kill: (%lu) - Could not enumerate threads (Error %lu)\n", pid, GetLastError());
+            return 1;
+        }
+        THREADENTRY32 thread = {0};
+        thread.dwSize = sizeof(thread);
+        DWORD affected = 0;
+        if (Thread32First(snapshot, &thread)) {
+            do {
+                if (thread.th32OwnerProcessID != pid) continue;
+                HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, thread.th32ThreadID);
+                if (!hThread) continue;
+                if ((signal == CMDC_SIG_CONT ? ResumeThread(hThread) : SuspendThread(hThread)) != (DWORD)-1) affected++;
+                CloseHandle(hThread);
+            } while (Thread32Next(snapshot, &thread));
+        }
+        CloseHandle(snapshot);
+        if (affected == 0) {
+            wprintf(L"kill: (%lu) - No such process or permission denied\n", pid);
+            return 1;
+        }
+        return 0;
+    }
+    HANDLE process = OpenProcess(signal == CMDC_SIG_CHECK
+        ? PROCESS_QUERY_LIMITED_INFORMATION
+        : PROCESS_TERMINATE, FALSE, pid);
+    if (!process) {
+        DWORD error = GetLastError();
+        wprintf(L"kill: (%lu) - %s\n", pid,
+                error == ERROR_INVALID_PARAMETER ? L"No such process" : L"Permission denied");
+        return 1;
+    }
+    if (signal != CMDC_SIG_CHECK) {
+        DWORD exitStatus = (DWORD)CmdcSignalExitStatus((unsigned int)signal);
+        if (!TerminateProcess(process, exitStatus)) {
+            DWORD error = GetLastError();
+            CloseHandle(process);
+            wprintf(L"kill: (%lu) - Could not terminate process (Error %lu)\n", pid, error);
+            return 1;
+        }
+    }
+    CloseHandle(process);
+    return 0;
+}
+
+static void JobsLock(void);
+static void JobsUnlock(void);
+static int ParseJobSpec(wchar_t *args);
+static bool JobsNotifySignal(int jobId, int signal);
 
 int Builtin_Kill(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_PATH_LEN];
-    wchar_t target[MAX_PATH_LEN] = {0};
+    wchar_t targets[64][MAX_PATH_LEN];
+    size_t targetCount = 0;
     bool listSignals = false;
+    bool endOfOptions = false;
+    int signal = CMDC_SIG_TERM;
 
     while (ReadPathToken(&cursor, token, MAX_PATH_LEN)) {
         if (_wcsicmp(token, L"/f") == 0 || _wcsicmp(token, L"-f") == 0 ||
@@ -17497,89 +21145,170 @@ int Builtin_Kill(wchar_t *args) {
             listSignals = true;
             continue;
         }
-        if (wcscmp(token, L"-s") == 0) {
-            if (!ReadPathToken(&cursor, token, MAX_PATH_LEN) || !IsKillSignalSupported(token)) {
-                wprintf(L"kill: -s requires TERM or KILL on Windows.\n");
-                return 1;
-            }
+        if (!endOfOptions && wcscmp(token, L"--") == 0) {
+            endOfOptions = true;
             continue;
         }
-        if (token[0] == L'-' && token[1]) {
-            if (!IsKillSignalSupported(token + 1)) {
-                wprintf(L"kill: signal '%s' is not supported on Windows (use TERM or KILL).\n", token + 1);
-                return 1;
+        if (!endOfOptions && _wcsnicmp(token, L"--signal=", 9) == 0) {
+            const PosixSignal *found = FindKillSignal(token + 9);
+            if (!found) {
+                wprintf(L"kill: '%s': invalid signal specification\n", token + 9);
+                return 2;
             }
+            signal = found->number;
             continue;
         }
-        wcscpy_s(target, MAX_PATH_LEN, token);
+        if (!endOfOptions && (wcscmp(token, L"-s") == 0 || wcscmp(token, L"--signal") == 0)) {
+            if (!ReadPathToken(&cursor, token, MAX_PATH_LEN)) {
+                wprintf(L"kill: option requires an argument -- 's'\n");
+                return 2;
+            }
+            const PosixSignal *found = FindKillSignal(token);
+            if (!found) {
+                wprintf(L"kill: '%s': invalid signal specification\n", token);
+                return 2;
+            }
+            signal = found->number;
+            continue;
+        }
+        if (!endOfOptions && token[0] == L'-' && token[1]) {
+            const PosixSignal *found = FindKillSignal(token + 1);
+            if (!found) {
+                wprintf(L"kill: '%s': invalid signal specification\n", token + 1);
+                return 2;
+            }
+            signal = found->number;
+            continue;
+        }
+        if (targetCount >= _countof(targets)) {
+            wprintf(L"kill: too many process arguments\n");
+            return 1;
+        }
+        wcscpy_s(targets[targetCount++], MAX_PATH_LEN, token);
     }
 
     if (listSignals) {
-        if (!target[0]) {
-            wprintf(L"KILL TERM\n");
-            return 0;
-        }
-        if (wcscmp(target, L"9") == 0) {
-            wprintf(L"KILL\n");
-            return 0;
-        }
-        if (wcscmp(target, L"15") == 0) {
-            wprintf(L"TERM\n");
-            return 0;
-        }
-        wprintf(L"kill: unsupported signal number '%s' on Windows.\n", target);
-        return 1;
-    }
-
-    if (!target[0]) {
-        wprintf(L"Usage: kill [-l] [-s TERM|KILL | -TERM | -KILL | -9] <pid | process_name>\n");
-        return 1;
-    }
-
-    unsigned long long pidVal = 0;
-    if (ParseUnsignedCount(target, &pidVal)) {
-        if (pidVal > 0xFFFFFFFFULL) {
-            wprintf(L"kill: PID %llu is out of range.\n", pidVal);
-            return 1;
-        }
-        HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pidVal);
-        if (!hProc) {
-            wprintf(L"Could not open process PID %llu (Error %lu).\n", pidVal, GetLastError());
-            return 1;
-        }
-        BOOL ok = TerminateProcess(hProc, 1);
-        CloseHandle(hProc);
-        if (!ok) {
-            wprintf(L"Could not terminate PID %llu (Error %lu).\n", pidVal, GetLastError());
-            return 1;
-        }
-        wprintf(L"Terminated process PID %llu.\n", pidVal);
-        return 0;
-    }
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 1;
-    PROCESSENTRY32W pe = {0};
-    pe.dwSize = sizeof(pe);
-    DWORD killed = 0;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, target) == 0) {
-                HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                if (hProc) {
-                    if (TerminateProcess(hProc, 1)) killed++;
-                    CloseHandle(hProc);
-                }
+        if (targetCount == 0) {
+            for (size_t i = 0; i < _countof(k_PosixSignals); i++) {
+                if (i) wprintf(L" ");
+                wprintf(L"%s", k_PosixSignals[i].name);
             }
-        } while (Process32NextW(snap, &pe));
+            wprintf(L"\n");
+            return 0;
+        }
+        int status = 0;
+        for (size_t i = 0; i < targetCount; i++) {
+            const PosixSignal *found = FindKillSignal(targets[i]);
+            if (!found) {
+                wprintf(L"kill: %s: invalid signal specification\n", targets[i]);
+                status = 1;
+                continue;
+            }
+            wprintf(L"%s%s", found->name, i + 1 < targetCount ? L" " : L"");
+        }
+        wprintf(L"\n");
+        return status;
     }
-    CloseHandle(snap);
-    if (killed == 0) {
-        wprintf(L"No matching process '%s' could be terminated.\n", target);
-        return 1;
+
+    if (targetCount == 0) {
+        wprintf(L"Usage: kill [-s signal | -signal] [-l [signal ...]] pid ...\n");
+        return 2;
     }
-    wprintf(L"Terminated %lu instance(s) of %s.\n", killed, target);
-    return 0;
+
+    int status = 0;
+    for (size_t i = 0; i < targetCount; i++) {
+        if (targets[i][0] == L'%') {
+            int jobId = ParseJobSpec(targets[i]);
+            JobEntry *job = NULL;
+            for (int attempt = 0; attempt < 10 && !job; attempt++) {
+                JobsLock();
+                job = JobsFind(jobId);
+                JobsUnlock();
+                if (!job && attempt < 9) Sleep(10);
+            }
+            if (!job) {
+                wprintf(L"kill: %s: no such job\n", targets[i]);
+                status = 1;
+                continue;
+            }
+            JobsLock();
+            job = JobsFind(jobId);
+            if (!job) {
+                JobsUnlock();
+                wprintf(L"kill: %s: no such job\n", targets[i]);
+                status = 1;
+                continue;
+            }
+            DWORD pid = job->pid;
+            HANDLE thread = job->hThread;
+            bool threadOnly = job->hProcess == NULL;
+            JobsUnlock();
+            bool delivered = false;
+            if (!threadOnly && pid != 0) {
+                if (KillOpenPid(pid, signal) == 0) {
+                    delivered = true;
+                } else {
+                    status = 1;
+                }
+            } else if (signal == CMDC_SIG_CHECK) {
+                delivered = thread != NULL;
+                if (!delivered) status = 1;
+            } else if (signal == CMDC_SIG_CONT && thread) {
+                delivered = ResumeThread(thread) != (DWORD)-1;
+                if (!delivered) status = 1;
+            } else if ((signal == CMDC_SIG_STOP || signal == CMDC_SIG_TSTP) &&
+                       thread) {
+                delivered = SuspendThread(thread) != (DWORD)-1;
+                if (!delivered) status = 1;
+            } else if (!thread ||
+                       !TerminateThread(
+                           thread,
+                           (DWORD)CmdcSignalExitStatus((unsigned int)signal))) {
+                wprintf(L"kill: %s: could not terminate job\n", targets[i]);
+                status = 1;
+            } else {
+                delivered = true;
+            }
+            if (delivered && signal != CMDC_SIG_CHECK) {
+                JobsNotifySignal(jobId, signal);
+            }
+            continue;
+        }
+        unsigned long long pidValue = 0;
+        if (ParseUnsignedCount(targets[i], &pidValue)) {
+            if (pidValue == 0 || pidValue > 0xFFFFFFFFULL) {
+                wprintf(L"kill: (%s) - No such process\n", targets[i]);
+                status = 1;
+            } else if (KillOpenPid((DWORD)pidValue, signal) != 0) {
+                status = 1;
+            }
+            continue;
+        }
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) {
+            wprintf(L"kill: could not enumerate processes (Error %lu)\n", GetLastError());
+            status = 1;
+            continue;
+        }
+        PROCESSENTRY32W entry = {0};
+        entry.dwSize = sizeof(entry);
+        DWORD matched = 0;
+        if (Process32FirstW(snap, &entry)) {
+            do {
+                if (_wcsicmp(entry.szExeFile, targets[i]) == 0) {
+                    matched++;
+                    if (KillOpenPid(entry.th32ProcessID, signal) != 0) status = 1;
+                }
+            } while (Process32NextW(snap, &entry));
+        }
+        CloseHandle(snap);
+        if (matched == 0) {
+            wprintf(L"kill: %s: No such process\n", targets[i]);
+            status = 1;
+        }
+    }
+    return status;
 }
 
 int Builtin_Whoami(void) {
@@ -18804,11 +22533,15 @@ int Builtin_Services(wchar_t *args) {
                     entries[i].lpServiceName,
                     entries[i].lpDisplayName);
         }
+    } else {
+        DWORD err = GetLastError();
+        wprintf(L"Could not enumerate services (error %lu).\n", err);
     }
+    bool success = bSuccess && buf;
     free(buf);
     pCloseSC(hScm);
     FreeLibrary(hAdv);
-    return 0;
+    return success ? 0 : 1;
 }
 
 int Builtin_Read(wchar_t *args) {
@@ -20367,12 +24100,51 @@ static void JobsUnlock(void) {
     ReleaseSRWLockExclusive(&g_JobsLock);
 }
 
+static void JobsDiscardLocked(JobEntry *job) {
+    if (!job) return;
+    if (job->hProcess) CloseHandle(job->hProcess);
+    if (job->hThread) CloseHandle(job->hThread);
+    CmdcSignalMailboxDestroy(job->signalMailbox);
+    memset(job, 0, sizeof(*job));
+}
+
+static bool JobsNotifySignal(int jobId, int signal) {
+    if (signal <= 0) return false;
+    JobsLock();
+    JobEntry *job = JobsFind(jobId);
+    if (!job) {
+        JobsUnlock();
+        return false;
+    }
+
+    bool posted = CmdcSignalMailboxPost(job->signalMailbox,
+                                        (unsigned int)signal,
+                                        CMDC_SIGNAL_COALESCE);
+    if (signal == CMDC_SIG_STOP || signal == CMDC_SIG_TSTP) {
+        CmdcSignalMailboxDiscard(job->signalMailbox, CMDC_SIG_CONT);
+        job->status = JOB_STOPPED;
+    } else if (signal == CMDC_SIG_CONT) {
+        CmdcSignalMailboxDiscard(job->signalMailbox, CMDC_SIG_STOP);
+        CmdcSignalMailboxDiscard(job->signalMailbox, CMDC_SIG_TSTP);
+        job->status = JOB_RUNNING;
+    } else if (!job->hProcess && signal != CMDC_SIG_CHECK) {
+        job->status = JOB_DONE;
+        job->exitCode = CmdcSignalExitStatus((unsigned int)signal);
+    }
+    JobsUnlock();
+    return posted;
+}
+
 void JobsInit(void) {
     JobsLock();
+    for (size_t i = 0; i < MAX_JOBS; i++) {
+        if (g_Jobs[i].id != 0) JobsDiscardLocked(&g_Jobs[i]);
+    }
     memset(g_Jobs, 0, sizeof(g_Jobs));
     g_JobCount = 0;
     g_CurrentJobId = 0;
     JobsUnlock();
+    CmdcTerminalShutdown();
 }
 
 int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobStatus status) {
@@ -20393,9 +24165,8 @@ int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobS
         /* Evict any completed job that has been notified */
         for (size_t i = 0; i < MAX_JOBS; i++) {
             if (g_Jobs[i].status == JOB_DONE && g_Jobs[i].notified) {
-                if (g_Jobs[i].hProcess) CloseHandle(g_Jobs[i].hProcess);
-                if (g_Jobs[i].hThread) CloseHandle(g_Jobs[i].hThread);
-                memset(&g_Jobs[i], 0, sizeof(JobEntry));
+                JobsDiscardLocked(&g_Jobs[i]);
+                if (g_JobCount > 0) g_JobCount--;
                 slot = i;
                 break;
             }
@@ -20406,6 +24177,11 @@ int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobS
         return -1;
     }
 
+    CmdcSignalMailbox *mailbox = CmdcSignalMailboxCreate();
+    if (!mailbox) {
+        JobsUnlock();
+        return -1;
+    }
     g_Jobs[slot].id = nextId;
     g_Jobs[slot].pid = pid;
     g_Jobs[slot].hProcess = hProcess;
@@ -20414,6 +24190,7 @@ int JobsAdd(DWORD pid, HANDLE hProcess, HANDLE hThread, const wchar_t *cmd, JobS
     g_Jobs[slot].status = status;
     g_Jobs[slot].exitCode = 0;
     g_Jobs[slot].notified = false;
+    g_Jobs[slot].signalMailbox = mailbox;
 
     g_JobCount++;
     g_CurrentJobId = nextId;
@@ -20445,6 +24222,14 @@ JobEntry *JobsFindByPid(DWORD pid) {
         if (g_Jobs[i].id != 0 && g_Jobs[i].pid == pid) return &g_Jobs[i];
     }
     return NULL;
+}
+
+static void JobsRecomputeCurrent(void) {
+    int current = 0;
+    for (size_t i = 0; i < MAX_JOBS; i++) {
+        if (g_Jobs[i].id > current) current = g_Jobs[i].id;
+    }
+    g_CurrentJobId = current;
 }
 
 void JobsUpdateStatus(void) {
@@ -20494,8 +24279,8 @@ void JobsNotifyDone(void) {
                 CloseHandle(g_Jobs[i].hThread);
                 g_Jobs[i].hThread = NULL;
             }
-            memset(&g_Jobs[i], 0, sizeof(JobEntry));
-            if (g_JobCount > 0) g_JobCount--;
+            CmdcSignalMailboxDestroy(g_Jobs[i].signalMailbox);
+            g_Jobs[i].signalMailbox = NULL;
         }
     }
     JobsUnlock();
@@ -20508,9 +24293,7 @@ void JobsCleanup(void) {
             if (g_Jobs[i].status != JOB_DONE && g_Jobs[i].hProcess) {
                 TerminateProcess(g_Jobs[i].hProcess, 1);
             }
-            if (g_Jobs[i].hProcess) CloseHandle(g_Jobs[i].hProcess);
-            if (g_Jobs[i].hThread) CloseHandle(g_Jobs[i].hThread);
-            memset(&g_Jobs[i], 0, sizeof(JobEntry));
+            JobsDiscardLocked(&g_Jobs[i]);
         }
     }
     g_JobCount = 0;
@@ -20529,14 +24312,19 @@ int Builtin_Jobs(wchar_t *args) {
             if (g_Jobs[i].status == JOB_STOPPED) statusStr = L"Stopped";
             else if (g_Jobs[i].status == JOB_DONE) statusStr = L"Done";
 
-            wprintf(L"[%d]%c  %-10s (PID: %lu)  %s\n",
-                    g_Jobs[i].id, marker, statusStr, g_Jobs[i].pid, g_Jobs[i].command);
+            if (g_Jobs[i].status == JOB_DONE) {
+                wprintf(L"[%d]%c  Done(%d)       (PID: %lu)  %s\n",
+                        g_Jobs[i].id, marker, g_Jobs[i].exitCode, g_Jobs[i].pid, g_Jobs[i].command);
+            } else {
+                wprintf(L"[%d]%c  %-10s (PID: %lu)  %s\n",
+                        g_Jobs[i].id, marker, statusStr, g_Jobs[i].pid, g_Jobs[i].command);
+            }
             if (g_Jobs[i].status == JOB_DONE) {
                 g_Jobs[i].notified = true;
                 if (g_Jobs[i].hProcess) { CloseHandle(g_Jobs[i].hProcess); g_Jobs[i].hProcess = NULL; }
                 if (g_Jobs[i].hThread) { CloseHandle(g_Jobs[i].hThread); g_Jobs[i].hThread = NULL; }
-                memset(&g_Jobs[i], 0, sizeof(JobEntry));
-                if (g_JobCount > 0) g_JobCount--;
+                CmdcSignalMailboxDestroy(g_Jobs[i].signalMailbox);
+                g_Jobs[i].signalMailbox = NULL;
             }
         }
     }
@@ -20585,11 +24373,10 @@ int Builtin_Fg(wchar_t *args) {
     if (job->status == JOB_DONE) {
         wprintf(L"[%d] Done (%d)  %s\n", job->id, job->exitCode, job->command);
         job->notified = true;
-        if (job->hProcess) CloseHandle(job->hProcess);
-        if (job->hThread) CloseHandle(job->hThread);
         int ec = job->exitCode;
-        memset(job, 0, sizeof(JobEntry));
+        JobsDiscardLocked(job);
         if (g_JobCount > 0) g_JobCount--;
+        JobsRecomputeCurrent();
         JobsUnlock();
         g_LastExitCode = ec;
         return ec;
@@ -20597,11 +24384,23 @@ int Builtin_Fg(wchar_t *args) {
 
     /* Print job command to console just like bash fg */
     wprintf(L"%s\n", job->command);
+    CmdcTerminalForeground(job->pid);
 
     /* If stopped, resume its thread */
-    if (job->status == JOB_STOPPED && job->hThread) {
-        ResumeThread(job->hThread);
+    if (job->status == JOB_STOPPED) {
+        bool resumed = false;
+        if (job->hProcess) {
+            resumed = KillOpenPid(job->pid, CMDC_SIG_CONT) == 0;
+        } else if (job->hThread) {
+            resumed = ResumeThread(job->hThread) != (DWORD)-1;
+        }
+        if (!resumed) {
+            JobsUnlock();
+            wprintf(L"fg: %d: could not resume job\n", targetId);
+            return 1;
+        }
         job->status = JOB_RUNNING;
+        CmdcSignalMailboxClear(job->signalMailbox);
     }
 
     /* Bring to foreground and wait (release lock while blocking) */
@@ -20610,32 +24409,57 @@ int Builtin_Fg(wchar_t *args) {
     HANDLE hProc = job->hProcess;
     HANDLE hThr = job->hThread;
     HANDLE waitHandle = hProc ? hProc : hThr;
+    CmdcSignalMailbox *mailbox = job->signalMailbox;
+    bool keepStoppedJob = false;
     JobsUnlock();
 
-    while (!g_Interrupted && waitHandle) {
-        DWORD waitRes = WaitForSingleObject(waitHandle, 100);
-        if (waitRes == WAIT_OBJECT_0) {
+    for (;;) {
+        unsigned int deliveredSignal = 0;
+        CmdcSignalWaitResult waitResult = CmdcSignalMailboxWait(
+            mailbox, waitHandle, &g_Interrupted, INFINITE, &deliveredSignal);
+        if (waitResult == CMDC_SIGNAL_WAIT_COMPLETE) {
             if (hProc) GetExitCodeProcess(hProc, &exitCode);
             else if (hThr) GetExitCodeThread(hThr, &exitCode);
             break;
         }
+        if (waitResult == CMDC_SIGNAL_WAIT_INTERRUPTED) {
+            g_Interrupted = TRUE;
+            break;
+        }
+        if (waitResult == CMDC_SIGNAL_WAIT_SIGNAL) {
+            if (deliveredSignal == CMDC_SIG_STOP ||
+                deliveredSignal == CMDC_SIG_TSTP) {
+                exitCode = (DWORD)CmdcSignalExitStatus(deliveredSignal);
+                keepStoppedJob = true;
+                break;
+            }
+            if (deliveredSignal == CMDC_SIG_CONT) continue;
+            continue;
+        }
+        if (waitResult == CMDC_SIGNAL_WAIT_ERROR) {
+            exitCode = 1;
+            break;
+        }
     }
 
-    if (g_Interrupted && hProc) {
+    if (g_Interrupted && (hProc || hThr)) {
         /* Ctrl+C sends interrupt to process */
-        TerminateProcess(hProc, 1);
-        exitCode = 1;
+        if (hProc) TerminateProcess(hProc, 130);
+        else TerminateThread(hThr, 130);
+        exitCode = 130;
     }
 
     JobsLock();
     job = JobsFind(targetId);
     if (job) {
-        if (job->hProcess) CloseHandle(job->hProcess);
-        if (job->hThread) CloseHandle(job->hThread);
-        job->hProcess = NULL;
-        job->hThread = NULL;
-        memset(job, 0, sizeof(JobEntry));
-        if (g_JobCount > 0) g_JobCount--;
+        if (keepStoppedJob) {
+            job->status = JOB_STOPPED;
+            job->exitCode = 0;
+        } else {
+            JobsDiscardLocked(job);
+            if (g_JobCount > 0) g_JobCount--;
+            JobsRecomputeCurrent();
+        }
     }
     JobsUnlock();
 
@@ -20659,10 +24483,21 @@ int Builtin_Suspend(wchar_t *args) {
         wprintf(L"suspend: %d: no such active job\n", targetId);
         return 1;
     }
-    if (job->hThread) {
-        SuspendThread(job->hThread);
+    bool suspended = false;
+    if (job->hProcess) {
+        suspended = KillOpenPid(job->pid, CMDC_SIG_STOP) == 0;
+    } else if (job->hThread) {
+        suspended = SuspendThread(job->hThread) != (DWORD)-1;
+    }
+    if (!suspended) {
+        JobsUnlock();
+        wprintf(L"suspend: %d: could not stop job\n", targetId);
+        return 1;
     }
     job->status = JOB_STOPPED;
+    CmdcTerminalBackground(job->pid);
+    CmdcSignalMailboxPost(job->signalMailbox, CMDC_SIG_STOP,
+                          CMDC_SIGNAL_COALESCE);
     wprintf(L"[%d]+ Stopped  %s\n", job->id, job->command);
     JobsUnlock();
     return 0;
@@ -20689,10 +24524,24 @@ int Builtin_Bg(wchar_t *args) {
         wprintf(L"bg: job has already completed\n");
         return 1;
     }
+    CmdcTerminalBackground(job->pid);
 
-    if (job->status == JOB_STOPPED && job->hThread) {
-        ResumeThread(job->hThread);
+    if (job->status == JOB_STOPPED) {
+        bool resumed = false;
+        if (job->hProcess) {
+            resumed = KillOpenPid(job->pid, CMDC_SIG_CONT) == 0;
+        } else if (job->hThread) {
+            resumed = ResumeThread(job->hThread) != (DWORD)-1;
+        }
+        if (!resumed) {
+            JobsUnlock();
+            wprintf(L"bg: %d: could not resume job\n", targetId);
+            return 1;
+        }
         job->status = JOB_RUNNING;
+        CmdcSignalMailboxClear(job->signalMailbox);
+        CmdcSignalMailboxPost(job->signalMailbox, CMDC_SIG_CONT,
+                              CMDC_SIGNAL_COALESCE);
     }
 
     wprintf(L"[%d]+ %s &\n", job->id, job->command);
@@ -20703,17 +24552,20 @@ int Builtin_Bg(wchar_t *args) {
 int Builtin_Wait(wchar_t *args) {
     JobsUpdateStatus();
     if (!args || !*TrimWhitespace(args)) {
-        /* Wait for all active background jobs */
+        /* POSIX wait without operands waits for all current jobs and succeeds. */
         while (1) {
             HANDLE hWait = NULL;
             bool isProc = false;
             int waitId = 0;
+            CmdcSignalMailbox *mailbox = NULL;
             JobsLock();
             for (size_t i = 0; i < MAX_JOBS; i++) {
-                if (g_Jobs[i].id != 0 && g_Jobs[i].status == JOB_RUNNING) {
+                if (g_Jobs[i].id != 0 && g_Jobs[i].status == JOB_RUNNING &&
+                    (g_Jobs[i].hProcess || g_Jobs[i].hThread)) {
                     hWait = g_Jobs[i].hProcess ? g_Jobs[i].hProcess : g_Jobs[i].hThread;
                     isProc = (g_Jobs[i].hProcess != NULL);
                     waitId = g_Jobs[i].id;
+                    mailbox = g_Jobs[i].signalMailbox;
                     break;
                 }
             }
@@ -20721,7 +24573,18 @@ int Builtin_Wait(wchar_t *args) {
             if (!hWait) break;
 
             DWORD ec = 0;
-            WaitForSingleObject(hWait, INFINITE);
+            unsigned int deliveredSignal = 0;
+            CmdcSignalWaitResult waitResult = CmdcSignalMailboxWait(
+                mailbox, hWait, &g_Interrupted, INFINITE, &deliveredSignal);
+            if (waitResult == CMDC_SIGNAL_WAIT_INTERRUPTED) {
+                g_LastExitCode = 130;
+                return 130;
+            }
+            if (waitResult == CMDC_SIGNAL_WAIT_SIGNAL) continue;
+            if (waitResult != CMDC_SIGNAL_WAIT_COMPLETE) {
+                g_LastExitCode = 1;
+                return 1;
+            }
             if (isProc) GetExitCodeProcess(hWait, &ec);
             else GetExitCodeThread(hWait, &ec);
             JobsLock();
@@ -20729,12 +24592,22 @@ int Builtin_Wait(wchar_t *args) {
             if (j) {
                 j->status = JOB_DONE;
                 j->exitCode = (int)ec;
+                j->notified = true;
             }
             JobsUnlock();
-            g_LastExitCode = (int)ec;
         }
-        JobsNotifyDone();
-        return g_LastExitCode;
+        JobsLock();
+        for (size_t i = 0; i < MAX_JOBS; i++) {
+            if (g_Jobs[i].id == 0) continue;
+            if (g_Jobs[i].status == JOB_DONE) {
+                JobsDiscardLocked(&g_Jobs[i]);
+                if (g_JobCount > 0) g_JobCount--;
+            }
+        }
+        JobsRecomputeCurrent();
+        JobsUnlock();
+        g_LastExitCode = 0;
+        return 0;
     }
 
     wchar_t *cursor = args;
@@ -20749,20 +24622,52 @@ int Builtin_Wait(wchar_t *args) {
             targetPid = (DWORD)_wtoll(token);
         }
 
+        if (targetId > 0) {
+            for (int attempt = 0; attempt < 10; attempt++) {
+                JobsLock();
+                bool found = JobsFind(targetId) != NULL;
+                JobsUnlock();
+                if (found) break;
+                if (attempt < 9) Sleep(10);
+            }
+        }
+
         JobsLock();
         JobEntry *job = NULL;
         if (targetId > 0) job = JobsFind(targetId);
         else if (targetPid > 0) job = JobsFindByPid(targetPid);
 
         if (job) {
-            if (job->status == JOB_RUNNING) {
+            if (job->status != JOB_DONE) {
                 HANDLE hWait = job->hProcess ? job->hProcess : job->hThread;
                 bool isProc = (job->hProcess != NULL);
                 int jid = job->id;
+                CmdcSignalMailbox *mailbox = job->signalMailbox;
                 JobsUnlock();
                 if (hWait) {
                     DWORD ec = 0;
-                    WaitForSingleObject(hWait, INFINITE);
+                    unsigned int deliveredSignal = 0;
+                    CmdcSignalWaitResult waitResult = CMDC_SIGNAL_WAIT_SIGNAL;
+                    while (waitResult == CMDC_SIGNAL_WAIT_SIGNAL &&
+                           deliveredSignal != CMDC_SIG_STOP &&
+                           deliveredSignal != CMDC_SIG_TSTP) {
+                        deliveredSignal = 0;
+                        waitResult = CmdcSignalMailboxWait(
+                            mailbox, hWait, &g_Interrupted, INFINITE,
+                            &deliveredSignal);
+                    }
+                    if (waitResult == CMDC_SIGNAL_WAIT_INTERRUPTED) {
+                        lastRet = 130;
+                        continue;
+                    }
+                    if (waitResult == CMDC_SIGNAL_WAIT_SIGNAL) {
+                        lastRet = CmdcSignalExitStatus(deliveredSignal);
+                        continue;
+                    }
+                    if (waitResult != CMDC_SIGNAL_WAIT_COMPLETE) {
+                        lastRet = 1;
+                        continue;
+                    }
                     if (isProc) GetExitCodeProcess(hWait, &ec);
                     else GetExitCodeThread(hWait, &ec);
                     JobsLock();
@@ -20773,32 +24678,36 @@ int Builtin_Wait(wchar_t *args) {
                     }
                     JobsUnlock();
                     lastRet = (int)ec;
+                    JobsLock();
+                    JobEntry *done = JobsFind(jid);
+                    if (done) {
+                        JobsDiscardLocked(done);
+                        if (g_JobCount > 0) g_JobCount--;
+                        if (g_CurrentJobId == jid) JobsRecomputeCurrent();
+                    }
+                    JobsUnlock();
+                } else {
+                    lastRet = 127;
                 }
             } else {
                 lastRet = job->exitCode;
+                int jid = job->id;
+                JobsDiscardLocked(job);
+                if (g_JobCount > 0) g_JobCount--;
+                if (g_CurrentJobId == jid) JobsRecomputeCurrent();
                 JobsUnlock();
             }
         } else {
             JobsUnlock();
             if (targetPid > 0) {
-            HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
-            if (hProc) {
-                WaitForSingleObject(hProc, INFINITE);
-                DWORD ec = 0;
-                GetExitCodeProcess(hProc, &ec);
-                CloseHandle(hProc);
-                lastRet = (int)ec;
-            } else {
                 wprintf(L"wait: pid %lu is not a child of this shell\n", targetPid);
                 lastRet = 127;
-            }
             } else {
                 wprintf(L"wait: %s: no such job\n", token);
                 lastRet = 127;
             }
         }
     }
-    JobsNotifyDone();
     g_LastExitCode = lastRet;
     return lastRet;
 }
@@ -21061,8 +24970,18 @@ int Builtin_Msgbox(wchar_t *args) {
         msg = text2;
     }
 
+    typedef int (WINAPI *PFN_MessageBoxW)(HWND, LPCWSTR, LPCWSTR, UINT);
+    HMODULE hUser32 = LoadLibraryW(L"user32.dll");
+    PFN_MessageBoxW pMessageBoxW = hUser32 ? (PFN_MessageBoxW)(void *)GetProcAddress(hUser32, "MessageBoxW") : NULL;
+    if (!pMessageBoxW) {
+        if (hUser32) FreeLibrary(hUser32);
+        wprintf(L"[%s] %s\n", title, msg);
+        g_LastExitCode = IDOK;
+        return IDOK;
+    }
     HWND hWnd = GetConsoleWindow();
-    int btn = MessageBoxW(hWnd, msg, title, uType | MB_TASKMODAL);
+    int btn = pMessageBoxW(hWnd, msg, title, uType | MB_TASKMODAL);
+    FreeLibrary(hUser32);
     g_LastExitCode = btn;
     return btn;
 }
@@ -21457,24 +25376,40 @@ int Builtin_Sudo(wchar_t *args) {
 
     wchar_t params[MAX_CMD_LEN * 2] = {0};
     if (*cmd) {
-        swprintf_s(params, _countof(params), L"/c %s", cmd);
+        if (swprintf_s(params, _countof(params),
+                       L"/d --privileged /c %s", cmd) < 0) {
+            wprintf(L"sudo: command line too long.\n");
+            return 1;
+        }
+    } else {
+        wcscpy_s(params, _countof(params), L"/d --privileged");
+    }
+
+    typedef BOOL (WINAPI *PFN_ShellExecuteExW)(SHELLEXECUTEINFOW *);
+    HMODULE hShell32 = LoadLibraryW(L"shell32.dll");
+    PFN_ShellExecuteExW pShellExecEx = hShell32 ? (PFN_ShellExecuteExW)(void *)GetProcAddress(hShell32, "ShellExecuteExW") : NULL;
+    if (!pShellExecEx) {
+        if (hShell32) FreeLibrary(hShell32);
+        wprintf(L"sudo: shell32.dll is not available in this headless environment.\n");
+        return 1;
     }
 
     SHELLEXECUTEINFOW sei = {0};
     sei.cbSize = sizeof(sei);
     sei.lpVerb = L"runas";
     sei.lpFile = cmdcExe;
-    sei.lpParameters = *cmd ? params : NULL;
+    sei.lpParameters = params;
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.nShow = SW_SHOWNORMAL;
 
-    if (!ShellExecuteExW(&sei)) {
+    if (!pShellExecEx(&sei)) {
         DWORD err = GetLastError();
         if (err == ERROR_CANCELLED) {
             wprintf(L"sudo: elevation canceled by user.\n");
         } else {
             wprintf(L"sudo: failed to elevate (error %lu).\n", err);
         }
+        FreeLibrary(hShell32);
         return 1;
     }
 
@@ -21484,6 +25419,7 @@ int Builtin_Sudo(wchar_t *args) {
         GetExitCodeProcess(sei.hProcess, &exitCode);
         CloseHandle(sei.hProcess);
     }
+    FreeLibrary(hShell32);
     return (int)exitCode;
 }
 
@@ -21517,16 +25453,1456 @@ int Builtin_Open(wchar_t *args) {
         }
     }
 
-    HINSTANCE hInst = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+    typedef HINSTANCE (WINAPI *PFN_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+    HMODULE hShell32 = LoadLibraryW(L"shell32.dll");
+    PFN_ShellExecuteW pShellExec = hShell32 ? (PFN_ShellExecuteW)(void *)GetProcAddress(hShell32, "ShellExecuteW") : NULL;
+    if (!pShellExec) {
+        if (hShell32) FreeLibrary(hShell32);
+        wprintf(L"open: shell32.dll is not available in this headless environment.\n");
+        return 1;
+    }
+
+    HINSTANCE hInst = pShellExec(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
     if ((INT_PTR)hInst <= 32) {
         /* Fallback to explore if directory or folder */
-        hInst = ShellExecuteW(NULL, L"explore", target, NULL, NULL, SW_SHOWNORMAL);
+        hInst = pShellExec(NULL, L"explore", target, NULL, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)hInst <= 32) {
             wprintf(L"open: cannot open '%s' (code %Id)\n", target, (INT_PTR)hInst);
+            FreeLibrary(hShell32);
             return 1;
         }
     }
+    FreeLibrary(hShell32);
     return 0;
+}
+
+/* ========================================================================= */
+/* TASKLIST & TASKKILL - Windows CMD-Compatible Process Management           */
+/* ========================================================================= */
+
+typedef enum {
+    TF_STATUS = 0,
+    TF_IMAGENAME,
+    TF_PID,
+    TF_SESSION,
+    TF_SESSIONNAME,
+    TF_CPUTIME,
+    TF_MEMUSAGE,
+    TF_USERNAME,
+    TF_SERVICES,
+    TF_WINDOWTITLE,
+    TF_MODULES
+} TaskFilterField;
+
+typedef enum {
+    TO_EQ = 0,
+    TO_NE,
+    TO_GT,
+    TO_LT,
+    TO_GE,
+    TO_LE
+} TaskFilterOp;
+
+typedef struct TaskFilter {
+    TaskFilterField field;
+    TaskFilterOp op;
+    wchar_t valueStr[256];
+    unsigned long long valueNum;
+} TaskFilter;
+
+#define MAX_TASK_FILTERS 32
+#define TASK_NEED_MEM      0x01u
+#define TASK_NEED_TIME     0x02u
+#define TASK_NEED_USER     0x04u
+#define TASK_NEED_WINDOW   0x08u
+#define TASK_NEED_SERVICES 0x10u
+#define TASK_NEED_MODULES  0x20u
+
+typedef struct TaskFilterSet {
+    TaskFilter items[MAX_TASK_FILTERS];
+    size_t count;
+    unsigned int needFlags;
+} TaskFilterSet;
+
+typedef struct TaskProcEntry {
+    DWORD pid;
+    DWORD ppid;
+    DWORD sessionId;
+    wchar_t imageName[MAX_PATH];
+    wchar_t sessionName[64];
+    unsigned long long memUsageKB;
+    bool memValid;
+    unsigned long long cpuTimeSec;
+    bool cpuValid;
+    wchar_t status[32];
+    wchar_t userName[256];
+    wchar_t windowTitle[256];
+    bool hasWindow;
+    wchar_t *services;
+    wchar_t *modules;
+    bool treeVisited;
+} TaskProcEntry;
+
+typedef struct TaskSvcItem {
+    DWORD pid;
+    wchar_t name[256];
+} TaskSvcItem;
+
+typedef struct TaskWinItem {
+    DWORD pid;
+    HWND hwnd;
+    bool isHung;
+    wchar_t title[256];
+} TaskWinItem;
+
+typedef struct TaskWinEnumCtx {
+    TaskWinItem *items;
+    size_t count;
+    size_t capacity;
+    BOOL (WINAPI *pIsHungAppWindow)(HWND);
+} TaskWinEnumCtx;
+
+static void EnableDebugPrivilegeBestEffort(void) {
+    typedef BOOL (WINAPI *PFN_OpenProcessToken)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *PFN_LookupPrivilegeValueW)(LPCWSTR, LPCWSTR, PLUID);
+    typedef BOOL (WINAPI *PFN_AdjustTokenPrivileges)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
+
+    HMODULE hAdv = LoadLibraryW(L"advapi32.dll");
+    if (!hAdv) return;
+    PFN_OpenProcessToken pOpenTok = (PFN_OpenProcessToken)(void *)GetProcAddress(hAdv, "OpenProcessToken");
+    PFN_LookupPrivilegeValueW pLookupPriv = (PFN_LookupPrivilegeValueW)(void *)GetProcAddress(hAdv, "LookupPrivilegeValueW");
+    PFN_AdjustTokenPrivileges pAdjustPriv = (PFN_AdjustTokenPrivileges)(void *)GetProcAddress(hAdv, "AdjustTokenPrivileges");
+
+    if (pOpenTok && pLookupPriv && pAdjustPriv) {
+        HANDLE hToken = NULL;
+        if (pOpenTok(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+            LUID luid;
+            if (pLookupPriv(NULL, L"SeDebugPrivilege", &luid)) {
+                TOKEN_PRIVILEGES tp;
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Luid = luid;
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                pAdjustPriv(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
+            }
+            CloseHandle(hToken);
+        }
+    }
+    FreeLibrary(hAdv);
+}
+
+static bool IsLocalSystemName(const wchar_t *sys) {
+    if (!sys || !*sys) return true;
+    if (wcscmp(sys, L".") == 0 || _wcsicmp(sys, L"localhost") == 0 ||
+        wcscmp(sys, L"127.0.0.1") == 0) {
+        return true;
+    }
+    wchar_t compName[256] = {0};
+    DWORD sz = _countof(compName);
+    if (GetComputerNameW(compName, &sz) && _wcsicmp(sys, compName) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool ParseCpuTimeString(const wchar_t *str, unsigned long long *outSec) {
+    if (!str || !*str) return false;
+    unsigned long long parts[3] = {0, 0, 0};
+    size_t count = 0;
+    const wchar_t *p = str;
+    while (*p && count < 3) {
+        if (!iswdigit(*p)) return false;
+        unsigned long long val = 0;
+        while (iswdigit(*p)) {
+            val = val * 10 + (unsigned long long)(*p - L'0');
+            p++;
+        }
+        parts[count++] = val;
+        if (*p == L':') {
+            p++;
+            if (!*p) return false;
+        } else if (*p != L'\0') {
+            return false;
+        }
+    }
+    if (*p != L'\0') return false;
+    if (count == 3) {
+        if (parts[1] >= 60 || parts[2] >= 60) return false;
+        *outSec = parts[0] * 3600ULL + parts[1] * 60ULL + parts[2];
+        return true;
+    }
+    if (count == 2) {
+        if (parts[1] >= 60) return false;
+        *outSec = parts[0] * 60ULL + parts[1];
+        return true;
+    }
+    if (count == 1) {
+        *outSec = parts[0];
+        return true;
+    }
+    return false;
+}
+
+static bool ParseTaskFilter(const wchar_t *expr, TaskFilterSet *set, wchar_t *errBuf, size_t errSize) {
+    if (set->count >= MAX_TASK_FILTERS) {
+        swprintf_s(errBuf, errSize, L"ERROR: Too many /FI filters specified (maximum %d).", MAX_TASK_FILTERS);
+        return false;
+    }
+    wchar_t buf[512];
+    wcsncpy_s(buf, _countof(buf), expr, _TRUNCATE);
+    wchar_t *p = TrimWhitespace(buf);
+    if (!*p) {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    /* Extract field name */
+    wchar_t fieldTok[64] = {0};
+    size_t fi = 0;
+    while (*p && !iswspace(*p) && fi + 1 < _countof(fieldTok)) {
+        fieldTok[fi++] = *p++;
+    }
+    fieldTok[fi] = L'\0';
+    while (*p && iswspace(*p)) p++;
+
+    /* Extract operator */
+    wchar_t opTok[16] = {0};
+    size_t oi = 0;
+    while (*p && !iswspace(*p) && oi + 1 < _countof(opTok)) {
+        opTok[oi++] = *p++;
+    }
+    opTok[oi] = L'\0';
+    while (*p && iswspace(*p)) p++;
+
+    wchar_t *valTok = TrimWhitespace(p);
+    if (!fieldTok[0] || !opTok[0] || !valTok[0]) {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    TaskFilter f;
+    memset(&f, 0, sizeof(f));
+
+    if (_wcsicmp(opTok, L"eq") == 0) f.op = TO_EQ;
+    else if (_wcsicmp(opTok, L"ne") == 0) f.op = TO_NE;
+    else if (_wcsicmp(opTok, L"gt") == 0) f.op = TO_GT;
+    else if (_wcsicmp(opTok, L"lt") == 0) f.op = TO_LT;
+    else if (_wcsicmp(opTok, L"ge") == 0) f.op = TO_GE;
+    else if (_wcsicmp(opTok, L"le") == 0) f.op = TO_LE;
+    else {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    bool stringOnly = false;
+    if (_wcsicmp(fieldTok, L"STATUS") == 0) {
+        f.field = TF_STATUS;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_WINDOW;
+    } else if (_wcsicmp(fieldTok, L"IMAGENAME") == 0) {
+        f.field = TF_IMAGENAME;
+        stringOnly = true;
+    } else if (_wcsicmp(fieldTok, L"PID") == 0) {
+        f.field = TF_PID;
+        if (!ParseUnsignedCount(valTok, &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid filter value '%s' for PID.", valTok);
+            return false;
+        }
+    } else if (_wcsicmp(fieldTok, L"SESSION") == 0) {
+        f.field = TF_SESSION;
+        if (!ParseUnsignedCount(valTok, &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid filter value '%s' for SESSION.", valTok);
+            return false;
+        }
+    } else if (_wcsicmp(fieldTok, L"SESSIONNAME") == 0) {
+        f.field = TF_SESSIONNAME;
+        stringOnly = true;
+    } else if (_wcsicmp(fieldTok, L"CPUTIME") == 0) {
+        f.field = TF_CPUTIME;
+        if (!ParseCpuTimeString(valTok, &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid CPUTIME filter value '%s' (expected hh:mm:ss).", valTok);
+            return false;
+        }
+        set->needFlags |= TASK_NEED_TIME;
+    } else if (_wcsicmp(fieldTok, L"MEMUSAGE") == 0) {
+        f.field = TF_MEMUSAGE;
+        wchar_t memBuf[64];
+        wcsncpy_s(memBuf, _countof(memBuf), valTok, _TRUNCATE);
+        size_t ml = wcslen(memBuf);
+        if (ml > 1 && (memBuf[ml - 1] == L'K' || memBuf[ml - 1] == L'k')) {
+            memBuf[ml - 1] = L'\0';
+            TrimWhitespace(memBuf);
+        }
+        if (!ParseUnsignedCount(TrimWhitespace(memBuf), &f.valueNum)) {
+            swprintf_s(errBuf, errSize, L"ERROR: Invalid MEMUSAGE filter value '%s'.", valTok);
+            return false;
+        }
+        set->needFlags |= TASK_NEED_MEM;
+    } else if (_wcsicmp(fieldTok, L"USERNAME") == 0) {
+        f.field = TF_USERNAME;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_USER;
+    } else if (_wcsicmp(fieldTok, L"SERVICES") == 0) {
+        f.field = TF_SERVICES;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_SERVICES;
+    } else if (_wcsicmp(fieldTok, L"WINDOWTITLE") == 0) {
+        f.field = TF_WINDOWTITLE;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_WINDOW;
+    } else if (_wcsicmp(fieldTok, L"MODULES") == 0) {
+        f.field = TF_MODULES;
+        stringOnly = true;
+        set->needFlags |= TASK_NEED_MODULES;
+    } else {
+        swprintf_s(errBuf, errSize, L"ERROR: The search filter cannot be recognized.");
+        return false;
+    }
+
+    if (stringOnly && f.op != TO_EQ && f.op != TO_NE) {
+        swprintf_s(errBuf, errSize, L"ERROR: Invalid operator '%s' for filter '%s'.", opTok, fieldTok);
+        return false;
+    }
+
+    wcsncpy_s(f.valueStr, _countof(f.valueStr), valTok, _TRUNCATE);
+    set->items[set->count++] = f;
+    return true;
+}
+
+static bool CompareNumericFilter(unsigned long long actual, TaskFilterOp op, unsigned long long target) {
+    switch (op) {
+        case TO_EQ: return actual == target;
+        case TO_NE: return actual != target;
+        case TO_GT: return actual > target;
+        case TO_LT: return actual < target;
+        case TO_GE: return actual >= target;
+        case TO_LE: return actual <= target;
+    }
+    return false;
+}
+
+static bool MatchCommaListWildcard(const wchar_t *commaList, const wchar_t *pattern) {
+    if (!commaList || !*commaList) {
+        return MatchWildcard(pattern, L"N/A");
+    }
+    const wchar_t *p = commaList;
+    while (*p) {
+        while (*p == L',' || *p == L' ') p++;
+        if (!*p) break;
+        const wchar_t *start = p;
+        while (*p && *p != L',') p++;
+        size_t len = (size_t)(p - start);
+        while (len > 0 && start[len - 1] == L' ') len--;
+        wchar_t item[256];
+        if (len >= _countof(item)) len = _countof(item) - 1;
+        wcsncpy_s(item, _countof(item), start, len);
+        item[len] = L'\0';
+        if (MatchWildcard(pattern, item)) return true;
+    }
+    return false;
+}
+
+static bool TaskMatchesFilters(const TaskProcEntry *proc, const TaskFilterSet *set) {
+    for (size_t i = 0; i < set->count; i++) {
+        const TaskFilter *f = &set->items[i];
+        bool match = false;
+        switch (f->field) {
+            case TF_STATUS:
+                match = MatchWildcard(f->valueStr, proc->status);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_IMAGENAME:
+                match = MatchWildcard(f->valueStr, proc->imageName);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_PID:
+                match = CompareNumericFilter(proc->pid, f->op, f->valueNum);
+                break;
+            case TF_SESSION:
+                match = CompareNumericFilter(proc->sessionId, f->op, f->valueNum);
+                break;
+            case TF_SESSIONNAME:
+                match = MatchWildcard(f->valueStr, proc->sessionName);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_CPUTIME:
+                if (!proc->cpuValid) { match = false; break; }
+                match = CompareNumericFilter(proc->cpuTimeSec, f->op, f->valueNum);
+                break;
+            case TF_MEMUSAGE:
+                if (!proc->memValid) { match = false; break; }
+                match = CompareNumericFilter(proc->memUsageKB, f->op, f->valueNum);
+                break;
+            case TF_USERNAME:
+                match = MatchWildcard(f->valueStr, proc->userName);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_SERVICES:
+                match = MatchCommaListWildcard(proc->services, f->valueStr);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_WINDOWTITLE:
+                match = MatchWildcard(f->valueStr, proc->windowTitle);
+                if (f->op == TO_NE) match = !match;
+                break;
+            case TF_MODULES:
+                match = MatchCommaListWildcard(proc->modules, f->valueStr);
+                if (f->op == TO_NE) match = !match;
+                break;
+        }
+        if (!match) return false;
+    }
+    return true;
+}
+
+static BOOL CALLBACK TaskEnumWindowsProc(HWND hwnd, LPARAM lParam) {
+    TaskWinEnumCtx *ctx = (TaskWinEnumCtx *)lParam;
+    typedef BOOL (WINAPI *PFN_IsWindowVisible)(HWND);
+    typedef DWORD (WINAPI *PFN_GetWindowThreadProcessId)(HWND, LPDWORD);
+    typedef int (WINAPI *PFN_GetWindowTextW)(HWND, LPWSTR, int);
+    typedef HWND (WINAPI *PFN_GetWindow)(HWND, UINT);
+
+    HMODULE hU32 = GetModuleHandleW(L"user32.dll");
+    if (!hU32) return FALSE;
+    PFN_GetWindowThreadProcessId pGetPid = (PFN_GetWindowThreadProcessId)(void *)GetProcAddress(hU32, "GetWindowThreadProcessId");
+    PFN_IsWindowVisible pIsVis = (PFN_IsWindowVisible)(void *)GetProcAddress(hU32, "IsWindowVisible");
+    PFN_GetWindowTextW pGetText = (PFN_GetWindowTextW)(void *)GetProcAddress(hU32, "GetWindowTextW");
+    PFN_GetWindow pGetWin = (PFN_GetWindow)(void *)GetProcAddress(hU32, "GetWindow");
+    if (!pGetPid || !pIsVis || !pGetText || !pGetWin) return FALSE;
+
+    if (!pIsVis(hwnd)) return TRUE;
+    if (pGetWin(hwnd, 4 /* GW_OWNER */) != NULL) return TRUE;
+
+    DWORD pid = 0;
+    pGetPid(hwnd, &pid);
+    if (pid == 0) return TRUE;
+
+    if (ctx->count >= ctx->capacity) {
+        size_t newCap = ctx->capacity == 0 ? 128 : ctx->capacity * 2;
+        TaskWinItem *newItems = (TaskWinItem *)realloc(ctx->items, newCap * sizeof(TaskWinItem));
+        if (!newItems) return TRUE;
+        ctx->items = newItems;
+        ctx->capacity = newCap;
+    }
+
+    TaskWinItem *item = &ctx->items[ctx->count++];
+    item->pid = pid;
+    item->hwnd = hwnd;
+    item->isHung = (ctx->pIsHungAppWindow && ctx->pIsHungAppWindow(hwnd)) ? true : false;
+    item->title[0] = L'\0';
+    pGetText(hwnd, item->title, _countof(item->title));
+    return TRUE;
+}
+
+static void CollectTaskServices(TaskSvcItem **outItems, size_t *outCount) {
+    *outItems = NULL;
+    *outCount = 0;
+
+    HMODULE hAdv = LoadLibraryW(L"advapi32.dll");
+    if (!hAdv) return;
+    PFN_OpenSCManagerW pOpenSC = (PFN_OpenSCManagerW)(void *)GetProcAddress(hAdv, "OpenSCManagerW");
+    PFN_EnumServicesStatusExW pEnumSC = (PFN_EnumServicesStatusExW)(void *)GetProcAddress(hAdv, "EnumServicesStatusExW");
+    PFN_CloseServiceHandle pCloseSC = (PFN_CloseServiceHandle)(void *)GetProcAddress(hAdv, "CloseServiceHandle");
+    if (!pOpenSC || !pEnumSC || !pCloseSC) {
+        FreeLibrary(hAdv);
+        return;
+    }
+
+    LPVOID hScm = pOpenSC(NULL, NULL, 0x0004 /* SC_MANAGER_ENUMERATE_SERVICE */);
+    if (!hScm) {
+        FreeLibrary(hAdv);
+        return;
+    }
+
+    DWORD bytesNeeded = 0, servicesReturned = 0, resumeHandle = 0;
+    pEnumSC(hScm, 0, 0x30 /* SERVICE_WIN32 */, 0x01 /* SERVICE_ACTIVE */,
+            NULL, 0, &bytesNeeded, &servicesReturned, &resumeHandle, NULL);
+    if (bytesNeeded > 0) {
+        uint8_t *buf = NULL;
+        DWORD bufSize = 0;
+        BOOL ok = FALSE;
+        for (int retry = 0; retry < 4; retry++) {
+            bufSize = bytesNeeded + 4096;
+            free(buf);
+            buf = (uint8_t *)malloc(bufSize);
+            if (!buf) break;
+            resumeHandle = 0;
+            servicesReturned = 0;
+            ok = pEnumSC(hScm, 0, 0x30, 0x01, buf, bufSize, &bytesNeeded, &servicesReturned, &resumeHandle, NULL);
+            if (ok || GetLastError() != ERROR_MORE_DATA) break;
+        }
+        if (ok && buf && servicesReturned > 0) {
+            TaskSvcItem *arr = (TaskSvcItem *)calloc(servicesReturned, sizeof(TaskSvcItem));
+            if (arr) {
+                MinEnumServiceStatusProcessW *entries = (MinEnumServiceStatusProcessW *)buf;
+                size_t cnt = 0;
+                for (DWORD i = 0; i < servicesReturned; i++) {
+                    if (entries[i].ServiceStatusProcess.dwProcessId != 0 && entries[i].lpServiceName) {
+                        arr[cnt].pid = entries[i].ServiceStatusProcess.dwProcessId;
+                        wcsncpy_s(arr[cnt].name, _countof(arr[cnt].name), entries[i].lpServiceName, _TRUNCATE);
+                        cnt++;
+                    }
+                }
+                *outItems = arr;
+                *outCount = cnt;
+            }
+        }
+        free(buf);
+    }
+
+    pCloseSC(hScm);
+    FreeLibrary(hAdv);
+}
+
+static void QueryProcessModulesList(DWORD pid, const wchar_t *modPattern, wchar_t **outStr) {
+    *outStr = NULL;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    MODULEENTRY32W me;
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        CmdcStringBuilder sb;
+        CmdcSbInit(&sb, 256);
+        bool first = true;
+        do {
+            if (modPattern && *modPattern && !MatchWildcard(modPattern, me.szModule)) {
+                continue;
+            }
+            if (!first) CmdcSbAppend(&sb, L", ");
+            CmdcSbAppend(&sb, me.szModule);
+            first = false;
+        } while (Module32NextW(snap, &me));
+        if (!first && sb.data && sb.data[0]) {
+            *outStr = _wcsdup(sb.data);
+        }
+        CmdcSbFree(&sb);
+    }
+    CloseHandle(snap);
+}
+
+static void FreeTaskProcList(TaskProcEntry *procs, size_t count) {
+    if (!procs) return;
+    for (size_t i = 0; i < count; i++) {
+        free(procs[i].services);
+        free(procs[i].modules);
+    }
+    free(procs);
+}
+
+static bool CollectTaskProcesses(unsigned int needFlags, const wchar_t *modulePattern,
+                                 TaskProcEntry **outProcs, size_t *outCount,
+                                 TaskWinItem **outWindows, size_t *outWinCount) {
+    *outProcs = NULL;
+    *outCount = 0;
+    if (outWindows) *outWindows = NULL;
+    if (outWinCount) *outWinCount = 0;
+
+    EnableDebugPrivilegeBestEffort();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    size_t cap = 256;
+    size_t count = 0;
+    TaskProcEntry *procs = (TaskProcEntry *)calloc(cap, sizeof(TaskProcEntry));
+    if (!procs) {
+        CloseHandle(snap);
+        return false;
+    }
+
+    /* Optional dynamic APIs */
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    HMODULE hPsapi = NULL;
+    PFN_GetProcessMemoryInfo pGetMemInfo = hK32 ? (PFN_GetProcessMemoryInfo)(void *)GetProcAddress(hK32, "K32GetProcessMemoryInfo") : NULL;
+    if (!pGetMemInfo) {
+        hPsapi = LoadLibraryW(L"psapi.dll");
+        if (hPsapi) pGetMemInfo = (PFN_GetProcessMemoryInfo)(void *)GetProcAddress(hPsapi, "GetProcessMemoryInfo");
+    }
+    typedef BOOL (WINAPI *PFN_ProcessIdToSessionId)(DWORD, DWORD *);
+    PFN_ProcessIdToSessionId pPidToSess = hK32 ? (PFN_ProcessIdToSessionId)(void *)GetProcAddress(hK32, "ProcessIdToSessionId") : NULL;
+
+    typedef BOOL (WINAPI *PFN_WTSQuerySessionInformationW)(HANDLE, DWORD, int, LPWSTR *, DWORD *);
+    typedef void (WINAPI *PFN_WTSFreeMemory)(PVOID);
+    HMODULE hWts = LoadLibraryW(L"wtsapi32.dll");
+    PFN_WTSQuerySessionInformationW pWtsQuery = hWts ? (PFN_WTSQuerySessionInformationW)(void *)GetProcAddress(hWts, "WTSQuerySessionInformationW") : NULL;
+    PFN_WTSFreeMemory pWtsFree = hWts ? (PFN_WTSFreeMemory)(void *)GetProcAddress(hWts, "WTSFreeMemory") : NULL;
+
+    HMODULE hAdv = NULL;
+    typedef BOOL (WINAPI *PFN_OpenProcessToken)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *PFN_GetTokenInformation)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    typedef BOOL (WINAPI *PFN_LookupAccountSidW)(LPCWSTR, PSID, LPWSTR, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE);
+    PFN_OpenProcessToken pOpenTok = NULL;
+    PFN_GetTokenInformation pGetTokInfo = NULL;
+    PFN_LookupAccountSidW pLookupSid = NULL;
+    if (needFlags & TASK_NEED_USER) {
+        hAdv = LoadLibraryW(L"advapi32.dll");
+        if (hAdv) {
+            pOpenTok = (PFN_OpenProcessToken)(void *)GetProcAddress(hAdv, "OpenProcessToken");
+            pGetTokInfo = (PFN_GetTokenInformation)(void *)GetProcAddress(hAdv, "GetTokenInformation");
+            pLookupSid = (PFN_LookupAccountSidW)(void *)GetProcAddress(hAdv, "LookupAccountSidW");
+        }
+    }
+
+    TaskSvcItem *svcItems = NULL;
+    size_t svcCount = 0;
+    if (needFlags & TASK_NEED_SERVICES) {
+        CollectTaskServices(&svcItems, &svcCount);
+    }
+
+    TaskWinEnumCtx winCtx = {0};
+    HMODULE hU32 = NULL;
+    if (needFlags & TASK_NEED_WINDOW) {
+        hU32 = LoadLibraryW(L"user32.dll");
+        if (hU32) {
+            typedef BOOL (WINAPI *PFN_EnumWindows)(WNDENUMPROC, LPARAM);
+            typedef BOOL (WINAPI *PFN_IsHungAppWindow)(HWND);
+            PFN_EnumWindows pEnumWin = (PFN_EnumWindows)(void *)GetProcAddress(hU32, "EnumWindows");
+            winCtx.pIsHungAppWindow = (PFN_IsHungAppWindow)(void *)GetProcAddress(hU32, "IsHungAppWindow");
+            if (pEnumWin) {
+                pEnumWin(TaskEnumWindowsProc, (LPARAM)&winCtx);
+            }
+        }
+    }
+
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (count >= cap) {
+                size_t newCap = cap * 2;
+                TaskProcEntry *newArr = (TaskProcEntry *)realloc(procs, newCap * sizeof(TaskProcEntry));
+                if (!newArr) break;
+                memset(newArr + cap, 0, (newCap - cap) * sizeof(TaskProcEntry));
+                procs = newArr;
+                cap = newCap;
+            }
+            TaskProcEntry *e = &procs[count++];
+            memset(e, 0, sizeof(*e));
+            e->pid = pe.th32ProcessID;
+            e->ppid = pe.th32ParentProcessID;
+
+            if (pe.th32ProcessID == 0) {
+                wcscpy_s(e->imageName, _countof(e->imageName), L"System Idle Process");
+            } else {
+                wcsncpy_s(e->imageName, _countof(e->imageName), pe.szExeFile, _TRUNCATE);
+            }
+
+            DWORD sessId = 0;
+            if (pPidToSess && pPidToSess(e->pid, &sessId)) {
+                e->sessionId = sessId;
+            } else {
+                e->sessionId = 0;
+            }
+
+            bool gotSessName = false;
+            if (pWtsQuery && pWtsFree) {
+                LPWSTR wtsName = NULL;
+                DWORD wtsBytes = 0;
+                if (pWtsQuery(NULL, e->sessionId, 6 /* WTSWinStationName */, &wtsName, &wtsBytes) && wtsName) {
+                    if (wtsName[0]) {
+                        wcsncpy_s(e->sessionName, _countof(e->sessionName), wtsName, _TRUNCATE);
+                        gotSessName = true;
+                    }
+                    pWtsFree(wtsName);
+                }
+            }
+            if (!gotSessName) {
+                wcscpy_s(e->sessionName, _countof(e->sessionName), e->sessionId == 0 ? L"Services" : L"Console");
+            }
+
+            wcscpy_s(e->status, _countof(e->status), L"Running");
+            wcscpy_s(e->userName, _countof(e->userName), L"N/A");
+            wcscpy_s(e->windowTitle, _countof(e->windowTitle), L"N/A");
+
+            if (needFlags & (TASK_NEED_MEM | TASK_NEED_TIME | TASK_NEED_USER)) {
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, e->pid);
+                if (!hProc) {
+                    hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e->pid);
+                }
+                if (hProc) {
+                    if ((needFlags & TASK_NEED_MEM) && pGetMemInfo) {
+                        PROCESS_MEMORY_COUNTERS_LOCAL pmc;
+                        memset(&pmc, 0, sizeof(pmc));
+                        pmc.cb = sizeof(pmc);
+                        if (pGetMemInfo(hProc, &pmc, sizeof(pmc))) {
+                            e->memUsageKB = (unsigned long long)(pmc.WorkingSetSize / 1024);
+                            e->memValid = true;
+                        }
+                    }
+                    if (needFlags & TASK_NEED_TIME) {
+                        FILETIME ftCreate, ftExit, ftKernel, ftUser;
+                        if (GetProcessTimes(hProc, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+                            ULARGE_INTEGER k, u;
+                            k.LowPart = ftKernel.dwLowDateTime;
+                            k.HighPart = ftKernel.dwHighDateTime;
+                            u.LowPart = ftUser.dwLowDateTime;
+                            u.HighPart = ftUser.dwHighDateTime;
+                            e->cpuTimeSec = (k.QuadPart + u.QuadPart) / 10000000ULL;
+                            e->cpuValid = true;
+                        }
+                    }
+                    if ((needFlags & TASK_NEED_USER) && pOpenTok && pGetTokInfo && pLookupSid) {
+                        HANDLE hTok = NULL;
+                        if (pOpenTok(hProc, TOKEN_QUERY, &hTok)) {
+                            BYTE tokBuf[512];
+                            DWORD tokLen = 0;
+                            if (pGetTokInfo(hTok, TokenUser, tokBuf, sizeof(tokBuf), &tokLen)) {
+                                TOKEN_USER *tu = (TOKEN_USER *)tokBuf;
+                                wchar_t acct[128] = {0}, dom[128] = {0};
+                                DWORD acctLen = _countof(acct), domLen = _countof(dom);
+                                SID_NAME_USE snu;
+                                if (pLookupSid(NULL, tu->User.Sid, acct, &acctLen, dom, &domLen, &snu)) {
+                                    if (dom[0]) {
+                                        swprintf_s(e->userName, _countof(e->userName), L"%s\\%s", dom, acct);
+                                    } else {
+                                        wcsncpy_s(e->userName, _countof(e->userName), acct, _TRUNCATE);
+                                    }
+                                }
+                            }
+                            CloseHandle(hTok);
+                        }
+                    }
+                    CloseHandle(hProc);
+                }
+            }
+
+            if (needFlags & TASK_NEED_WINDOW) {
+                bool anyHung = false;
+                bool pickedTitle = false;
+                for (size_t wi = 0; wi < winCtx.count; wi++) {
+                    if (winCtx.items[wi].pid == e->pid) {
+                        e->hasWindow = true;
+                        if (winCtx.items[wi].isHung) anyHung = true;
+                        if (!pickedTitle && winCtx.items[wi].title[0]) {
+                            wcsncpy_s(e->windowTitle, _countof(e->windowTitle), winCtx.items[wi].title, _TRUNCATE);
+                            pickedTitle = true;
+                        }
+                    }
+                }
+                if (anyHung) {
+                    wcscpy_s(e->status, _countof(e->status), L"Not Responding");
+                }
+            }
+
+            if ((needFlags & TASK_NEED_SERVICES) && svcItems) {
+                CmdcStringBuilder sb;
+                CmdcSbInit(&sb, 128);
+                bool first = true;
+                for (size_t si = 0; si < svcCount; si++) {
+                    if (svcItems[si].pid == e->pid) {
+                        if (!first) CmdcSbAppend(&sb, L", ");
+                        CmdcSbAppend(&sb, svcItems[si].name);
+                        first = false;
+                    }
+                }
+                if (!first && sb.data && sb.data[0]) {
+                    e->services = _wcsdup(sb.data);
+                }
+                CmdcSbFree(&sb);
+            }
+
+            if (needFlags & TASK_NEED_MODULES) {
+                QueryProcessModulesList(e->pid, modulePattern, &e->modules);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+
+    CloseHandle(snap);
+    free(svcItems);
+    if (hPsapi) FreeLibrary(hPsapi);
+    if (hWts) FreeLibrary(hWts);
+    if (hAdv) FreeLibrary(hAdv);
+    if (hU32) FreeLibrary(hU32);
+
+    if (outWindows && outWinCount) {
+        *outWindows = winCtx.items;
+        *outWinCount = winCtx.count;
+    } else {
+        free(winCtx.items);
+    }
+
+    *outProcs = procs;
+    *outCount = count;
+    return true;
+}
+
+static void TaskFormatNumberWithCommas(unsigned long long val, wchar_t *out, size_t outSize) {
+    wchar_t raw[64];
+    swprintf_s(raw, _countof(raw), L"%llu", val);
+    size_t len = wcslen(raw);
+    size_t commas = (len > 0) ? (len - 1) / 3 : 0;
+    size_t total = len + commas;
+    if (total >= outSize) {
+        wcsncpy_s(out, outSize, raw, _TRUNCATE);
+        return;
+    }
+    out[total] = L'\0';
+    size_t dst = total;
+    size_t digits = 0;
+    for (size_t i = len; i > 0; i--) {
+        if (digits > 0 && (digits % 3) == 0) {
+            out[--dst] = L',';
+        }
+        out[--dst] = raw[i - 1];
+        digits++;
+    }
+}
+
+static void FormatMemUsageK(unsigned long long kb, bool valid, wchar_t *out, size_t outSize) {
+    if (!valid) {
+        wcsncpy_s(out, outSize, L"N/A", _TRUNCATE);
+        return;
+    }
+    wchar_t num[64];
+    TaskFormatNumberWithCommas(kb, num, _countof(num));
+    swprintf_s(out, outSize, L"%s K", num);
+}
+
+static void FormatCpuTime(unsigned long long sec, bool valid, wchar_t *out, size_t outSize) {
+    if (!valid) {
+        wcsncpy_s(out, outSize, L"0:00:00", _TRUNCATE);
+        return;
+    }
+    unsigned long long h = sec / 3600ULL;
+    unsigned long long m = (sec % 3600ULL) / 60ULL;
+    unsigned long long s = sec % 60ULL;
+    swprintf_s(out, outSize, L"%llu:%02llu:%02llu", h, m, s);
+}
+
+static void PrintCsvField(const wchar_t *val, bool trailingComma) {
+    wprintf(L"\"");
+    if (val) {
+        for (const wchar_t *p = val; *p; p++) {
+            if (*p == L'"') wprintf(L"\"\"");
+            else putwchar(*p);
+        }
+    }
+    wprintf(L"\"%s", trailingComma ? L"," : L"\n");
+}
+
+static void PrintWrappedTableList(const wchar_t *imageName, DWORD pid, const wchar_t *listStr) {
+    const wchar_t *text = (listStr && *listStr) ? listStr : L"N/A";
+    size_t len = wcslen(text);
+    const size_t maxCol = 44;
+    if (len <= maxCol) {
+        wprintf(L"%-25.25s %8lu %-44s\n", imageName, pid, text);
+        return;
+    }
+    size_t pos = 0;
+    bool first = true;
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > maxCol) {
+            size_t split = maxCol;
+            while (split > 0 && text[pos + split] != L',') split--;
+            if (split > 0) chunk = split + 1;
+            else chunk = maxCol;
+        }
+        wchar_t line[64];
+        if (chunk >= _countof(line)) chunk = _countof(line) - 1;
+        wcsncpy_s(line, _countof(line), text + pos, chunk);
+        line[chunk] = L'\0';
+        wchar_t *trimmed = TrimWhitespace(line);
+        if (first) {
+            wprintf(L"%-25.25s %8lu %s\n", imageName, pid, trimmed);
+            first = false;
+        } else {
+            wprintf(L"%-25s %8s %s\n", L"", L"", trimmed);
+        }
+        pos += chunk;
+        while (pos < len && (text[pos] == L' ' || text[pos] == L',')) pos++;
+    }
+}
+
+static void PrintTasklistHelp(void) {
+    wprintf(
+        L"\nTASKLIST [/S system [/U username [/P [password]]]]\n"
+        L"         [/M [module] | /SVC | /V] [/FI filter] [/FO format] [/NH]\n\n"
+        L"Description:\n"
+        L"    This tool displays a list of currently running processes on\n"
+        L"    either a local or remote machine.\n\n"
+        L"Parameter List:\n"
+        L"   /S     system           Specifies the remote system to connect to.\n"
+        L"   /U     [domain\\]user    Specifies the user context under which\n"
+        L"                           the command should execute.\n"
+        L"   /P     [password]       Specifies the password for the given\n"
+        L"                           user context.\n"
+        L"   /M     [module]         Lists all tasks currently using the given\n"
+        L"                           exe/dll name. If the module name is not\n"
+        L"                           specified all loaded modules are displayed.\n"
+        L"   /SVC                    Displays services hosted in each process.\n"
+        L"   /V                      Displays verbose task information.\n"
+        L"   /FI    filter           Displays a set of tasks that match a\n"
+        L"                           given criteria specified by the filter.\n"
+        L"   /FO    format           Specifies the output format.\n"
+        L"                           Valid values: \"TABLE\", \"LIST\", \"CSV\".\n"
+        L"   /NH                     Specifies that the \"Column Header\" should\n"
+        L"                           not be displayed in the output.\n"
+        L"                           Valid only for \"TABLE\" and \"CSV\" formats.\n"
+        L"   /?                      Displays this help message.\n\n"
+        L"Filters:\n"
+        L"    Filter Name     Valid Operators           Valid Value(s)\n"
+        L"    -----------     ---------------           --------------------------\n"
+        L"    STATUS          eq, ne                    RUNNING | SUSPENDED |\n"
+        L"                                              NOT RESPONDING | UNKNOWN\n"
+        L"    IMAGENAME       eq, ne                    Image name\n"
+        L"    PID             eq, ne, gt, lt, ge, le    PID value\n"
+        L"    SESSION         eq, ne, gt, lt, ge, le    Session number\n"
+        L"    SESSIONNAME     eq, ne                    Session name\n"
+        L"    CPUTIME         eq, ne, gt, lt, ge, le    CPU time (hh:mm:ss)\n"
+        L"    MEMUSAGE        eq, ne, gt, lt, ge, le    Memory usage in KB\n"
+        L"    USERNAME        eq, ne                    [domain\\]user\n"
+        L"    SERVICES        eq, ne                    Service name\n"
+        L"    WINDOWTITLE     eq, ne                    Window title\n"
+        L"    MODULES         eq, ne                    DLL name\n\n"
+        L"Examples:\n"
+        L"    TASKLIST\n"
+        L"    TASKLIST /M\n"
+        L"    TASKLIST /V /FO CSV\n"
+        L"    TASKLIST /SVC /FO LIST\n"
+        L"    TASKLIST /M ntdll*\n"
+        L"    TASKLIST /FI \"USERNAME ne NT AUTHORITY\\SYSTEM\" /FI \"STATUS eq running\"\n");
+}
+
+int Builtin_Tasklist(wchar_t *args) {
+    typedef enum { TL_FMT_TABLE = 0, TL_FMT_LIST, TL_FMT_CSV } TasklistFmt;
+    typedef enum { TL_MODE_DEFAULT = 0, TL_MODE_MOD, TL_MODE_SVC, TL_MODE_VERBOSE } TasklistMode;
+
+    TasklistFmt fmt = TL_FMT_TABLE;
+    TasklistMode mode = TL_MODE_DEFAULT;
+    bool noHeader = false;
+    bool hasModPattern = false;
+    wchar_t modPattern[MAX_PATH] = {0};
+    wchar_t remoteSys[256] = {0};
+    TaskFilterSet filters;
+    memset(&filters, 0, sizeof(filters));
+    filters.needFlags = TASK_NEED_MEM;
+
+    wchar_t *cursor = args;
+    wchar_t token[MAX_PATH_LEN];
+    while (ReadPathToken(&cursor, token, _countof(token))) {
+        if (wcscmp(token, L"/?") == 0 || _wcsicmp(token, L"-?") == 0) {
+            PrintTasklistHelp();
+            return 0;
+        }
+        if (_wcsicmp(token, L"/S") == 0) {
+            if (!ReadPathToken(&cursor, remoteSys, _countof(remoteSys))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/S'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/U") == 0) {
+            wchar_t dummy[256];
+            if (!ReadPathToken(&cursor, dummy, _countof(dummy))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/U'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/P") == 0) {
+            wchar_t *saved = cursor;
+            wchar_t nextTok[256];
+            if (ReadPathToken(&cursor, nextTok, _countof(nextTok))) {
+                if (nextTok[0] == L'/') {
+                    cursor = saved;
+                }
+            }
+        } else if (_wcsicmp(token, L"/M") == 0) {
+            if (mode != TL_MODE_DEFAULT) {
+                wprintf(L"ERROR: Invalid syntax. /M, /SVC, /V cannot be used together.\n");
+                return 1;
+            }
+            mode = TL_MODE_MOD;
+            filters.needFlags |= TASK_NEED_MODULES;
+            wchar_t *saved = cursor;
+            wchar_t nextTok[MAX_PATH];
+            if (ReadPathToken(&cursor, nextTok, _countof(nextTok))) {
+                if (nextTok[0] == L'/') {
+                    cursor = saved;
+                } else {
+                    wcsncpy_s(modPattern, _countof(modPattern), nextTok, _TRUNCATE);
+                    hasModPattern = true;
+                }
+            }
+        } else if (_wcsicmp(token, L"/SVC") == 0) {
+            if (mode != TL_MODE_DEFAULT) {
+                wprintf(L"ERROR: Invalid syntax. /M, /SVC, /V cannot be used together.\n");
+                return 1;
+            }
+            mode = TL_MODE_SVC;
+            filters.needFlags |= TASK_NEED_SERVICES;
+        } else if (_wcsicmp(token, L"/V") == 0) {
+            if (mode != TL_MODE_DEFAULT) {
+                wprintf(L"ERROR: Invalid syntax. /M, /SVC, /V cannot be used together.\n");
+                return 1;
+            }
+            mode = TL_MODE_VERBOSE;
+            filters.needFlags |= (TASK_NEED_MEM | TASK_NEED_TIME | TASK_NEED_USER | TASK_NEED_WINDOW);
+        } else if (_wcsicmp(token, L"/NH") == 0) {
+            noHeader = true;
+        } else if (_wcsicmp(token, L"/FO") == 0) {
+            wchar_t fmtTok[64];
+            if (!ReadPathToken(&cursor, fmtTok, _countof(fmtTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/FO'.\n");
+                return 1;
+            }
+            if (_wcsicmp(fmtTok, L"TABLE") == 0) fmt = TL_FMT_TABLE;
+            else if (_wcsicmp(fmtTok, L"LIST") == 0) fmt = TL_FMT_LIST;
+            else if (_wcsicmp(fmtTok, L"CSV") == 0) fmt = TL_FMT_CSV;
+            else {
+                wprintf(L"ERROR: Invalid value for /FO. Valid values are \"TABLE\", \"LIST\", \"CSV\".\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/FI") == 0) {
+            wchar_t fiTok[512];
+            if (!ReadPathToken(&cursor, fiTok, _countof(fiTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/FI'.\n");
+                return 1;
+            }
+            wchar_t errBuf[256] = {0};
+            if (!ParseTaskFilter(fiTok, &filters, errBuf, _countof(errBuf))) {
+                wprintf(L"%s\n", errBuf);
+                return 1;
+            }
+        } else {
+            wprintf(L"ERROR: Invalid argument/option - '%s'.\nType \"TASKLIST /?\" for usage.\n", token);
+            return 1;
+        }
+    }
+
+    if (noHeader && fmt == TL_FMT_LIST) {
+        wprintf(L"ERROR: The /NH switch cannot be used with the LIST format.\n");
+        return 1;
+    }
+
+    if (remoteSys[0] && !IsLocalSystemName(remoteSys)) {
+        wprintf(L"ERROR: Remote system queries (/S %s) are not supported.\n", remoteSys);
+        return 1;
+    }
+
+    TaskProcEntry *procs = NULL;
+    size_t procCount = 0;
+    if (!CollectTaskProcesses(filters.needFlags, hasModPattern ? modPattern : NULL, &procs, &procCount, NULL, NULL)) {
+        wprintf(L"ERROR: Unable to enumerate running processes.\n");
+        return 1;
+    }
+
+    size_t matchCount = 0;
+    for (size_t i = 0; i < procCount; i++) {
+        if (!TaskMatchesFilters(&procs[i], &filters)) continue;
+        if (mode == TL_MODE_MOD && hasModPattern && (!procs[i].modules || !procs[i].modules[0])) {
+            continue;
+        }
+        matchCount++;
+    }
+
+    if (matchCount == 0) {
+        wprintf(L"INFO: No tasks are running which match the specified criteria.\n");
+        FreeTaskProcList(procs, procCount);
+        return 0;
+    }
+
+    if (fmt == TL_FMT_TABLE) {
+        if (!noHeader) {
+            wprintf(L"\n");
+            if (mode == TL_MODE_DEFAULT) {
+                wprintf(L"%-25s %8s %-16s %11s %12s\n", L"Image Name", L"PID", L"Session Name", L"Session#", L"Mem Usage");
+                wprintf(L"========================= ======== ================ =========== ============\n");
+            } else if (mode == TL_MODE_SVC) {
+                wprintf(L"%-25s %8s %-44s\n", L"Image Name", L"PID", L"Services");
+                wprintf(L"========================= ======== ============================================\n");
+            } else if (mode == TL_MODE_MOD) {
+                wprintf(L"%-25s %8s %-44s\n", L"Image Name", L"PID", L"Modules");
+                wprintf(L"========================= ======== ============================================\n");
+            } else {
+                wprintf(L"%-25s %8s %-16s %11s %12s %-15s %-30s %12s %s\n",
+                        L"Image Name", L"PID", L"Session Name", L"Session#", L"Mem Usage",
+                        L"Status", L"User Name", L"CPU Time", L"Window Title");
+                wprintf(L"========================= ======== ================ =========== ============ =============== ============================== ============ ========================================\n");
+            }
+        }
+    } else if (fmt == TL_FMT_CSV && !noHeader) {
+        if (mode == TL_MODE_DEFAULT) {
+            wprintf(L"\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\n");
+        } else if (mode == TL_MODE_SVC) {
+            wprintf(L"\"Image Name\",\"PID\",\"Services\"\n");
+        } else if (mode == TL_MODE_MOD) {
+            wprintf(L"\"Image Name\",\"PID\",\"Modules\"\n");
+        } else {
+            wprintf(L"\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\",\"Status\",\"User Name\",\"CPU Time\",\"Window Title\"\n");
+        }
+    }
+
+    for (size_t i = 0; i < procCount; i++) {
+        const TaskProcEntry *p = &procs[i];
+        if (!TaskMatchesFilters(p, &filters)) continue;
+        if (mode == TL_MODE_MOD && hasModPattern && (!p->modules || !p->modules[0])) {
+            continue;
+        }
+
+        wchar_t memStr[64], cpuStr[32], pidStr[32], sessStr[32];
+        FormatMemUsageK(p->memUsageKB, p->memValid, memStr, _countof(memStr));
+        FormatCpuTime(p->cpuTimeSec, p->cpuValid, cpuStr, _countof(cpuStr));
+        swprintf_s(pidStr, _countof(pidStr), L"%lu", p->pid);
+        swprintf_s(sessStr, _countof(sessStr), L"%lu", p->sessionId);
+
+        if (fmt == TL_FMT_TABLE) {
+            if (mode == TL_MODE_DEFAULT) {
+                wprintf(L"%-25.25s %8lu %-16.16s %11lu %12s\n",
+                        p->imageName, p->pid, p->sessionName, p->sessionId, memStr);
+            } else if (mode == TL_MODE_SVC) {
+                PrintWrappedTableList(p->imageName, p->pid, p->services);
+            } else if (mode == TL_MODE_MOD) {
+                PrintWrappedTableList(p->imageName, p->pid, p->modules);
+            } else {
+                wprintf(L"%-25.25s %8lu %-16.16s %11lu %12s %-15.15s %-30.30s %12s %s\n",
+                        p->imageName, p->pid, p->sessionName, p->sessionId, memStr,
+                        p->status, p->userName, cpuStr, p->windowTitle);
+            }
+        } else if (fmt == TL_FMT_CSV) {
+            PrintCsvField(p->imageName, true);
+            PrintCsvField(pidStr, true);
+            if (mode == TL_MODE_SVC) {
+                PrintCsvField(p->services ? p->services : L"N/A", false);
+            } else if (mode == TL_MODE_MOD) {
+                PrintCsvField(p->modules ? p->modules : L"N/A", false);
+            } else if (mode == TL_MODE_DEFAULT) {
+                PrintCsvField(p->sessionName, true);
+                PrintCsvField(sessStr, true);
+                PrintCsvField(memStr, false);
+            } else {
+                PrintCsvField(p->sessionName, true);
+                PrintCsvField(sessStr, true);
+                PrintCsvField(memStr, true);
+                PrintCsvField(p->status, true);
+                PrintCsvField(p->userName, true);
+                PrintCsvField(cpuStr, true);
+                PrintCsvField(p->windowTitle, false);
+            }
+        } else {
+            wprintf(L"\n");
+            wprintf(L"Image Name:   %s\n", p->imageName);
+            wprintf(L"PID:          %lu\n", p->pid);
+            if (mode == TL_MODE_SVC) {
+                wprintf(L"Services:     %s\n", p->services ? p->services : L"N/A");
+            } else if (mode == TL_MODE_MOD) {
+                wprintf(L"Modules:      %s\n", p->modules ? p->modules : L"N/A");
+            } else {
+                wprintf(L"Session Name: %s\n", p->sessionName);
+                wprintf(L"Session#:     %lu\n", p->sessionId);
+                wprintf(L"Mem Usage:    %s\n", memStr);
+                if (mode == TL_MODE_VERBOSE) {
+                    wprintf(L"Status:       %s\n", p->status);
+                    wprintf(L"User Name:    %s\n", p->userName);
+                    wprintf(L"CPU Time:     %s\n", cpuStr);
+                    wprintf(L"Window Title: %s\n", p->windowTitle);
+                }
+            }
+        }
+    }
+
+    FreeTaskProcList(procs, procCount);
+    return 0;
+}
+
+static void PrintTaskkillHelp(void) {
+    wprintf(
+        L"\nTASKKILL [/S system [/U username [/P [password]]]]\n"
+        L"         { [/FI filter] [/PID processid | /IM imagename] } [/T] [/F]\n\n"
+        L"Description:\n"
+        L"    This tool is used to terminate tasks by process id (PID) or image name.\n\n"
+        L"Parameter List:\n"
+        L"    /S    system           Specifies the remote system to connect to.\n"
+        L"    /U    [domain\\]user    Specifies the user context under which\n"
+        L"                           the command should execute.\n"
+        L"    /P    [password]       Specifies the password for the given\n"
+        L"                           user context.\n"
+        L"    /FI   filter           Applies a filter to select a set of tasks.\n"
+        L"                           Allows \"*\" to be used. ex. imagename eq acme*\n"
+        L"    /PID  processid        Specifies the PID of the process to be terminated.\n"
+        L"    /IM   imagename        Specifies the image name of the process\n"
+        L"                           to be terminated. Wildcard '*' can be used\n"
+        L"                           to specify all tasks or image names.\n"
+        L"    /T                     Terminates the specified process and any\n"
+        L"                           child processes which were started by it.\n"
+        L"    /F                     Specifies to forcefully terminate the process(es).\n"
+        L"    /?                     Displays this help message.\n\n"
+        L"NOTE:\n"
+        L"    1) Wildcard '*' for /IM switch is accepted only when a filter is applied.\n\n"
+        L"Examples:\n"
+        L"    TASKKILL /IM notepad.exe\n"
+        L"    TASKKILL /PID 1230 /PID 1241 /PID 1253 /T\n"
+        L"    TASKKILL /F /IM cmd.exe /T\n"
+        L"    TASKKILL /F /FI \"PID ge 1000\" /FI \"WINDOWTITLE ne untitle*\"\n");
+}
+
+static bool TerminateSingleTask(TaskProcEntry *proc, bool force, bool byIm, DWORD parentPid,
+                                const TaskWinItem *windows, size_t winCount,
+                                BOOL (WINAPI *pPostMessageW)(HWND, UINT, WPARAM, LPARAM)) {
+    if (force) {
+        HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, proc->pid);
+        if (!hProc) {
+            wprintf(L"ERROR: The process \"%s\" with PID %lu could not be terminated.\n",
+                    proc->imageName, proc->pid);
+            wprintf(L"Reason: Access is denied or process cannot be opened (Error %lu).\n", GetLastError());
+            return false;
+        }
+        BOOL ok = TerminateProcess(hProc, 1);
+        DWORD err = ok ? 0 : GetLastError();
+        CloseHandle(hProc);
+        if (!ok) {
+            wprintf(L"ERROR: The process \"%s\" with PID %lu could not be terminated.\n",
+                    proc->imageName, proc->pid);
+            wprintf(L"Reason: Win32 error %lu.\n", err);
+            return false;
+        }
+        if (parentPid != 0) {
+            wprintf(L"SUCCESS: The process with PID %lu (child of PID %lu) has been terminated.\n",
+                    proc->pid, parentPid);
+        } else if (byIm) {
+            wprintf(L"SUCCESS: The process \"%s\" with PID %lu has been terminated.\n",
+                    proc->imageName, proc->pid);
+        } else {
+            wprintf(L"SUCCESS: The process with PID %lu has been terminated.\n", proc->pid);
+        }
+        return true;
+    }
+
+    /* Graceful termination: post WM_CLOSE to top-level windows belonging to this PID */
+    size_t sent = 0;
+    if (pPostMessageW && windows) {
+        for (size_t i = 0; i < winCount; i++) {
+            if (windows[i].pid == proc->pid) {
+                if (pPostMessageW(windows[i].hwnd, 0x0010 /* WM_CLOSE */, 0, 0)) {
+                    sent++;
+                }
+            }
+        }
+    }
+    if (sent == 0) {
+        wprintf(L"ERROR: The process \"%s\" with PID %lu could not be terminated.\n",
+                proc->imageName, proc->pid);
+        wprintf(L"Reason: This process can only be terminated forcefully (with /F option).\n");
+        return false;
+    }
+    if (parentPid != 0) {
+        wprintf(L"SUCCESS: Sent termination signal to process with PID %lu (child of PID %lu).\n",
+                proc->pid, parentPid);
+    } else if (byIm) {
+        wprintf(L"SUCCESS: Sent termination signal to the process \"%s\" with PID %lu.\n",
+                proc->imageName, proc->pid);
+    } else {
+        wprintf(L"SUCCESS: Sent termination signal to the process with PID %lu.\n", proc->pid);
+    }
+    return true;
+}
+
+static bool TerminateTaskTree(TaskProcEntry *procs, size_t procCount, size_t idx, DWORD parentPid,
+                              bool tree, bool force, bool byIm,
+                              const TaskWinItem *windows, size_t winCount,
+                              BOOL (WINAPI *pPostMessageW)(HWND, UINT, WPARAM, LPARAM)) {
+    if (procs[idx].treeVisited) return true;
+    procs[idx].treeVisited = true;
+    bool allOk = true;
+
+    if (tree) {
+        for (size_t i = 0; i < procCount; i++) {
+            if (!procs[i].treeVisited && procs[i].ppid == procs[idx].pid && procs[i].pid != 0) {
+                if (!TerminateTaskTree(procs, procCount, i, procs[idx].pid, tree, force, byIm,
+                                       windows, winCount, pPostMessageW)) {
+                    allOk = false;
+                }
+            }
+        }
+    }
+
+    if (!TerminateSingleTask(&procs[idx], force, byIm, parentPid, windows, winCount, pPostMessageW)) {
+        allOk = false;
+    }
+    return allOk;
+}
+
+int Builtin_Taskkill(wchar_t *args) {
+    bool force = false;
+    bool tree = false;
+    wchar_t remoteSys[256] = {0};
+    TaskFilterSet filters;
+    memset(&filters, 0, sizeof(filters));
+
+    DWORD pids[64];
+    size_t pidCount = 0;
+    wchar_t images[64][MAX_PATH];
+    size_t imageCount = 0;
+
+    wchar_t *cursor = args;
+    wchar_t token[MAX_PATH_LEN];
+    while (ReadPathToken(&cursor, token, _countof(token))) {
+        if (wcscmp(token, L"/?") == 0 || _wcsicmp(token, L"-?") == 0) {
+            PrintTaskkillHelp();
+            return 0;
+        }
+        if (_wcsicmp(token, L"/F") == 0) {
+            force = true;
+        } else if (_wcsicmp(token, L"/T") == 0) {
+            tree = true;
+        } else if (_wcsicmp(token, L"/S") == 0) {
+            if (!ReadPathToken(&cursor, remoteSys, _countof(remoteSys))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/S'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/U") == 0) {
+            wchar_t dummy[256];
+            if (!ReadPathToken(&cursor, dummy, _countof(dummy))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/U'.\n");
+                return 1;
+            }
+        } else if (_wcsicmp(token, L"/P") == 0) {
+            wchar_t *saved = cursor;
+            wchar_t nextTok[256];
+            if (ReadPathToken(&cursor, nextTok, _countof(nextTok))) {
+                if (nextTok[0] == L'/') cursor = saved;
+            }
+        } else if (_wcsicmp(token, L"/PID") == 0) {
+            wchar_t pidTok[64];
+            if (!ReadPathToken(&cursor, pidTok, _countof(pidTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/PID'.\n");
+                return 1;
+            }
+            unsigned long long pidVal = 0;
+            if (!ParseUnsignedCount(pidTok, &pidVal) || pidVal > 0xFFFFFFFFULL) {
+                wprintf(L"ERROR: Invalid argument/option - '%s'.\n", pidTok);
+                return 1;
+            }
+            if (pidCount < _countof(pids)) {
+                pids[pidCount++] = (DWORD)pidVal;
+            }
+        } else if (_wcsicmp(token, L"/IM") == 0) {
+            wchar_t imTok[MAX_PATH];
+            if (!ReadPathToken(&cursor, imTok, _countof(imTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/IM'.\n");
+                return 1;
+            }
+            if (imageCount < _countof(images)) {
+                wcsncpy_s(images[imageCount++], MAX_PATH, imTok, _TRUNCATE);
+            }
+        } else if (_wcsicmp(token, L"/FI") == 0) {
+            wchar_t fiTok[512];
+            if (!ReadPathToken(&cursor, fiTok, _countof(fiTok))) {
+                wprintf(L"ERROR: Invalid syntax. Value expected for '/FI'.\n");
+                return 1;
+            }
+            wchar_t errBuf[256] = {0};
+            if (!ParseTaskFilter(fiTok, &filters, errBuf, _countof(errBuf))) {
+                wprintf(L"%s\n", errBuf);
+                return 1;
+            }
+        } else {
+            wprintf(L"ERROR: Invalid argument/option - '%s'.\nType \"TASKKILL /?\" for usage.\n", token);
+            return 1;
+        }
+    }
+
+    if (pidCount > 0 && imageCount > 0) {
+        wprintf(L"ERROR: Invalid syntax. '/PID' and '/IM' options cannot be used together.\n");
+        return 1;
+    }
+
+    if (pidCount == 0 && imageCount == 0 && filters.count == 0) {
+        wprintf(L"ERROR: Invalid syntax. Neither /PID nor /IM was specified.\nType \"TASKKILL /?\" for usage.\n");
+        return 1;
+    }
+
+    for (size_t i = 0; i < imageCount; i++) {
+        if (wcscmp(images[i], L"*") == 0 && filters.count == 0) {
+            wprintf(L"ERROR: Invalid syntax. Wildcard '*' for /IM switch is accepted only when a filter is applied.\n");
+            return 1;
+        }
+    }
+
+    if (remoteSys[0] && !IsLocalSystemName(remoteSys)) {
+        wprintf(L"ERROR: Remote system termination (/S %s) is not supported.\n", remoteSys);
+        return 1;
+    }
+
+    unsigned int needFlags = filters.needFlags;
+    if (!force) needFlags |= TASK_NEED_WINDOW;
+
+    TaskProcEntry *procs = NULL;
+    size_t procCount = 0;
+    TaskWinItem *windows = NULL;
+    size_t winCount = 0;
+    if (!CollectTaskProcesses(needFlags, NULL, &procs, &procCount, &windows, &winCount)) {
+        wprintf(L"ERROR: Unable to enumerate running processes.\n");
+        return 1;
+    }
+
+    HMODULE hU32 = NULL;
+    typedef BOOL (WINAPI *PFN_PostMessageW)(HWND, UINT, WPARAM, LPARAM);
+    PFN_PostMessageW pPostMessageW = NULL;
+    if (!force) {
+        hU32 = LoadLibraryW(L"user32.dll");
+        if (hU32) pPostMessageW = (PFN_PostMessageW)(void *)GetProcAddress(hU32, "PostMessageW");
+    }
+
+    DWORD selfPid = GetCurrentProcessId();
+    bool anyFailed = false;
+    size_t totalMatched = 0;
+
+    if (pidCount > 0) {
+        for (size_t k = 0; k < pidCount; k++) {
+            bool found = false;
+            for (size_t i = 0; i < procCount; i++) {
+                if (procs[i].pid == pids[k] && TaskMatchesFilters(&procs[i], &filters)) {
+                    found = true;
+                    totalMatched++;
+                    if (!TerminateTaskTree(procs, procCount, i, 0, tree, force, false,
+                                           windows, winCount, pPostMessageW)) {
+                        anyFailed = true;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                wprintf(L"ERROR: The process \"%lu\" not found.\n", pids[k]);
+                anyFailed = true;
+            }
+        }
+    } else if (imageCount > 0) {
+        for (size_t k = 0; k < imageCount; k++) {
+            bool found = false;
+            for (size_t i = 0; i < procCount; i++) {
+                if (procs[i].pid == selfPid && wcscmp(images[k], L"*") == 0) continue;
+                if (MatchWildcard(images[k], procs[i].imageName) && TaskMatchesFilters(&procs[i], &filters)) {
+                    found = true;
+                    totalMatched++;
+                    if (!TerminateTaskTree(procs, procCount, i, 0, tree, force, true,
+                                           windows, winCount, pPostMessageW)) {
+                        anyFailed = true;
+                    }
+                }
+            }
+            if (!found) {
+                wprintf(L"ERROR: The process \"%s\" not found.\n", images[k]);
+                anyFailed = true;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < procCount; i++) {
+            if (procs[i].pid == selfPid) continue;
+            if (TaskMatchesFilters(&procs[i], &filters)) {
+                totalMatched++;
+                if (!TerminateTaskTree(procs, procCount, i, 0, tree, force, true,
+                                       windows, winCount, pPostMessageW)) {
+                    anyFailed = true;
+                }
+            }
+        }
+        if (totalMatched == 0) {
+            wprintf(L"INFO: No tasks running with the specified criteria.\n");
+        }
+    }
+
+    if (hU32) FreeLibrary(hU32);
+    free(windows);
+    FreeTaskProcList(procs, procCount);
+    return anyFailed ? 1 : 0;
 }
 
 
@@ -21541,6 +26917,318 @@ typedef BOOL   (WINAPI *PFN_HttpQueryInfoW)(LPVOID, DWORD, LPVOID, LPDWORD, LPDW
 typedef BOOL   (WINAPI *PFN_InternetSetOptionW)(LPVOID, DWORD, LPVOID, DWORD);
 typedef BOOL   (WINAPI *PFN_InternetReadFile)(LPVOID, LPVOID, DWORD, LPDWORD);
 typedef BOOL   (WINAPI *PFN_InternetCloseHandle)(LPVOID);
+
+static void ApplyRequestCredentials(PFN_InternetSetOptionW setOption,
+                                    LPVOID request, wchar_t *userPass) {
+    if (!setOption || !request || !userPass || !*userPass) return;
+    wchar_t *colon = wcschr(userPass, L':');
+    if (!colon) return;
+    *colon = L'\0';
+    setOption(request, 40, userPass,
+              (DWORD)(wcslen(userPass) + 1) * sizeof(wchar_t));
+    setOption(request, 41, colon + 1,
+              (DWORD)(wcslen(colon + 1) + 1) * sizeof(wchar_t));
+    *colon = L':';
+}
+
+static void BytesToHexLower(const uint8_t *bytes, size_t len, char *outHex) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        outHex[i * 2 + 0] = hex[(bytes[i] >> 4) & 0x0F];
+        outHex[i * 2 + 1] = hex[bytes[i] & 0x0F];
+    }
+    outHex[len * 2] = '\0';
+}
+
+/* Computes AWS Signature Version 4 headers using pure-C SHA-256 & HMAC-SHA256. */
+static bool ApplyAwsSigV4Headers(const wchar_t *sigv4Spec, const wchar_t *methodW,
+                                  const wchar_t *hostW, WORD port, const wchar_t *urlPathW,
+                                  const char *body, DWORD bodyLen,
+                                  const wchar_t *userPassW,
+                                  wchar_t *customHeaders, size_t headersCap) {
+    if (!sigv4Spec || !*sigv4Spec || !methodW || !hostW || !urlPathW || !customHeaders) return false;
+
+    /* Parse aws:amz:<region>:<service> or <region>:<service> */
+    char specA[256] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, sigv4Spec, -1, specA, (int)sizeof(specA), NULL, NULL);
+    const char *region = NULL;
+    const char *service = NULL;
+    char *parts[4] = {0};
+    int partCount = 0;
+    char *p = specA;
+    while (p && partCount < 4) {
+        parts[partCount++] = p;
+        char *c = strchr(p, ':');
+        if (c) { *c = '\0'; p = c + 1; } else { p = NULL; }
+    }
+    if (partCount >= 4) {
+        region = parts[2];
+        service = parts[3];
+    } else if (partCount == 2) {
+        region = parts[0];
+        service = parts[1];
+    } else {
+        return false;
+    }
+    if (!region || !*region || !service || !*service) return false;
+
+    /* Read credentials from -u ACCESS:SECRET or environment variables */
+    char accessKey[256] = {0};
+    char secretKey[512] = {0};
+    char sessionToken[2048] = {0};
+    if (userPassW && *userPassW) {
+        char upA[768] = {0};
+        WideCharToMultiByte(CP_UTF8, 0, userPassW, -1, upA, (int)sizeof(upA), NULL, NULL);
+        char *colon = strchr(upA, ':');
+        if (colon) {
+            *colon = '\0';
+            strncpy_s(accessKey, sizeof(accessKey), upA, _TRUNCATE);
+            strncpy_s(secretKey, sizeof(secretKey), colon + 1, _TRUNCATE);
+        }
+    }
+    if (!accessKey[0]) GetEnvironmentVariableA("AWS_ACCESS_KEY_ID", accessKey, (DWORD)sizeof(accessKey));
+    if (!secretKey[0]) GetEnvironmentVariableA("AWS_SECRET_ACCESS_KEY", secretKey, (DWORD)sizeof(secretKey));
+    GetEnvironmentVariableA("AWS_SESSION_TOKEN", sessionToken, (DWORD)sizeof(sessionToken));
+    if (!accessKey[0] || !secretKey[0]) {
+        fwprintf(stderr, L"curl: --aws-sigv4 requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or -u ACCESS:SECRET)\n");
+        return false;
+    }
+
+    SYSTEMTIME st;
+    GetSystemTime(&st);
+    char amzDate[32], dateStamp[16];
+    _snprintf_s(amzDate, sizeof(amzDate), _TRUNCATE, "%04d%02d%02dT%02d%02d%02dZ",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    _snprintf_s(dateStamp, sizeof(dateStamp), _TRUNCATE, "%04d%02d%02d",
+                st.wYear, st.wMonth, st.wDay);
+
+    uint8_t payloadHash[32];
+    CmdcSha256(body ? (const uint8_t *)body : (const uint8_t *)"", body ? (size_t)bodyLen : 0, payloadHash);
+    char payloadHex[65];
+    BytesToHexLower(payloadHash, 32, payloadHex);
+
+    char methodA[32] = {0}, hostA[512] = {0}, fullPathA[2048] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, methodW, -1, methodA, (int)sizeof(methodA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, hostW, -1, hostA, (int)sizeof(hostA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, urlPathW, -1, fullPathA, (int)sizeof(fullPathA), NULL, NULL);
+
+    char hostHdr[544];
+    if (port != 80 && port != 443) {
+        _snprintf_s(hostHdr, sizeof(hostHdr), _TRUNCATE, "%s:%u", hostA, (unsigned)port);
+    } else {
+        strncpy_s(hostHdr, sizeof(hostHdr), hostA, _TRUNCATE);
+    }
+
+    char *qmark = strchr(fullPathA, '?');
+    const char *canonUri = fullPathA[0] ? fullPathA : "/";
+    const char *canonQuery = "";
+    if (qmark) {
+        *qmark = '\0';
+        canonQuery = qmark + 1;
+    }
+
+    char canonHeaders[3072];
+    char signedHeaders[128];
+    if (sessionToken[0]) {
+        _snprintf_s(canonHeaders, sizeof(canonHeaders), _TRUNCATE,
+                    "host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\nx-amz-security-token:%s\n",
+                    hostHdr, payloadHex, amzDate, sessionToken);
+        strcpy_s(signedHeaders, sizeof(signedHeaders), "host;x-amz-content-sha256;x-amz-date;x-amz-security-token");
+    } else {
+        _snprintf_s(canonHeaders, sizeof(canonHeaders), _TRUNCATE,
+                    "host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
+                    hostHdr, payloadHex, amzDate);
+        strcpy_s(signedHeaders, sizeof(signedHeaders), "host;x-amz-content-sha256;x-amz-date");
+    }
+
+    char canonReq[4096];
+    _snprintf_s(canonReq, sizeof(canonReq), _TRUNCATE, "%s\n%s\n%s\n%s\n%s\n%s",
+                methodA, canonUri, canonQuery, canonHeaders, signedHeaders, payloadHex);
+    uint8_t canonReqHash[32];
+    CmdcSha256((const uint8_t *)canonReq, strlen(canonReq), canonReqHash);
+    char canonReqHex[65];
+    BytesToHexLower(canonReqHash, 32, canonReqHex);
+
+    char scope[256];
+    _snprintf_s(scope, sizeof(scope), _TRUNCATE, "%s/%s/%s/aws4_request", dateStamp, region, service);
+    char strToSign[512];
+    _snprintf_s(strToSign, sizeof(strToSign), _TRUNCATE, "AWS4-HMAC-SHA256\n%s\n%s\n%s",
+                amzDate, scope, canonReqHex);
+
+    char aws4Secret[520];
+    _snprintf_s(aws4Secret, sizeof(aws4Secret), _TRUNCATE, "AWS4%s", secretKey);
+    uint8_t kDate[32], kRegion[32], kService[32], kSigning[32], sig[32];
+    CmdcHmacSha256((const uint8_t *)aws4Secret, strlen(aws4Secret), (const uint8_t *)dateStamp, strlen(dateStamp), kDate);
+    CmdcHmacSha256(kDate, 32, (const uint8_t *)region, strlen(region), kRegion);
+    CmdcHmacSha256(kRegion, 32, (const uint8_t *)service, strlen(service), kService);
+    CmdcHmacSha256(kService, 32, (const uint8_t *)"aws4_request", 12, kSigning);
+    CmdcHmacSha256(kSigning, 32, (const uint8_t *)strToSign, strlen(strToSign), sig);
+    SecureZeroMemory(aws4Secret, sizeof(aws4Secret));
+    SecureZeroMemory(secretKey, sizeof(secretKey));
+
+    char sigHex[65];
+    BytesToHexLower(sig, 32, sigHex);
+
+    char authLineA[4096];
+    _snprintf_s(authLineA, sizeof(authLineA), _TRUNCATE,
+                "X-Amz-Date: %s\r\nX-Amz-Content-Sha256: %s\r\n%s%s%s"
+                "Authorization: AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s\r\n",
+                amzDate, payloadHex,
+                sessionToken[0] ? "X-Amz-Security-Token: " : "",
+                sessionToken[0] ? sessionToken : "",
+                sessionToken[0] ? "\r\n" : "",
+                accessKey, scope, signedHeaders, sigHex);
+
+    wchar_t authLineW[4096] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, authLineA, -1, authLineW, (int)_countof(authLineW));
+    if (wcslen(customHeaders) + wcslen(authLineW) + 1 < headersCap) {
+        wcscat_s(customHeaders, headersCap, authLineW);
+        return true;
+    }
+    return false;
+}
+
+/* Executes an HTTP/1.1 request over a Windows named pipe (e.g. Docker Engine). */
+static int ExecuteNamedPipeHttpRequest(const wchar_t *socketPath, const wchar_t *methodW,
+                                       const wchar_t *hostW, const wchar_t *urlPathW,
+                                       const wchar_t *customHeadersW, const char *body, DWORD bodyLen,
+                                       const wchar_t *outPath, bool includeHeaders,
+                                       bool headOnly, bool failOnError, bool silent) {
+    wchar_t pipePath[MAX_PATH_LEN] = {0};
+    if (_wcsicmp(socketPath, L"/var/run/docker.sock") == 0 ||
+        _wcsnicmp(socketPath, L"npipe:////./pipe/", 17) == 0) {
+        if (_wcsnicmp(socketPath, L"npipe:////./pipe/", 17) == 0) {
+            swprintf_s(pipePath, _countof(pipePath), L"\\\\.\\pipe\\%s", socketPath + 17);
+        } else {
+            wcscpy_s(pipePath, _countof(pipePath), L"\\\\.\\pipe\\docker_engine");
+        }
+    } else {
+        wcscpy_s(pipePath, _countof(pipePath), socketPath);
+    }
+
+    HANDLE hPipe = CreateFileW(pipePath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hPipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+        if (WaitNamedPipeW(pipePath, 5000)) {
+            hPipe = CreateFileW(pipePath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        }
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        if (!silent) fwprintf(stderr, L"curl: failed to connect to pipe '%s' (error %lu)\n", pipePath, GetLastError());
+        return 7;
+    }
+
+    char methodA[32] = {0}, hostA[512] = {0}, pathA[2048] = {0}, hdrsA[4096] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, methodW, -1, methodA, (int)sizeof(methodA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, hostW[0] ? hostW : L"localhost", -1, hostA, (int)sizeof(hostA), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, urlPathW[0] ? urlPathW : L"/", -1, pathA, (int)sizeof(pathA), NULL, NULL);
+    if (customHeadersW && *customHeadersW) {
+        WideCharToMultiByte(CP_UTF8, 0, customHeadersW, -1, hdrsA, (int)sizeof(hdrsA), NULL, NULL);
+    }
+
+    char reqHead[8192];
+    int reqHeadLen = _snprintf_s(reqHead, sizeof(reqHead), _TRUNCATE,
+                                 "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s%s\r\n",
+                                 methodA, pathA, hostA,
+                                 bodyLen > 0 ? "" : "",
+                                 hdrsA);
+    if (bodyLen > 0) {
+        char clLine[64];
+        _snprintf_s(clLine, sizeof(clLine), _TRUNCATE, "Content-Length: %lu\r\n", (unsigned long)bodyLen);
+        reqHeadLen = _snprintf_s(reqHead, sizeof(reqHead), _TRUNCATE,
+                                 "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s%s\r\n",
+                                 methodA, pathA, hostA, clLine, hdrsA);
+    }
+
+    DWORD written = 0;
+    if (reqHeadLen <= 0 || !WriteFile(hPipe, reqHead, (DWORD)reqHeadLen, &written, NULL) ||
+        (bodyLen > 0 && body && !WriteFile(hPipe, body, bodyLen, &written, NULL))) {
+        CloseHandle(hPipe);
+        if (!silent) fwprintf(stderr, L"curl: write failed on pipe '%s'\n", pipePath);
+        return 55;
+    }
+
+    size_t cap = 65536, total = 0;
+    char *resp = (char *)malloc(cap);
+    if (!resp) { CloseHandle(hPipe); return 1; }
+    DWORD nRead = 0;
+    char buf[8192];
+    while (ReadFile(hPipe, buf, sizeof(buf), &nRead, NULL) && nRead > 0) {
+        if (total + nRead + 1 > cap) {
+            size_t newCap = cap * 2;
+            while (newCap < total + nRead + 1) newCap *= 2;
+            char *tmp = (char *)realloc(resp, newCap);
+            if (!tmp) { free(resp); CloseHandle(hPipe); return 1; }
+            resp = tmp;
+            cap = newCap;
+        }
+        memcpy(resp + total, buf, nRead);
+        total += nRead;
+    }
+    resp[total] = '\0';
+    CloseHandle(hPipe);
+
+    char *hdrEnd = strstr(resp, "\r\n\r\n");
+    size_t hdrBytes = hdrEnd ? (size_t)(hdrEnd - resp + 4) : total;
+    const char *respBody = hdrEnd ? (hdrEnd + 4) : "";
+    size_t respBodyLen = hdrEnd ? (total - hdrBytes) : 0;
+
+    int statusCode = 200;
+    const char *sp = strchr(resp, ' ');
+    if (sp) statusCode = atoi(sp + 1);
+    if (failOnError && statusCode >= 400) {
+        free(resp);
+        if (!silent) fwprintf(stderr, L"curl: (22) The requested URL returned error: %d\n", statusCode);
+        return 22;
+    }
+
+    FILE *outF = NULL;
+    if (outPath && *outPath) {
+        if (_wfopen_s(&outF, outPath, L"wb") != 0 || !outF) {
+            free(resp);
+            return 23;
+        }
+    } else {
+        outF = stdout;
+    }
+
+    if (includeHeaders || headOnly) {
+        fwrite(resp, 1, hdrBytes, outF);
+    }
+    if (!headOnly && respBodyLen > 0) {
+        /* Handle chunked transfer encoding if present */
+        bool isChunked = false;
+        for (size_t i = 0; i + 17 < hdrBytes; i++) {
+            if (_strnicmp(resp + i, "Transfer-Encoding:", 18) == 0) {
+                const char *eol = strstr(resp + i, "\r\n");
+                size_t lineLen = eol ? (size_t)(eol - (resp + i)) : (hdrBytes - i);
+                for (size_t j = 0; j + 6 < lineLen; j++) {
+                    if (_strnicmp(resp + i + j, "chunked", 7) == 0) { isChunked = true; break; }
+                }
+            }
+        }
+        if (isChunked) {
+            const char *cp = respBody;
+            const char *cend = respBody + respBodyLen;
+            while (cp < cend) {
+                char *next = NULL;
+                unsigned long chunkSz = strtoul(cp, &next, 16);
+                if (!next || next == cp) break;
+                const char *crlf = strstr(next, "\r\n");
+                if (!crlf) break;
+                cp = crlf + 2;
+                if (chunkSz == 0 || cp + chunkSz > cend) break;
+                fwrite(cp, 1, chunkSz, outF);
+                cp += chunkSz + 2;
+            }
+        } else {
+            fwrite(respBody, 1, respBodyLen, outF);
+        }
+    }
+
+    if (outPath && *outPath) fclose(outF);
+    free(resp);
+    return 0;
+}
 
 /* Rejects names that could escape the target directory or address a Windows device. */
 static bool IsSafeRemoteFileName(const wchar_t *name) {
@@ -21564,6 +27252,69 @@ static bool IsSafeRemoteFileName(const wchar_t *name) {
     return true;
 }
 
+static void FilterRedirectHeaders(const wchar_t *source, wchar_t *out, size_t outCap) {
+    out[0] = L'\0';
+    const wchar_t *line = source;
+    while (line && *line) {
+        const wchar_t *end = wcsstr(line, L"\r\n");
+        size_t lineLen = end ? (size_t)(end - line) : wcslen(line);
+        bool sensitive =
+            (lineLen >= 14 && _wcsnicmp(line, L"Authorization:", 14) == 0) ||
+            (lineLen >= 20 && _wcsnicmp(line, L"Proxy-Authorization:", 20) == 0) ||
+            (lineLen >= 7 && _wcsnicmp(line, L"Cookie:", 7) == 0);
+        if (!sensitive) {
+            size_t used = wcslen(out);
+            size_t needed = lineLen + (end ? 2 : 0);
+            if (used + needed + 1 <= outCap) {
+                wmemcpy(out + used, line, lineLen);
+                used += lineLen;
+                if (end) {
+                    out[used++] = L'\r';
+                    out[used++] = L'\n';
+                }
+                out[used] = L'\0';
+            }
+        }
+        if (!end) break;
+        line = end + 2;
+    }
+}
+
+static bool IsSupportedHttpOption(const wchar_t *option, bool *takesValue) {
+    static const wchar_t *withValue[] = {
+        L"-o", L"--output", L"-X", L"--request", L"-d", L"--data", L"--data-raw",
+        L"-H", L"--header", L"-m", L"--max-time", L"--connect-timeout", L"-c",
+        L"--cookie-jar", L"-b", L"--cookie", L"-D", L"--dump-header", L"-e",
+        L"--referer", L"-r", L"--range", L"-u", L"--user", L"-x", L"--proxy",
+        L"-U", L"--proxy-user", L"-A", L"--user-agent", L"-w", L"--write-out",
+        L"-T", L"--upload-file", L"-C", L"--continue-at",
+        L"--help", L"-h", L"--url", L"--unix-socket", L"--aws-sigv4",
+        L"--oauth2-bearer"
+    };
+    static const wchar_t *withoutValue[] = {
+        L"-O", L"--remote-name", L"-I", L"--head", L"-i", L"--include", L"-s",
+        L"--silent", L"-sS", L"-v", L"--verbose", L"--no-progress", L"-k",
+        L"--insecure", L"-L", L"--location", L"-f", L"--fail", L"-S",
+        L"--show-error", L"-R", L"--remote-time", L"-J", L"--remote-header-name",
+        L"-G", L"--get", L"-a", L"--append", L"-#", L"--progress-bar",
+        L"-V", L"--version", L"--create-dirs", L"--compressed", L"--k8s-incluster"
+    };
+    for (size_t i = 0; i < _countof(withValue); i++) {
+        if (wcscmp(option, withValue[i]) == 0) {
+            *takesValue = true;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < _countof(withoutValue); i++) {
+        if (wcscmp(option, withoutValue[i]) == 0) {
+            *takesValue = false;
+            return true;
+        }
+    }
+    *takesValue = false;
+    return false;
+}
+
 int Builtin_Http(wchar_t *args) {
     wchar_t *cursor = args;
     wchar_t token[MAX_CMD_LEN];
@@ -21584,7 +27335,7 @@ int Builtin_Http(wchar_t *args) {
     bool showProgress = false;
     bool failOnError = false; /* -f: fail fast on HTTP errors */
     bool showError = false;   /* -S: show error even in silent mode */
-    bool followRedirects = true; /* -L: follow redirects (default true for WinINet) */
+    bool followRedirects = false; /* -L: follow redirects */
     bool remoteTime = false;  /* -R: set remote file time */
     bool remoteHeaderName = false; /* -J: use header-provided filename */
     long maxTime = 0;         /* -m: max transfer time in seconds */
@@ -21713,6 +27464,8 @@ int Builtin_Http(wchar_t *args) {
     wchar_t noproxyList[1024] = {0};
     bool oauth2Bearer = false;             /* --oauth2-bearer */
     wchar_t oauth2Token[512] = {0};
+    wchar_t awsSigv4Spec[256] = {0};        /* --aws-sigv4 */
+    bool k8sIncluster = false;             /* --k8s-incluster */
     wchar_t outputDir[MAX_PATH_LEN] = {0}; /* --output-dir */
     bool pathAsIs = false;                 /* --path-as-is */
     bool pinnedpubkey = false;             /* --pinnedpubkey */
@@ -21834,6 +27587,25 @@ int Builtin_Http(wchar_t *args) {
     bool xattr = false;                      /* --xattr */
     bool xml = false;                        /* --xml */
 
+    wchar_t *preflight = args;
+    wchar_t preflightToken[MAX_CMD_LEN];
+    bool skipOptionValue = false;
+    while (ReadTokenEx(&preflight, preflightToken, _countof(preflightToken), true)) {
+        if (skipOptionValue) {
+            skipOptionValue = false;
+            continue;
+        }
+        if (preflightToken[0] == L'-' && preflightToken[1] != L'\0') {
+            bool takesValue = false;
+            if (!IsSupportedHttpOption(preflightToken, &takesValue)) {
+                fwprintf(stderr, L"curl: option '%s' is not supported by the CommandCore HTTP backend\n",
+                         preflightToken);
+                return 2;
+            }
+            skipOptionValue = takesValue;
+        }
+    }
+
     /* Suppress unused variable warnings for parsed-but-not-yet-implemented options */
     (void)anyAuth; (void)basicAuth; (void)certStatus; (void)continueAt; (void)createFileMode;
     (void)createFileModeVal; (void)crlf; (void)digestAuth; (void)disableCurlrc; (void)disableEprt;
@@ -21846,7 +27618,7 @@ int Builtin_Http(wchar_t *args) {
     (void)limitRateVal; (void)listOnly; (void)locationTrusted; (void)manual; (void)maxFilesize;
     (void)maxRedirs; (void)negotiate; (void)negotiateAuth; (void)netrc; (void)netrcOptional;
     (void)next; (void)noAlpn; (void)noBuffer; (void)noKeepalive; (void)noNpn; (void)noproxy;
-    (void)noSessionid; (void)ntlmAuth; (void)oauth2Bearer; (void)parallel; (void)parallelMax;
+    (void)noSessionid; (void)ntlmAuth; (void)parallel; (void)parallelMax;
     (void)pathAsIs; (void)pinnedpubkey; (void)post301; (void)post302; (void)post303;
     (void)preproxy; (void)progressBar; (void)proto; (void)protoDefault; (void)protoRedir;
     (void)proxy1; (void)proxyAnyauth; (void)proxyBasic; (void)proxyDigest; (void)proxyInsecure;
@@ -21862,7 +27634,7 @@ int Builtin_Http(wchar_t *args) {
     (void)tftpBlksizeVal; (void)tftpNoOptions; (void)timeCond_; (void)tls13Ciphers; (void)tlsauthtype;
     (void)tlsMax; (void)tlspassword; (void)tlsuser; (void)tlsv1; (void)tlsv1_; (void)tlsv11;
     (void)tlsv11_; (void)tlsv12; (void)tlsv12_; (void)tlsv13; (void)tlsv13_; (void)trace;
-    (void)traceAscii; (void)traceTime; (void)trEncoding; (void)unixSocket; (void)upload;
+    (void)traceAscii; (void)traceTime; (void)trEncoding; (void)upload;
     (void)urlFlag; (void)useAscii; (void)useAscii_; (void)useGet; (void)userFlag; (void)verbose_;
     (void)version; (void)versionOnly; (void)writeOut_; (void)xattr; (void)xml;
 
@@ -21905,9 +27677,12 @@ int Builtin_Http(wchar_t *args) {
             if (!methodExplicit) wcscpy_s(method, _countof(method), L"HEAD");
         } else if (wcscmp(token, L"-i") == 0 || wcscmp(token, L"--include") == 0) {
             includeHeaders = true;
-        } else if (wcscmp(token, L"-s") == 0 || wcscmp(token, L"--silent") == 0 || wcscmp(token, L"-sS") == 0) {
+        } else if (wcscmp(token, L"-s") == 0 ||
+                   wcscmp(token, L"--silent") == 0 ||
+                   wcscmp(token, L"-sS") == 0) {
             silent = true;
             showProgress = false;
+            if (wcscmp(token, L"-sS") == 0) showError = true;
         } else if (wcscmp(token, L"-v") == 0 || wcscmp(token, L"--verbose") == 0) {
             verbose = true;
         } else if (wcscmp(token, L"--no-progress") == 0) {
@@ -21998,6 +27773,7 @@ int Builtin_Http(wchar_t *args) {
                 wprintf(L"Error: -T requires an upload filename.\n");
                 return 1;
             }
+            if (!methodExplicit) wcscpy_s(method, _countof(method), L"PUT");
         } else if (wcscmp(token, L"-l") == 0 || wcscmp(token, L"--list-only") == 0) {
             listOnly = true;
         } else if (wcscmp(token, L"-B") == 0 || wcscmp(token, L"--use-ascii") == 0) {
@@ -22407,6 +28183,13 @@ int Builtin_Http(wchar_t *args) {
                 return 1;
             }
             noproxy = true;
+        } else if (wcscmp(token, L"--aws-sigv4") == 0) {
+            if (!ReadTokenEx(&cursor, awsSigv4Spec, _countof(awsSigv4Spec), true)) {
+                wprintf(L"Error: --aws-sigv4 requires a provider spec (e.g. aws:amz:us-east-1:s3).\n");
+                return 1;
+            }
+        } else if (wcscmp(token, L"--k8s-incluster") == 0) {
+            k8sIncluster = true;
         } else if (wcscmp(token, L"--oauth2-bearer") == 0) {
             if (!ReadTokenEx(&cursor, oauth2Token, _countof(oauth2Token), true)) {
                 wprintf(L"Error: --oauth2-bearer requires a token.\n");
@@ -22817,10 +28600,8 @@ int Builtin_Http(wchar_t *args) {
     }
 
     if (versionOnly || version) {
-        wprintf(L"curl 8.4.0 (Windows) libcurl/8.4.0 Schannel zlib/1.3 WinIDN\n"
-                L"Release-Date: 2023-10-11\n"
-                L"Protocols: dict file ftp ftps http https imap imaps pop3 pop3s smtp smtps telnet tftp\n"
-                L"Features: AsynchDNS HSTS HTTPS-proxy IDN IPv6 Largefile SSPI SSL threadsafe Unicode\n");
+        wprintf(L"CommandCore curl-compatible HTTP client %s\n"
+                L"Protocols: http https (WinINet backend)\n", CMDC_VERSION);
         return 0;
     }
 
@@ -22890,15 +28671,68 @@ int Builtin_Http(wchar_t *args) {
         return 0;
     }
 
+    if (upload || parallel || retry || parallelMax != 0 || tlsv1 || tlsv11 || tlsv12 || tlsv13 ||
+        sslv2 || sslv3 || tlsauthtype || tlsMax || anyAuth || digestAuth || ntlmAuth ||
+        negotiateAuth || basicAuth) {
+        fwprintf(stderr, L"curl: one or more requested options are not supported by the CommandCore HTTP backend\n");
+        return 2;
+    }
+
     if (!url[0] && urlFlag && urlVal[0]) {
         wcscpy_s(url, _countof(url), urlVal);
     }
     if (!userPass[0] && userFlag && userVal[0]) {
         wcscpy_s(userPass, _countof(userPass), userVal);
     }
+    if (k8sIncluster) {
+        wchar_t saTokenPath[MAX_PATH_LEN] = L"\\var\\run\\secrets\\kubernetes.io\\serviceaccount\\token";
+        const wchar_t *sysDrive = _wgetenv(L"SystemDrive");
+        wchar_t altSaPath[MAX_PATH_LEN] = {0};
+        if (sysDrive && *sysDrive) {
+            swprintf_s(altSaPath, _countof(altSaPath), L"%s\\var\\run\\secrets\\kubernetes.io\\serviceaccount\\token", sysDrive);
+        }
+        FILE *tf = NULL;
+        if (_wfopen_s(&tf, saTokenPath, L"rt") != 0 || !tf) {
+            if (altSaPath[0]) _wfopen_s(&tf, altSaPath, L"rt");
+        }
+        if (tf) {
+            char tokA[2048] = {0};
+            size_t tn = fread(tokA, 1, sizeof(tokA) - 1, tf);
+            fclose(tf);
+            while (tn > 0 && (tokA[tn - 1] == '\r' || tokA[tn - 1] == '\n' || tokA[tn - 1] == ' ')) {
+                tokA[--tn] = '\0';
+            }
+            if (tn > 0) {
+                MultiByteToWideChar(CP_UTF8, 0, tokA, -1, oauth2Token, (int)_countof(oauth2Token));
+                oauth2Bearer = true;
+            }
+        }
+        if (url[0] == L'/') {
+            const wchar_t *kHost = _wgetenv(L"KUBERNETES_SERVICE_HOST");
+            const wchar_t *kPort = _wgetenv(L"KUBERNETES_SERVICE_PORT");
+            if (kHost && *kHost) {
+                wchar_t fullK8s[2048];
+                swprintf_s(fullK8s, _countof(fullK8s), L"https://%s:%s%s",
+                           kHost, (kPort && *kPort) ? kPort : L"443", url);
+                wcscpy_s(url, _countof(url), fullK8s);
+            }
+        }
+    }
     if (!url[0]) {
         fwprintf(stderr, L"curl: try 'curl --help' for more information\n");
         return 2;
+    }
+    if (useGet && hasPostData) {
+        size_t urlLen = wcslen(url);
+        size_t dataLen = wcslen(postDataW);
+        if (urlLen + dataLen + 2 >= _countof(url)) {
+            fwprintf(stderr, L"curl: URL is too long after applying -G\n");
+            return 3;
+        }
+        wcscat_s(url, _countof(url), wcschr(url, L'?') ? L"&" : L"?");
+        wcscat_s(url, _countof(url), postDataW);
+        wcscpy_s(method, _countof(method), L"GET");
+        hasPostData = false;
     }
 
     bool isHttps = false;
@@ -22996,6 +28830,11 @@ int Builtin_Http(wchar_t *args) {
     if (userAgentFlag && userAgentVal[0]) {
         wcscpy_s(userAgent, _countof(userAgent), userAgentVal);
     }
+    wchar_t credentialHost[512] = {0};
+    wcscpy_s(credentialHost, _countof(credentialHost), host);
+    WORD credentialPort = port;
+    bool credentialHttps = isHttps;
+
     DWORD accessType = proxy[0] ? 3 /* INTERNET_OPEN_TYPE_PROXY */ : 0 /* INTERNET_OPEN_TYPE_PRECONFIG */;
     LPVOID hSession = pOpen(userAgent, accessType, proxy[0] ? proxy : NULL, NULL, 0);
     if (!hSession) {
@@ -23092,15 +28931,7 @@ int Builtin_Http(wchar_t *args) {
         }
 
         /* Set authentication if specified */
-        if (userPass[0]) {
-            wchar_t *colon = wcschr(userPass, L':');
-            if (colon) {
-                *colon = L'\0';
-                pSetOpt(hSession, 40, userPass, (DWORD)(wcslen(userPass) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_USERNAME */
-                pSetOpt(hSession, 41, colon + 1, (DWORD)(wcslen(colon + 1) + 1) * sizeof(wchar_t)); /* INTERNET_OPTION_PASSWORD */
-                *colon = L':'; /* Restore */
-            }
-        }
+        ApplyRequestCredentials(pSetOpt, hReq, userPass);
     }
 
     /* Build request headers */
@@ -23140,6 +28971,12 @@ int Builtin_Http(wchar_t *args) {
         wcscat_s(customHeaders, _countof(customHeaders), cookieData);
         wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
     }
+    if (oauth2Bearer && oauth2Token[0] &&
+        wcslen(customHeaders) + wcslen(oauth2Token) + 25 < _countof(customHeaders)) {
+        wcscat_s(customHeaders, _countof(customHeaders), L"Authorization: Bearer ");
+        wcscat_s(customHeaders, _countof(customHeaders), oauth2Token);
+        wcscat_s(customHeaders, _countof(customHeaders), L"\r\n");
+    }
     if (compressed && wcslen(customHeaders) + 36 < _countof(customHeaders)) {
         wcscat_s(customHeaders, _countof(customHeaders), L"Accept-Encoding: gzip, deflate, br\r\n");
     }
@@ -23167,9 +29004,93 @@ int Builtin_Http(wchar_t *args) {
             }
         }
     }
+    if (uploadFile[0]) {
+        if (hasPostData) {
+            free(utf8Body);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr,
+                     L"curl: cannot combine --upload-file with request data\n");
+            return 2;
+        }
+        FILE *upload = NULL;
+        if (_wfopen_s(&upload, uploadFile, L"rb") != 0 || !upload) {
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr, L"curl: cannot open upload file: %s\n", uploadFile);
+            return 26;
+        }
+        if (_fseeki64(upload, 0, SEEK_END) != 0) {
+            fclose(upload);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            return 26;
+        }
+        long long uploadSize = _ftelli64(upload);
+        if (uploadSize < 0 || (unsigned long long)uploadSize > MAXDWORD ||
+            _fseeki64(upload, 0, SEEK_SET) != 0) {
+            fclose(upload);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr, L"curl: upload file is too large\n");
+            return 63;
+        }
+        utf8Body = (char *)malloc(uploadSize ? (size_t)uploadSize : 1);
+        if (!utf8Body ||
+            fread(utf8Body, 1, (size_t)uploadSize, upload) !=
+                (size_t)uploadSize) {
+            free(utf8Body);
+            fclose(upload);
+            pClose(hReq);
+            pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            fwprintf(stderr, L"curl: failed to read upload file\n");
+            return 26;
+        }
+        fclose(upload);
+        bodyLen = (DWORD)uploadSize;
+        hasPostData = true;
+    }
 
-    LPCWSTR hdrPtr = customHeaders[0] ? customHeaders : NULL;
-    DWORD hdrLen = customHeaders[0] ? (DWORD)wcslen(customHeaders) : 0;
+    if (awsSigv4Spec[0]) {
+        if (!ApplyAwsSigV4Headers(awsSigv4Spec, method, host, port, urlPath,
+                                  utf8Body, bodyLen, userPass,
+                                  customHeaders, _countof(customHeaders))) {
+            free(utf8Body);
+            if (hReq) pClose(hReq);
+            if (hConnect) pClose(hConnect);
+            pClose(hSession);
+            FreeLibrary(hInet);
+            return 1;
+        }
+    }
+
+    if (unixSocket && unixSocketPath[0]) {
+        int pipeRc = ExecuteNamedPipeHttpRequest(unixSocketPath, method, host, urlPath,
+                                                 customHeaders, utf8Body, bodyLen,
+                                                 outPath, includeHeaders, headOnly,
+                                                 failOnError, silent);
+        free(utf8Body);
+        if (hReq) pClose(hReq);
+        if (hConnect) pClose(hConnect);
+        pClose(hSession);
+        FreeLibrary(hInet);
+        return pipeRc;
+    }
+
+    wchar_t requestHeaders[4096] = {0};
+    wcscpy_s(requestHeaders, _countof(requestHeaders), customHeaders);
+    LPCWSTR hdrPtr = requestHeaders[0] ? requestHeaders : NULL;
+    DWORD hdrLen = requestHeaders[0] ? (DWORD)wcslen(requestHeaders) : 0;
 
     /* Handle redirects manually for cross-protocol support */
     int redirectCount = 0;
@@ -23261,6 +29182,10 @@ redirect_loop:
             pSetOpt(hReq, 65, &httpDecoding, sizeof(httpDecoding));
             DWORD redirectPolicy = 1; /* INTERNET_OPTION_REDIRECT_POLICY_NEVER */
             pSetOpt(hReq, 88, &redirectPolicy, sizeof(redirectPolicy));
+            if (credentialHttps == isHttps && credentialPort == port &&
+                _wcsicmp(credentialHost, host) == 0) {
+                ApplyRequestCredentials(pSetOpt, hReq, userPass);
+            }
         }
     }
 
@@ -23283,10 +29208,6 @@ redirect_loop:
         }
         return (err == 12007) ? 6 : (err == 12029 ? 7 : 35);
     }
-    free(utf8Body);
-    utf8Body = NULL;
-    bodyLen = 0;
-
     /* Check for redirect */
     if (followRedirects && pQueryInfo) {
         wchar_t statusBuf[64] = {0};
@@ -23301,10 +29222,31 @@ redirect_loop:
                         pClose(hReq);
                         pClose(hConnect);
                         pClose(hSession);
+                        free(utf8Body);
                         FreeLibrary(hInet);
                         if (!silent) wprintf(L"curl: Too many redirects (%d)\n", maxRedirects);
                         return 47; /* curl's too many redirects exit code */
                     }
+                    bool oldHttps = isHttps;
+                    wchar_t oldHost[512];
+                    WORD oldPort = port;
+                    wcscpy_s(oldHost, _countof(oldHost), host);
+                    bool isAbsoluteRedirect =
+                        _wcsnicmp(location, L"http://", 7) == 0 ||
+                        _wcsnicmp(location, L"https://", 8) == 0;
+                    bool newHttps = _wcsnicmp(location, L"https://", 8) == 0;
+                    if (oldHttps && isAbsoluteRedirect && !newHttps) {
+                        pClose(hReq);
+                        pClose(hConnect);
+                        pClose(hSession);
+                        free(utf8Body);
+                        FreeLibrary(hInet);
+                        if (!silent || showError) {
+                            fwprintf(stderr, L"curl: (47) Refusing HTTPS-to-HTTP redirect\n");
+                        }
+                        return 47;
+                    }
+
                     redirectCount++;
                     if (location[0] == L'/') {
                         swprintf_s(currentUrl, _countof(currentUrl), L"%s://%s:%u%s",
@@ -23320,6 +29262,35 @@ redirect_loop:
                         FreeLibrary(hInet);
                         if (!silent || showError) fwprintf(stderr, L"curl: (1) Unsupported redirect protocol: %s\n", location);
                         return 1;
+                    }
+                    const wchar_t *originP = currentUrl;
+                    if (_wcsnicmp(originP, L"https://", 8) == 0) originP += 8;
+                    else if (_wcsnicmp(originP, L"http://", 7) == 0) originP += 7;
+                    const wchar_t *originSlash = wcschr(originP, L'/');
+                    size_t originHostLen = originSlash ? (size_t)(originSlash - originP) : wcslen(originP);
+                    wchar_t originHostPort[512] = {0};
+                    wcsncpy_s(originHostPort, _countof(originHostPort), originP,
+                              originHostLen < _countof(originHostPort) ? originHostLen : _countof(originHostPort) - 1);
+                    wchar_t *originAt = wcschr(originHostPort, L'@');
+                    wchar_t *originHost = originAt ? originAt + 1 : originHostPort;
+                    wchar_t *originColon = wcschr(originHost, L':');
+                    WORD newPort = newHttps || (!isAbsoluteRedirect && oldHttps) ? 443 : 80;
+                    if (originColon) {
+                        *originColon = L'\0';
+                        newPort = (WORD)_wtoi(originColon + 1);
+                    }
+                    bool originChanged = oldHttps != (newHttps || (!isAbsoluteRedirect && oldHttps)) ||
+                                         _wcsicmp(oldHost, originHost) != 0 || oldPort != newPort;
+                    if (originChanged) {
+                        FilterRedirectHeaders(customHeaders, requestHeaders, _countof(requestHeaders));
+                        hdrPtr = requestHeaders[0] ? requestHeaders : NULL;
+                        hdrLen = requestHeaders[0] ? (DWORD)wcslen(requestHeaders) : 0;
+                    }
+                    if (!methodExplicit &&
+                        (statusCode == 303 ||
+                         ((statusCode == 301 || statusCode == 302) && _wcsicmp(method, L"POST") == 0))) {
+                        wcscpy_s(method, _countof(method), L"GET");
+                        bodyLen = 0;
                     }
                     if (verbose) {
                         wprintf(L"* Redirecting to %s\n", currentUrl);
@@ -23364,6 +29335,7 @@ redirect_loop:
         pClose(hReq);
         pClose(hConnect);
         pClose(hSession);
+        free(utf8Body);
         FreeLibrary(hInet);
         return 0;
     }
@@ -23378,6 +29350,7 @@ redirect_loop:
                 pClose(hReq);
                 pClose(hConnect);
                 pClose(hSession);
+                free(utf8Body);
                 FreeLibrary(hInet);
                 if (!silent || showError) {
                     fwprintf(stderr, L"curl: (22) The requested URL returned error: %d\n", statusCode);
@@ -23440,6 +29413,7 @@ redirect_loop:
             pClose(hReq);
             pClose(hConnect);
             pClose(hSession);
+            free(utf8Body);
             FreeLibrary(hInet);
             if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing received data to disk/application: %s\n", outPath);
             return 23;
@@ -23455,7 +29429,14 @@ redirect_loop:
     size_t carryLen = 0;
     DWORD bytesRead = 0;
     size_t totalBytes = 0;
-    while (!g_Interrupted && pRead(hReq, buf + carryLen, (DWORD)(sizeof(buf) - 1 - carryLen), &bytesRead) && bytesRead > 0) {
+    DWORD readError = ERROR_SUCCESS;
+    while (!g_Interrupted) {
+        bytesRead = 0;
+        if (!pRead(hReq, buf + carryLen, (DWORD)(sizeof(buf) - 1 - carryLen), &bytesRead)) {
+            readError = GetLastError();
+            break;
+        }
+        if (bytesRead == 0) break;
         totalBytes += bytesRead;
         if (outFile) {
             if (fwrite(buf + carryLen, 1, bytesRead, outFile) != bytesRead) {
@@ -23463,6 +29444,7 @@ redirect_loop:
                 pClose(hReq);
                 pClose(hConnect);
                 pClose(hSession);
+                free(utf8Body);
                 FreeLibrary(hInet);
                 if (!silent || showError) fwprintf(stderr, L"curl: (23) Failed writing body to %s\n", outPath);
                 return 23;
@@ -23527,6 +29509,22 @@ redirect_loop:
     if (!outFile && carryLen > 0) {
         /* Write remaining raw bytes without transcoding */
         fwrite(carry, 1, carryLen, stdout);
+    }
+    if (readError != ERROR_SUCCESS) {
+        if (outFile) {
+            fclose(outFile);
+            outFile = NULL;
+            DeleteFileW(outPath);
+        }
+        pClose(hReq);
+        pClose(hConnect);
+        pClose(hSession);
+        free(utf8Body);
+        FreeLibrary(hInet);
+        if (!silent || showError) {
+            fwprintf(stderr, L"curl: (56) Failure receiving network data (Error %lu)\n", readError);
+        }
+        return 56;
     }
 
     /* Final progress update */
@@ -23643,6 +29641,7 @@ redirect_loop:
     pClose(hReq);
     pClose(hConnect);
     pClose(hSession);
+    free(utf8Body);
     FreeLibrary(hInet);
     return 0;
 }
@@ -23654,6 +29653,405 @@ static bool g_VerifyOn = false;
 static bool g_BreakOn = true;
 
 static void FormatFloatResult(double val, int precision, wchar_t *out, size_t outSize);
+
+static CmdcPosixVariables *s_ShellVariables = NULL;
+static int s_SourceExecutionDepth = 0;
+
+static CmdcPosixVariables *ShellVariables(void) {
+    if (!s_ShellVariables) s_ShellVariables = CmdcPosixVariablesCreate();
+    return s_ShellVariables;
+}
+
+static wchar_t *DuplicateShellString(const wchar_t *value) {
+    if (!value) return NULL;
+    size_t length = wcslen(value);
+    if (length == (size_t)-1 || length > (SIZE_MAX / sizeof(*value)) - 1) {
+        return NULL;
+    }
+    wchar_t *copy = (wchar_t *)malloc((length + 1) * sizeof(*copy));
+    if (!copy) return NULL;
+    memcpy(copy, value, (length + 1) * sizeof(*copy));
+    return copy;
+}
+
+static bool ShellEnvironmentHas(const wchar_t *name) {
+    SetLastError(0);
+    DWORD length = GetEnvironmentVariableW(name, NULL, 0);
+    return length > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+}
+
+bool ShellVariableExists(const wchar_t *name) {
+    if (!name || !*name) return false;
+    if (s_ShellVariables &&
+        CmdcPosixVariablesIsTracked(s_ShellVariables, name)) {
+        return CmdcPosixVariablesExists(s_ShellVariables, name);
+    }
+    return ShellEnvironmentHas(name);
+}
+
+bool ShellVariableIsExported(const wchar_t *name) {
+    if (!name || !*name) return false;
+    if (s_ShellVariables &&
+        CmdcPosixVariablesIsTracked(s_ShellVariables, name)) {
+        return CmdcPosixVariablesIsExported(s_ShellVariables, name);
+    }
+    return ShellEnvironmentHas(name);
+}
+
+bool ShellGetVariable(const wchar_t *name, wchar_t *outValue, size_t outSize) {
+    if (!name || !*name || !outValue || outSize == 0) return false;
+    outValue[0] = L'\0';
+    if (s_ShellVariables &&
+        CmdcPosixVariablesIsTracked(s_ShellVariables, name)) {
+        const wchar_t *value =
+            CmdcPosixVariablesGet(s_ShellVariables, name);
+        if (!value) return false;
+        wcsncpy_s(outValue, outSize, value, _TRUNCATE);
+        return true;
+    }
+    SetLastError(0);
+    DWORD len = GetEnvironmentVariableW(name, outValue, (DWORD)outSize);
+    return len > 0 || (len == 0 && GetLastError() == ERROR_SUCCESS);
+}
+
+bool ShellSetVariable(const wchar_t *name, const wchar_t *value, bool forceExport) {
+    if (!name || !*name) return false;
+    CmdcPosixVariables *variables = ShellVariables();
+    bool inheritedExport = !CmdcPosixVariablesIsTracked(variables, name) &&
+                           ShellEnvironmentHas(name);
+    return variables != NULL &&
+           CmdcPosixVariablesSet(variables, name, value,
+                                 forceExport || inheritedExport);
+}
+
+void ShellMarkExported(const wchar_t *name) {
+    if (!name || !*name) return;
+    CmdcPosixVariables *variables = ShellVariables();
+    if (!variables) return;
+    if (!CmdcPosixVariablesExists(variables, name)) {
+        wchar_t value[MAX_CMD_LEN] = {0};
+        if (!ShellGetVariable(name, value, _countof(value))) return;
+        if (!ShellSetVariable(name, value, true)) return;
+    } else {
+        CmdcPosixVariablesExport(variables, name);
+    }
+}
+
+void ShellUnsetVariable(const wchar_t *name) {
+    if (!name || !*name) return;
+    CmdcPosixVariables *variables = ShellVariables();
+    bool exported = variables &&
+                    CmdcPosixVariablesIsTracked(variables, name)
+        ? CmdcPosixVariablesIsExported(variables, name)
+        : ShellEnvironmentHas(name);
+    if (variables) {
+        CmdcPosixVariablesUnsetWithExport(variables, name, exported);
+    }
+}
+
+static bool StoreScriptVariable(const wchar_t *name, const wchar_t *value) {
+    if (g_CurrentScript && g_CurrentScript->active &&
+        g_CurrentScript->isPosix) {
+        return ShellSetVariable(name, value, false);
+    }
+    return SetEnvironmentVariableW(name, value) != 0;
+}
+
+static void RemoveScriptVariable(const wchar_t *name) {
+    if (g_CurrentScript && g_CurrentScript->active &&
+        g_CurrentScript->isPosix) {
+        ShellUnsetVariable(name);
+    } else {
+        SetEnvironmentVariableW(name, NULL);
+    }
+}
+
+static bool ReadScriptVariable(const wchar_t *name, wchar_t *value,
+                               size_t valueCapacity) {
+    if (g_CurrentScript && g_CurrentScript->active &&
+        g_CurrentScript->isPosix) {
+        return ShellGetVariable(name, value, valueCapacity);
+    }
+    SetLastError(0);
+    DWORD length = GetEnvironmentVariableW(name, value, (DWORD)valueCapacity);
+    return length > 0 || (length == 0 && GetLastError() == ERROR_SUCCESS);
+}
+
+typedef struct ShellStateSnapshot {
+    CmdcPosixVariables *variables;
+    wchar_t *stateText;
+    wchar_t *directory;
+    wchar_t *trapExit;
+    wchar_t *trapInt;
+    wchar_t *trapErr;
+    bool hasScriptState;
+    bool isPosix;
+    bool errexit;
+    bool xtrace;
+    bool nounset;
+    bool pipefail;
+    bool delayedExpansion;
+} ShellStateSnapshot;
+
+static void DestroyShellStateSnapshot(ShellStateSnapshot *snapshot) {
+    if (!snapshot) return;
+    CmdcPosixVariablesDestroy(snapshot->variables);
+    free(snapshot->stateText);
+    free(snapshot);
+}
+
+void *ShellSaveVariableState(void) {
+    ShellStateSnapshot *snapshot = (ShellStateSnapshot *)calloc(1, sizeof(*snapshot));
+    if (!snapshot) return NULL;
+    if (s_ShellVariables) {
+        snapshot->variables = CmdcPosixVariablesClone(s_ShellVariables);
+        if (!snapshot->variables) {
+            DestroyShellStateSnapshot(snapshot);
+            return NULL;
+        }
+    }
+    DWORD directoryLength = GetCurrentDirectoryW(0, NULL);
+    bool hasScriptState =
+        g_CurrentScript && g_CurrentScript->active;
+    size_t trapExitLength = hasScriptState
+        ? wcslen(g_CurrentScript->trapExitCmd) + 1 : 0;
+    size_t trapIntLength = hasScriptState
+        ? wcslen(g_CurrentScript->trapIntCmd) + 1 : 0;
+    size_t trapErrLength = hasScriptState
+        ? wcslen(g_CurrentScript->trapErrCmd) + 1 : 0;
+    size_t stateCharacters = (size_t)directoryLength +
+                             trapExitLength + trapIntLength + trapErrLength;
+    if (stateCharacters > (size_t)-1 / sizeof(wchar_t)) {
+        DestroyShellStateSnapshot(snapshot);
+        return NULL;
+    }
+    if (stateCharacters) {
+        snapshot->stateText =
+            (wchar_t *)malloc(stateCharacters * sizeof(wchar_t));
+        if (!snapshot->stateText) {
+            DestroyShellStateSnapshot(snapshot);
+            return NULL;
+        }
+    }
+    wchar_t *cursor = snapshot->stateText;
+    if (directoryLength) {
+        snapshot->directory = cursor;
+        if (!GetCurrentDirectoryW(directoryLength, snapshot->directory)) {
+            DestroyShellStateSnapshot(snapshot);
+            return NULL;
+        }
+        cursor += directoryLength;
+    }
+    if (hasScriptState) {
+        snapshot->hasScriptState = true;
+        snapshot->isPosix = g_CurrentScript->isPosix;
+        snapshot->errexit = g_CurrentScript->errexit;
+        snapshot->xtrace = g_CurrentScript->xtrace;
+        snapshot->nounset = g_CurrentScript->nounset;
+        snapshot->pipefail = g_CurrentScript->pipefail;
+        snapshot->trapExit = cursor;
+        memcpy(cursor, g_CurrentScript->trapExitCmd,
+               trapExitLength * sizeof(*cursor));
+        cursor += trapExitLength;
+        snapshot->trapInt = cursor;
+        memcpy(cursor, g_CurrentScript->trapIntCmd,
+               trapIntLength * sizeof(*cursor));
+        cursor += trapIntLength;
+        snapshot->trapErr = cursor;
+        memcpy(cursor, g_CurrentScript->trapErrCmd,
+               trapErrLength * sizeof(*cursor));
+    }
+    snapshot->delayedExpansion = g_DelayedExpansion;
+    return snapshot;
+}
+
+void ShellRestoreVariableState(void *savedState) {
+    if (!savedState) return;
+    ShellStateSnapshot *snapshot = (ShellStateSnapshot *)savedState;
+    CmdcPosixVariablesDestroy(s_ShellVariables);
+    s_ShellVariables = snapshot->variables;
+    snapshot->variables = NULL;
+    if (snapshot->directory) SetCurrentDirectoryW(snapshot->directory);
+    g_DelayedExpansion = snapshot->delayedExpansion;
+    if (snapshot->hasScriptState && g_CurrentScript && g_CurrentScript->active) {
+        g_CurrentScript->isPosix = snapshot->isPosix;
+        g_CurrentScript->errexit = snapshot->errexit;
+        g_CurrentScript->xtrace = snapshot->xtrace;
+        g_CurrentScript->nounset = snapshot->nounset;
+        g_CurrentScript->pipefail = snapshot->pipefail;
+        wcscpy_s(g_CurrentScript->trapExitCmd,
+                 _countof(g_CurrentScript->trapExitCmd), snapshot->trapExit);
+        wcscpy_s(g_CurrentScript->trapIntCmd,
+                 _countof(g_CurrentScript->trapIntCmd), snapshot->trapInt);
+        wcscpy_s(g_CurrentScript->trapErrCmd,
+                 _countof(g_CurrentScript->trapErrCmd), snapshot->trapErr);
+    }
+    DestroyShellStateSnapshot(snapshot);
+}
+
+typedef struct ShellEnvironmentBuilder {
+    wchar_t **entries;
+    size_t count;
+    size_t capacity;
+    bool failed;
+} ShellEnvironmentBuilder;
+
+static const wchar_t *ShellEnvironmentEntryNameEnd(const wchar_t *entry) {
+    if (*entry == L'=') return wcschr(entry + 1, L'=');
+    return wcschr(entry, L'=');
+}
+
+static bool ShellEnvironmentNamesEqual(const wchar_t *entry,
+                                       const wchar_t *name) {
+    const wchar_t *end = ShellEnvironmentEntryNameEnd(entry);
+    if (!end) return false;
+    size_t nameLength = wcslen(name);
+    return (size_t)(end - entry) == nameLength &&
+           _wcsnicmp(entry, name, nameLength) == 0;
+}
+
+static bool ShellEnvironmentReserve(ShellEnvironmentBuilder *builder,
+                                    size_t needed) {
+    if (needed <= builder->capacity) return true;
+    size_t capacity = builder->capacity ? builder->capacity : 32;
+    while (capacity < needed) {
+        if (capacity > (size_t)-1 / 2) return false;
+        capacity *= 2;
+    }
+    if (capacity > (size_t)-1 / sizeof(*builder->entries)) return false;
+    wchar_t **entries = (wchar_t **)realloc(
+        builder->entries, capacity * sizeof(*entries));
+    if (!entries) return false;
+    builder->entries = entries;
+    builder->capacity = capacity;
+    return true;
+}
+
+static bool AddShellEnvironmentOverride(const wchar_t *name,
+                                        const wchar_t *value,
+                                        bool exported,
+                                        void *context) {
+    ShellEnvironmentBuilder *builder =
+        (ShellEnvironmentBuilder *)context;
+    if (!exported || builder->failed) return !builder->failed;
+
+    size_t match = builder->count;
+    for (size_t i = 0; i < builder->count; i++) {
+        if (ShellEnvironmentNamesEqual(builder->entries[i], name)) {
+            match = i;
+            break;
+        }
+    }
+    if (!value) {
+        if (match < builder->count) {
+            free(builder->entries[match]);
+            builder->count--;
+            if (match < builder->count) {
+                memmove(&builder->entries[match],
+                        &builder->entries[match + 1],
+                        (builder->count - match) *
+                            sizeof(*builder->entries));
+            }
+        }
+        return true;
+    }
+
+    size_t nameLength = wcslen(name);
+    size_t valueLength = wcslen(value);
+    if (nameLength > (SIZE_MAX / sizeof(wchar_t)) - valueLength - 2) {
+        builder->failed = true;
+        return false;
+    }
+    wchar_t *entry = (wchar_t *)malloc(
+        (nameLength + valueLength + 2) * sizeof(*entry));
+    if (!entry) {
+        builder->failed = true;
+        return false;
+    }
+    memcpy(entry, name, nameLength * sizeof(*entry));
+    entry[nameLength] = L'=';
+    memcpy(entry + nameLength + 1, value,
+           (valueLength + 1) * sizeof(*entry));
+    if (match < builder->count) {
+        free(builder->entries[match]);
+        builder->entries[match] = entry;
+    } else if (ShellEnvironmentReserve(builder, builder->count + 1)) {
+        builder->entries[builder->count++] = entry;
+    } else {
+        free(entry);
+        builder->failed = true;
+        return false;
+    }
+    return true;
+}
+
+static int CompareEnvironmentEntries(const void *left, const void *right) {
+    const wchar_t *a = *(const wchar_t *const *)left;
+    const wchar_t *b = *(const wchar_t *const *)right;
+    return _wcsicmp(a, b);
+}
+
+LPWCH ShellCreateProcessEnvironment(void) {
+    ShellEnvironmentBuilder builder = {0};
+    LPWCH source = GetEnvironmentStringsW();
+    if (!source) return NULL;
+    for (LPWCH entry = source; *entry; entry += wcslen(entry) + 1) {
+        wchar_t *copy = DuplicateShellString(entry);
+        if (!copy || !ShellEnvironmentReserve(&builder, builder.count + 1)) {
+            free(copy);
+            builder.failed = true;
+            break;
+        }
+        builder.entries[builder.count++] = copy;
+    }
+    FreeEnvironmentStringsW(source);
+    if (!builder.failed && s_ShellVariables) {
+        CmdcPosixVariablesVisitOverrides(
+            s_ShellVariables, AddShellEnvironmentOverride, &builder);
+    }
+    if (builder.failed) {
+        for (size_t i = 0; i < builder.count; i++) {
+            free(builder.entries[i]);
+        }
+        free(builder.entries);
+        return NULL;
+    }
+
+    qsort(builder.entries, builder.count, sizeof(*builder.entries),
+          CompareEnvironmentEntries);
+    size_t characters = 1;
+    for (size_t i = 0; i < builder.count; i++) {
+        size_t length = wcslen(builder.entries[i]) + 1;
+        if (characters > (size_t)-1 - length) {
+            builder.failed = true;
+            break;
+        }
+        characters += length;
+    }
+    if (builder.failed ||
+        characters > (size_t)-1 / sizeof(wchar_t)) {
+        for (size_t i = 0; i < builder.count; i++) free(builder.entries[i]);
+        free(builder.entries);
+        return NULL;
+    }
+    LPWCH block = (LPWCH)malloc(characters * sizeof(*block));
+    if (block) {
+        wchar_t *cursor = block;
+        for (size_t i = 0; i < builder.count; i++) {
+            size_t length = wcslen(builder.entries[i]) + 1;
+            memcpy(cursor, builder.entries[i], length * sizeof(*cursor));
+            cursor += length;
+        }
+        *cursor = L'\0';
+    }
+    for (size_t i = 0; i < builder.count; i++) free(builder.entries[i]);
+    free(builder.entries);
+    return block;
+}
+
+void ShellDestroyProcessEnvironment(LPWCH environment) {
+    free(environment);
+}
 
 static bool CaptureCommandOutputToFile(const wchar_t *subCmd, wchar_t *outTempFile, size_t maxPathLen) {
     (void)maxPathLen;
@@ -23677,7 +30075,12 @@ static bool CaptureCommandOutputToFile(const wchar_t *subCmd, wchar_t *outTempFi
 
         wchar_t cmdCopy[MAX_CMD_LEN] = {0};
         wcscpy_s(cmdCopy, MAX_CMD_LEN, subCmd);
+        void *shellState = ShellSaveVariableState();
+        wchar_t savedDirectory[MAX_PATH_LEN] = {0};
+        GetCurrentDirectoryW(_countof(savedDirectory), savedDirectory);
         ExecuteCommand(cmdCopy);
+        if (savedDirectory[0]) SetCurrentDirectoryW(savedDirectory);
+        ShellRestoreVariableState(shellState);
 
         fflush(stdout);
         _dup2(savedStdout, _fileno(stdout));
@@ -23783,7 +30186,14 @@ static DWORD WINAPI ProcSubServerThread(LPVOID param) {
 
 bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_t outPipePathCap) {
     if (!subCmd || !outPipePath || outPipePathCap == 0) return false;
-    if (s_ActiveProcSubCount >= MAX_PROC_SUBS) return false;
+    size_t idx = MAX_PROC_SUBS;
+    for (size_t i = 0; i < MAX_PROC_SUBS; i++) {
+        if (!s_ActiveProcSubs[i].hThread && s_ActiveProcSubs[i].hPipe == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == MAX_PROC_SUBS) return false;
 
     wchar_t tempFile[MAX_PATH_LEN] = {0};
     if (!CaptureCommandOutputToFile(subCmd, tempFile, _countof(tempFile))) {
@@ -23841,7 +30251,7 @@ bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_
         return false;
     }
 
-    size_t idx = s_ActiveProcSubCount++;
+    if (idx >= s_ActiveProcSubCount) s_ActiveProcSubCount = idx + 1;
     s_ActiveProcSubs[idx].hPipe = hPipe;
     s_ActiveProcSubs[idx].outputBuffer = buffer;
     s_ActiveProcSubs[idx].outputSize = fileSize;
@@ -23851,11 +30261,16 @@ bool StartProcessSubstitution(const wchar_t *subCmd, wchar_t *outPipePath, size_
     s_ActiveProcSubs[idx].hThread = CreateThread(NULL, 0, ProcSubServerThread, &s_ActiveProcSubs[idx], 0, NULL);
     if (!s_ActiveProcSubs[idx].hThread) {
         CloseHandle(hPipe);
-        s_ActiveProcSubs[idx].hPipe = INVALID_HANDLE_VALUE;
+        s_ActiveProcSubs[idx].hPipe = NULL;
         LocalFree(sd);
         s_ActiveProcSubs[idx].pSd = NULL;
         if (buffer) free(buffer);
-        s_ActiveProcSubCount--;
+        s_ActiveProcSubs[idx].outputBuffer = NULL;
+        while (s_ActiveProcSubCount > 0 &&
+               !s_ActiveProcSubs[s_ActiveProcSubCount - 1].hThread &&
+               s_ActiveProcSubs[s_ActiveProcSubCount - 1].hPipe == 0) {
+            s_ActiveProcSubCount--;
+        }
         return false;
     }
     return true;
@@ -23891,8 +30306,10 @@ void CleanupProcessSubstitutions(void) {
             }
             DWORD waitRes = WaitForSingleObject(s_ActiveProcSubs[i].hThread, 5000);
             threadDone = (waitRes == WAIT_OBJECT_0);
-            CloseHandle(s_ActiveProcSubs[i].hThread);
-            s_ActiveProcSubs[i].hThread = NULL;
+            if (threadDone) {
+                CloseHandle(s_ActiveProcSubs[i].hThread);
+                s_ActiveProcSubs[i].hThread = NULL;
+            }
         }
         if (threadDone) {
             if (s_ActiveProcSubs[i].hPipe != INVALID_HANDLE_VALUE) {
@@ -23907,9 +30324,14 @@ void CleanupProcessSubstitutions(void) {
                 LocalFree(s_ActiveProcSubs[i].pSd);
                 s_ActiveProcSubs[i].pSd = NULL;
             }
+            s_ActiveProcSubs[i].hPipe = NULL;
         }
     }
-    s_ActiveProcSubCount = 0;
+    while (s_ActiveProcSubCount > 0 &&
+           !s_ActiveProcSubs[s_ActiveProcSubCount - 1].hThread &&
+           s_ActiveProcSubs[s_ActiveProcSubCount - 1].hPipe == 0) {
+        s_ActiveProcSubCount--;
+    }
 }
 
 static void CaptureCommandOutput(const wchar_t *subCmd, wchar_t *outBuf, size_t outCap) {
@@ -24075,6 +30497,21 @@ static bool EvaluatePathModifiers(const wchar_t *mod, size_t modLen, const wchar
     return true;
 }
 
+static void SetScriptArg(ScriptContext *ctx, size_t idx, const wchar_t *val) {
+    if (!ctx || idx >= MAX_SCRIPT_ARGS) return;
+    free(ctx->args[idx]);
+    ctx->args[idx] = val ? _wcsdup(val) : NULL;
+}
+
+static void FreeScriptContext(ScriptContext *ctx) {
+    if (!ctx) return;
+    for (size_t i = 0; i < MAX_SCRIPT_ARGS; i++) {
+        free(ctx->args[i]);
+        ctx->args[i] = NULL;
+    }
+    free(ctx);
+}
+
 static bool EvaluateScriptParamModifier(const wchar_t *mod, size_t modLen, int argIndex, wchar_t *outBuf, size_t outSize) {
     if (!g_CurrentScript || !g_CurrentScript->active) return false;
     if (argIndex < 0 || argIndex > 9) return false;
@@ -24133,14 +30570,13 @@ static bool EvaluateVariableValue(const wchar_t *rawSpec, wchar_t *outBuf, size_
         if (cmdl) wcscpy_s(baseVal, _countof(baseVal), cmdl);
         found = true;
     } else {
-        DWORD len = GetEnvironmentVariableW(varName, baseVal, _countof(baseVal));
-        if (len > 0 && len < _countof(baseVal)) {
+        if (ShellGetVariable(varName, baseVal, _countof(baseVal))) {
             found = true;
         } else if (_wcsicmp(varName, L"HOME") == 0) {
-            len = GetEnvironmentVariableW(L"USERPROFILE", baseVal, _countof(baseVal));
+            DWORD len = GetEnvironmentVariableW(L"USERPROFILE", baseVal, _countof(baseVal));
             if (len > 0 && len < _countof(baseVal)) found = true;
         } else if (_wcsicmp(varName, L"USER") == 0) {
-            len = GetEnvironmentVariableW(L"USERNAME", baseVal, _countof(baseVal));
+            DWORD len = GetEnvironmentVariableW(L"USERNAME", baseVal, _countof(baseVal));
             if (len > 0 && len < _countof(baseVal)) found = true;
         }
     }
@@ -24479,6 +30915,100 @@ static void ApplyCaseConversion(wchar_t *val, int caseOp, const wchar_t *pattern
     }
 }
 
+static bool AppendExpansionChar(wchar_t *dst, size_t dstSize, size_t *position,
+                                wchar_t ch) {
+    if (!dst || !position || *position + 1 >= dstSize) return false;
+    dst[(*position)++] = ch;
+    return true;
+}
+
+static bool AppendInsideDoubleQuoted(wchar_t *dst, size_t dstSize,
+                                     size_t *position, const wchar_t *value) {
+    size_t slashes = 0;
+    for (const wchar_t *p = value; ; p++) {
+        if (*p == L'\\') {
+            slashes++;
+            continue;
+        }
+        if (*p == L'\0') {
+            for (size_t n = 0; n < slashes * 2; n++) {
+                if (!AppendExpansionChar(dst, dstSize, position, L'\\')) return false;
+            }
+            return true;
+        }
+        if (*p == L'\"') {
+            for (size_t n = 0; n < slashes * 2 + 1; n++) {
+                if (!AppendExpansionChar(dst, dstSize, position, L'\\')) return false;
+            }
+        } else {
+            for (size_t n = 0; n < slashes; n++) {
+                if (!AppendExpansionChar(dst, dstSize, position, L'\\')) return false;
+            }
+        }
+        if (!AppendExpansionChar(dst, dstSize, position, *p)) return false;
+        slashes = 0;
+    }
+}
+
+static bool AppendQuotedField(wchar_t *dst, size_t dstSize, size_t *position,
+                              const wchar_t *value, size_t length) {
+    if (!AppendExpansionChar(dst, dstSize, position, L'\"')) return false;
+    wchar_t field[MAX_CMD_LEN] = {0};
+    if (length >= _countof(field)) return false;
+    wmemcpy(field, value, length);
+    if (!AppendInsideDoubleQuoted(dst, dstSize, position, field)) return false;
+    return AppendExpansionChar(dst, dstSize, position, L'\"');
+}
+
+static bool IfsIsWhitespace(wchar_t ch, const wchar_t *ifs) {
+    return (ch == L' ' || ch == L'\t' || ch == L'\n') &&
+           wcschr(ifs, ch) != NULL;
+}
+
+static bool AppendUnquotedExpansion(wchar_t *dst, size_t dstSize,
+                                    size_t *position, const wchar_t *value) {
+    if (!value || !*value) return true;
+
+    wchar_t configuredIfs[MAX_CMD_LEN] = {0};
+    const wchar_t *ifs = L" \t\n";
+    if (ShellGetVariable(L"IFS", configuredIfs, _countof(configuredIfs))) {
+        ifs = configuredIfs;
+    }
+
+    const wchar_t *field = value;
+    bool emitted = false;
+    while (*field) {
+        while (*field && wcschr(ifs, *field) != NULL) {
+            if (IfsIsWhitespace(*field, ifs)) {
+                while (*field && IfsIsWhitespace(*field, ifs)) field++;
+                break;
+            }
+            field++;
+        }
+        if (!*field) break;
+
+        const wchar_t *end = field;
+        while (*end && wcschr(ifs, *end) == NULL) end++;
+        if (emitted && !AppendExpansionChar(dst, dstSize, position, L' ')) return false;
+        if (!AppendQuotedField(dst, dstSize, position, field,
+                               (size_t)(end - field))) return false;
+        emitted = true;
+        field = end;
+    }
+    return true;
+}
+
+static __declspec(thread) bool s_StructuredPosixExpansion = false;
+static __declspec(thread) bool s_DeferBatchDelayedExpansion = false;
+
+void ExpandPosixCommandVariables(const wchar_t *src, wchar_t *dst,
+                                 size_t dstSize) {
+    bool previous = s_StructuredPosixExpansion;
+    s_StructuredPosixExpansion = true;
+    ExpandDualVariables(src, dst, dstSize);
+    s_StructuredPosixExpansion = previous;
+}
+
 void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
     if (!src || !dst || dstSize == 0) return;
     static __declspec(thread) int s_ExpandDepth = 0;
@@ -24592,8 +31122,10 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
             if (si + 1 < len && g_CurrentScript && g_CurrentScript->active) {
                 if (src[si + 1] >= L'0' && src[si + 1] <= L'9') {
                     const wchar_t *argVal = g_CurrentScript->args[src[si + 1] - L'0'];
-                    for (size_t k = 0; argVal[k] && di < dstSize - 1; k++) {
-                        dst[di++] = argVal[k];
+                    if (argVal) {
+                        for (size_t k = 0; argVal[k] && di < dstSize - 1; k++) {
+                            dst[di++] = argVal[k];
+                        }
                     }
                     si += 2;
                     continue;
@@ -24625,7 +31157,8 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                 si = next + 1;
                 continue;
             }
-        } else if (src[si] == L'!' && g_DelayedExpansion) {
+        } else if (src[si] == L'!' && g_DelayedExpansion &&
+                   !s_DeferBatchDelayedExpansion) {
             size_t next = si + 1;
             while (next < len && src[next] != L'!' && !iswspace(src[next])) next++;
             if (next < len && src[next] == L'!' && next > si + 1) {
@@ -24896,7 +31429,7 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                         swprintf_s(lenKey, _countof(lenKey), L"%s__CMDC_LEN", arrBase);
                         wchar_t lenVal[32] = {0};
                         long long arrLen = 0;
-                        if (GetEnvironmentVariableW(lenKey, lenVal, _countof(lenVal)) > 0) {
+                        if (ReadScriptVariable(lenKey, lenVal, _countof(lenVal))) {
                             arrLen = _wtoll(lenVal);
                         }
                         if (isLength) {
@@ -24909,9 +31442,8 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                                 wchar_t elemKey[160];
                                 swprintf_s(elemKey, _countof(elemKey), L"%s[%lld]", arrBase, ai);
                                 wchar_t elemVal[MAX_CMD_LEN] = {0};
-                                SetLastError(0);
-                                DWORD el = GetEnvironmentVariableW(elemKey, elemVal, _countof(elemVal));
-                                if (el > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+                                if (ReadScriptVariable(elemKey, elemVal,
+                                                       _countof(elemVal))) {
                                     if (pos > 0 && pos + 1 < MAX_CMD_LEN) val[pos++] = L' ';
                                     for (size_t c = 0; elemVal[c] && pos + 1 < MAX_CMD_LEN; c++) {
                                         val[pos++] = elemVal[c];
@@ -24931,9 +31463,8 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                         }
                         wchar_t elemKey[160];
                         swprintf_s(elemKey, _countof(elemKey), L"%s[%lld]", arrBase, idxNum);
-                        SetLastError(0);
-                        DWORD gLen = GetEnvironmentVariableW(elemKey, val, MAX_CMD_LEN);
-                        if (gLen > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+                        if (ReadScriptVariable(elemKey, val,
+                                               _countof(val))) {
                             isDefined = true;
                         }
                     }
@@ -24953,17 +31484,17 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                     size_t argIdx = (size_t)(actualName[0] - L'0');
                     if (argIdx == 0) {
                         isDefined = true;
-                        if (g_CurrentScript && g_CurrentScript->active) {
+                        if (g_CurrentScript && g_CurrentScript->active && g_CurrentScript->args[0]) {
                             wcscpy_s(val, MAX_CMD_LEN, g_CurrentScript->args[0]);
                         }
                     } else if (g_CurrentScript && g_CurrentScript->active && argIdx <= g_CurrentScript->argCount) {
-                        wcscpy_s(val, MAX_CMD_LEN, g_CurrentScript->args[argIdx]);
+                        if (g_CurrentScript->args[argIdx]) {
+                            wcscpy_s(val, MAX_CMD_LEN, g_CurrentScript->args[argIdx]);
+                        }
                         isDefined = true;
                     }
                 } else {
-                    SetLastError(0);
-                    DWORD gLen = GetEnvironmentVariableW(actualName, val, MAX_CMD_LEN);
-                    if (gLen > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+                    if (ShellGetVariable(actualName, val, MAX_CMD_LEN)) {
                         isDefined = true;
                     } else {
                         if (_wcsicmp(actualName, L"HOME") == 0) {
@@ -24998,7 +31529,7 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                             if (IsReadonlyVar(actualName)) {
                                 fwprintf(stderr, L"sh: %s: readonly variable\n", actualName);
                             } else {
-                                SetEnvironmentVariableW(actualName, defaultVal);
+                                    ShellSetVariable(actualName, defaultVal, false);
                             }
                         }
                     }
@@ -25033,8 +31564,42 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
                     }
                 }
 
-                for (size_t k = 0; val[k] && di < dstSize - 1; k++) {
-                    dst[di++] = val[k];
+                bool posixAt = g_CurrentScript && g_CurrentScript->active &&
+                               g_CurrentScript->isPosix &&
+                               s_StructuredPosixExpansion &&
+                               wcscmp(actualName, L"@") == 0;
+                if (posixAt) {
+                    if (g_CurrentScript->argCount == 0 && inDoubleQuotes) {
+                        if (!AppendExpansionChar(dst, dstSize, &di, L'\xFDD0')) break;
+                    } else {
+                        bool inserted = false;
+                        for (size_t i = 1; i <= g_CurrentScript->argCount; i++) {
+                            const wchar_t *arg = g_CurrentScript->args[i] ?
+                                                 g_CurrentScript->args[i] : L"";
+                            if (inDoubleQuotes) {
+                                if (inserted &&
+                                    (!AppendExpansionChar(dst, dstSize, &di, L'\"') ||
+                                     !AppendExpansionChar(dst, dstSize, &di, L' ') ||
+                                     !AppendExpansionChar(dst, dstSize, &di, L'\"'))) break;
+                                if (!AppendInsideDoubleQuoted(dst, dstSize, &di, arg)) break;
+                            } else {
+                                if (inserted &&
+                                    !AppendExpansionChar(dst, dstSize, &di, L' ')) break;
+                                if (!AppendUnquotedExpansion(dst, dstSize, &di, arg)) break;
+                            }
+                            inserted = true;
+                        }
+                    }
+                } else if (posixQuotes && s_StructuredPosixExpansion) {
+                    if (inDoubleQuotes) {
+                        if (!AppendInsideDoubleQuoted(dst, dstSize, &di, val)) break;
+                    } else if (!AppendUnquotedExpansion(dst, dstSize, &di, val)) {
+                        break;
+                    }
+                } else {
+                    for (size_t k = 0; val[k] && di < dstSize - 1; k++) {
+                        dst[di++] = val[k];
+                    }
                 }
                 si = bracket ? next + 1 : next;
                 continue;
@@ -25044,6 +31609,13 @@ void ExpandDualVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
     }
     dst[di] = L'\0';
     s_ExpandDepth--;
+}
+
+void ExpandBatchPercentVariables(const wchar_t *src, wchar_t *dst, size_t dstSize) {
+    bool previous = s_DeferBatchDelayedExpansion;
+    s_DeferBatchDelayedExpansion = true;
+    ExpandDualVariables(src, dst, dstSize);
+    s_DeferBatchDelayedExpansion = previous;
 }
 
 static wchar_t g_ReadonlyVars[128][128] = {{0}};
@@ -25060,10 +31632,6 @@ bool IsReadonlyVar(const wchar_t *name) {
     for (size_t i = 0; i < g_ReadonlyVarCount; i++) {
         if (wcscmp(g_ReadonlyVars[i], name) == 0) return true;
     }
-    wchar_t roEnv[160];
-    swprintf_s(roEnv, _countof(roEnv), L"__CMDC_RO_%s", name);
-    wchar_t dummy[8];
-    if (GetEnvironmentVariableW(roEnv, dummy, _countof(dummy)) > 0) return true;
     return false;
 }
 
@@ -25072,9 +31640,6 @@ void MarkReadonlyVar(const wchar_t *name) {
     if (g_ReadonlyVarCount < 128) {
         wcscpy_s(g_ReadonlyVars[g_ReadonlyVarCount++], 128, name);
     }
-    wchar_t roEnv[160];
-    swprintf_s(roEnv, _countof(roEnv), L"__CMDC_RO_%s", name);
-    SetEnvironmentVariableW(roEnv, L"1");
 }
 
 static int g_MathSuppressStore = 0;
@@ -25093,7 +31658,11 @@ static void MathStoreVar(const wchar_t *ident, long long v) {
     }
     wchar_t numBuf[64];
     swprintf_s(numBuf, _countof(numBuf), L"%lld", v);
-    SetEnvironmentVariableW(ident, numBuf);
+    if (g_CurrentScript && g_CurrentScript->active && g_CurrentScript->isPosix) {
+        ShellSetVariable(ident, numBuf, false);
+    } else {
+        SetEnvironmentVariableW(ident, numBuf);
+    }
 }
 
 static bool MathParsePrimary(const wchar_t **pp, long long *out) {
@@ -25124,7 +31693,7 @@ static bool MathParsePrimary(const wchar_t **pp, long long *out) {
             *pp = p;
             wchar_t envVal[128] = {0};
             long long v = 0;
-            if (GetEnvironmentVariableW(ident, envVal, _countof(envVal))) {
+            if (ShellGetVariable(ident, envVal, _countof(envVal))) {
                 ParseSignedInteger(envVal, &v);
             }
             v = isInc ? (v + 1) : (v - 1);
@@ -25177,7 +31746,7 @@ static bool MathParsePrimary(const wchar_t **pp, long long *out) {
         *pp = p;
         wchar_t envVal[128] = {0};
         long long v = 0;
-        if (GetEnvironmentVariableW(ident, envVal, _countof(envVal))) {
+        if (ShellGetVariable(ident, envVal, _countof(envVal))) {
             ParseSignedInteger(envVal, &v);
         }
         MathSkipWs(pp);
@@ -25451,7 +32020,7 @@ static bool MathParseAssign(const wchar_t **pp, long long *out) {
             if (!MathParseAssign(pp, &rhs)) return false;
             long long cur = 0;
             wchar_t envVal[128] = {0};
-            if (GetEnvironmentVariableW(ident, envVal, _countof(envVal))) {
+            if (ShellGetVariable(ident, envVal, _countof(envVal))) {
                 ParseSignedInteger(envVal, &cur);
             }
             if (op == L'=') cur = rhs;
@@ -25621,7 +32190,7 @@ static bool FloatParsePrimary(const wchar_t **pp, double *out) {
 
         /* Environment variable fallback */
         wchar_t envVal[128] = {0};
-        if (GetEnvironmentVariableW(ident, envVal, _countof(envVal))) {
+        if (ShellGetVariable(ident, envVal, _countof(envVal))) {
             wchar_t *end = NULL;
             double v = wcstod(envVal, &end);
             if (end != envVal) {
@@ -26425,7 +32994,19 @@ int Builtin_Echo(wchar_t *args) {
     } else if (_wcsicmp(args, L"on") == 0) {
         g_EchoOn = TRUE;
     } else {
-        wprintf(L"%s\n", args);
+        if (g_CurrentScript && g_CurrentScript->active && g_CurrentScript->isPosix) {
+            wchar_t *cursor = args;
+            wchar_t token[MAX_CMD_LEN] = {0};
+            bool first = true;
+            while (ReadTokenEx(&cursor, token, _countof(token), true)) {
+                if (!first) wprintf(L" ");
+                wprintf(L"%s", token);
+                first = false;
+            }
+            wprintf(L"\n");
+        } else {
+            wprintf(L"%s\n", args);
+        }
     }
     return 0;
 }
@@ -26478,12 +33059,12 @@ bool ParseAndExecuteArrayAssign(const wchar_t *line) {
         wchar_t lenKey[160];
         swprintf_s(lenKey, _countof(lenKey), L"%s__CMDC_LEN", arrName);
         wchar_t oldLenStr[32] = {0};
-        if (GetEnvironmentVariableW(lenKey, oldLenStr, _countof(oldLenStr)) > 0) {
+        if (ReadScriptVariable(lenKey, oldLenStr, _countof(oldLenStr))) {
             long long oldLen = _wtoll(oldLenStr);
             for (long long oi = 0; oi < oldLen; oi++) {
                 wchar_t elemKey[160];
                 swprintf_s(elemKey, _countof(elemKey), L"%s[%lld]", arrName, oi);
-                SetEnvironmentVariableW(elemKey, NULL);
+                RemoveScriptVariable(elemKey);
             }
         }
 
@@ -26498,12 +33079,12 @@ bool ParseAndExecuteArrayAssign(const wchar_t *line) {
             }
             wchar_t elemKey[160];
             swprintf_s(elemKey, _countof(elemKey), L"%s[%lld]", arrName, idx);
-            SetEnvironmentVariableW(elemKey, tok);
+            StoreScriptVariable(elemKey, tok);
             idx++;
         }
         wchar_t newLenStr[32];
         swprintf_s(newLenStr, _countof(newLenStr), L"%lld", idx);
-        SetEnvironmentVariableW(lenKey, newLenStr);
+        StoreScriptVariable(lenKey, newLenStr);
         g_LastExitCode = 0;
         return true;
     } else if (*p == L'[') {
@@ -26550,19 +33131,19 @@ bool ParseAndExecuteArrayAssign(const wchar_t *line) {
 
         wchar_t elemKey[160];
         swprintf_s(elemKey, _countof(elemKey), L"%s[%lld]", arrName, idx);
-        SetEnvironmentVariableW(elemKey, val);
+        StoreScriptVariable(elemKey, val);
 
         wchar_t lenKey[160];
         swprintf_s(lenKey, _countof(lenKey), L"%s__CMDC_LEN", arrName);
         wchar_t oldLenStr[32] = {0};
         long long oldLen = 0;
-        if (GetEnvironmentVariableW(lenKey, oldLenStr, _countof(oldLenStr)) > 0) {
+        if (ReadScriptVariable(lenKey, oldLenStr, _countof(oldLenStr))) {
             oldLen = _wtoll(oldLenStr);
         }
         if (idx + 1 > oldLen) {
             wchar_t newLenStr[32];
             swprintf_s(newLenStr, _countof(newLenStr), L"%lld", idx + 1);
-            SetEnvironmentVariableW(lenKey, newLenStr);
+            StoreScriptVariable(lenKey, newLenStr);
         }
         g_LastExitCode = 0;
         return true;
@@ -26570,12 +33151,38 @@ bool ParseAndExecuteArrayAssign(const wchar_t *line) {
     return false;
 }
 
+static bool PrintShellVariable(const wchar_t *name, const wchar_t *value,
+                               bool exported, void *context) {
+    (void)exported;
+    (void)context;
+    wprintf(L"%s=%s\n", name, value);
+    return true;
+}
+
 int Builtin_Set(wchar_t *args) {
     if (!args || wcslen(args) == 0) {
+        bool posix = g_CurrentScript && g_CurrentScript->active &&
+                     g_CurrentScript->isPosix;
+        if (posix && s_ShellVariables) {
+            CmdcPosixVariablesVisit(
+                s_ShellVariables, PrintShellVariable, NULL);
+        }
         LPWCH envBlock = GetEnvironmentStringsW();
         if (!envBlock) return 1;
         for (LPWCH var = envBlock; *var; var += wcslen(var) + 1) {
             if (wcsncmp(var, L"__CMDC_", 7) == 0 || wcsstr(var, L"__CMDC_LEN=") != NULL) continue;
+            if (posix && s_ShellVariables && var[0] != L'=') {
+                const wchar_t *equals = wcschr(var, L'=');
+                wchar_t name[1024] = {0};
+                size_t length = equals
+                    ? (size_t)(equals - var) : wcslen(var);
+                if (length > 0 && length < _countof(name)) {
+                    wmemcpy(name, var, length);
+                    if (CmdcPosixVariablesIsTracked(s_ShellVariables, name)) {
+                        continue;
+                    }
+                }
+            }
             wprintf(L"%s\n", var);
         }
         FreeEnvironmentStringsW(envBlock);
@@ -26665,7 +33272,7 @@ int Builtin_Set(wchar_t *args) {
             fwprintf(stderr, L"sh: %s: readonly variable\n", name);
             return 1;
         }
-        return SetEnvironmentVariableW(name, buf) ? 0 : 1;
+        return StoreScriptVariable(name, buf) ? 0 : 1;
     }
     if (_wcsnicmp(args, L"/a", 2) == 0 && iswspace(args[2])) {
         wchar_t *mathExpr = TrimWhitespace(args + 2);
@@ -26685,7 +33292,7 @@ int Builtin_Set(wchar_t *args) {
             }
             wchar_t numBuf[64];
             swprintf_s(numBuf, _countof(numBuf), L"%lld", val);
-            SetEnvironmentVariableW(name, numBuf);
+            StoreScriptVariable(name, numBuf);
             wprintf(L"%lld\n", val);
             return 0;
         } else {
@@ -26715,10 +33322,17 @@ int Builtin_Set(wchar_t *args) {
                 val++;
             }
         }
-        const wchar_t *envValToSet = (wcslen(val) > 0 || isPosixAssign) ? val : NULL;
-        if (!*name || !SetEnvironmentVariableW(name, envValToSet)) {
-            wprintf(L"Could not update environment variable.\n");
-            return 1;
+        if (isPosixAssign) {
+            if (!*name || !ShellSetVariable(name, val, false)) {
+                wprintf(L"Could not update shell variable.\n");
+                return 1;
+            }
+        } else {
+            const wchar_t *envValToSet = wcslen(val) > 0 ? val : NULL;
+            if (!*name || !SetEnvironmentVariableW(name, envValToSet)) {
+                wprintf(L"Could not update environment variable.\n");
+                return 1;
+            }
         }
     } else {
         wchar_t *prefix = TrimWhitespace(args);
@@ -26883,6 +33497,12 @@ int Builtin_Setlocal(wchar_t *args) {
         return 1;
     }
     frame->envSnapshot = copy;
+    frame->shellStateSnapshot = ShellSaveVariableState();
+    if (!frame->shellStateSnapshot) {
+        free(copy);
+        free(frame);
+        return 1;
+    }
     GetCurrentDirectoryW(MAX_PATH_LEN, frame->dirSnapshot);
     frame->delayedExpansionSnapshot = g_DelayedExpansion;
     frame->next = g_SetlocalStack;
@@ -26941,7 +33561,7 @@ int Builtin_Endlocal(void) {
     }
 
     SetCurrentDirectoryW(frame->dirSnapshot);
-    g_DelayedExpansion = frame->delayedExpansionSnapshot;
+    ShellRestoreVariableState(frame->shellStateSnapshot);
     free(frame->envSnapshot);
     free(frame);
     return 0;
@@ -26989,17 +33609,65 @@ int Builtin_Unset(wchar_t *args) {
         wchar_t lenKey[300];
         swprintf_s(lenKey, _countof(lenKey), L"%s__CMDC_LEN", name);
         wchar_t lenStr[32] = {0};
-        if (GetEnvironmentVariableW(lenKey, lenStr, _countof(lenStr)) > 0) {
+        if (ReadScriptVariable(lenKey, lenStr, _countof(lenStr))) {
             long long arrLen = _wtoll(lenStr);
             for (long long i = 0; i < arrLen; i++) {
                 wchar_t elemKey[300];
                 swprintf_s(elemKey, _countof(elemKey), L"%s[%lld]", name, i);
-                SetEnvironmentVariableW(elemKey, NULL);
+                RemoveScriptVariable(elemKey);
             }
-            SetEnvironmentVariableW(lenKey, NULL);
+            RemoveScriptVariable(lenKey);
         }
-        SetEnvironmentVariableW(name, NULL);
+        ShellUnsetVariable(name);
     } while (ReadTokenEx(&cursor, name, _countof(name), true));
+    return 0;
+}
+
+static bool PrintExportedShellVariable(const wchar_t *name,
+                                       const wchar_t *value,
+                                       bool exported,
+                                       void *context) {
+    (void)context;
+    if (exported && value) wprintf(L"export %s=%s\n", name, value);
+    return true;
+}
+
+int Builtin_Export(wchar_t *args) {
+    if (!args || !*TrimWhitespace(args)) {
+        LPWCH envBlock = GetEnvironmentStringsW();
+        if (s_ShellVariables) {
+            CmdcPosixVariablesVisitOverrides(
+                s_ShellVariables, PrintExportedShellVariable, NULL);
+        }
+        if (!envBlock) return s_ShellVariables ? 0 : 1;
+        for (LPWCH var = envBlock; *var; var += wcslen(var) + 1) {
+            if (var[0] == L'=') continue;
+            const wchar_t *equals = wcschr(var, L'=');
+            wchar_t name[1024] = {0};
+            size_t length = equals ? (size_t)(equals - var) : wcslen(var);
+            if (length == 0 || length >= _countof(name)) continue;
+            wmemcpy(name, var, length);
+            if (!s_ShellVariables ||
+                !CmdcPosixVariablesIsTracked(s_ShellVariables, name)) {
+                wprintf(L"export %s\n", var);
+            }
+        }
+        FreeEnvironmentStringsW(envBlock);
+        return 0;
+    }
+
+    wchar_t *cursor = TrimWhitespace(args);
+    wchar_t item[MAX_CMD_LEN] = {0};
+    while (ReadTokenEx(&cursor, item, _countof(item), true)) {
+        if (wcscmp(item, L"-p") == 0) continue;
+        wchar_t *eq = wcschr(item, L'=');
+        if (eq) {
+            *eq = L'\0';
+            if (!ShellSetVariable(item, eq + 1, true)) return 1;
+        } else {
+            ShellMarkExported(item);
+        }
+    }
     return 0;
 }
 
@@ -27007,7 +33675,7 @@ int Builtin_Readonly(wchar_t *args) {
     if (!args || !*TrimWhitespace(args)) {
         for (size_t i = 0; i < g_ReadonlyVarCount; i++) {
             wchar_t val[MAX_CMD_LEN] = {0};
-            GetEnvironmentVariableW(g_ReadonlyVars[i], val, _countof(val));
+            ShellGetVariable(g_ReadonlyVars[i], val, _countof(val));
             wprintf(L"readonly %s=\"%s\"\n", g_ReadonlyVars[i], val);
         }
         return 0;
@@ -27102,22 +33770,22 @@ int Builtin_Getopts(wchar_t *args) {
     size_t totalArgs = hasExplicit ? explicitCount : (g_CurrentScript && g_CurrentScript->active ? g_CurrentScript->argCount : 0);
 
     if ((size_t)optind > totalArgs || (!hasExplicit && (size_t)optind >= MAX_SCRIPT_ARGS)) {
-        SetEnvironmentVariableW(varName, L"?");
-        SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
+        StoreScriptVariable(varName, L"?");
+        RemoveScriptVariable(L"__CMDC_OPTPOS");
         return 1;
     }
 
-    const wchar_t *curArg = hasExplicit ? curArgBuf : g_CurrentScript->args[optind];
+    const wchar_t *curArg = hasExplicit ? curArgBuf : (g_CurrentScript->args[optind] ? g_CurrentScript->args[optind] : L"");
     if (curArg[0] != L'-' || curArg[1] == L'\0') {
-        SetEnvironmentVariableW(varName, L"?");
-        SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
+        StoreScriptVariable(varName, L"?");
+        RemoveScriptVariable(L"__CMDC_OPTPOS");
         return 1;
     }
     if (wcscmp(curArg, L"--") == 0) {
         swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 1);
-        SetEnvironmentVariableW(L"OPTIND", optindStr);
-        SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
-        SetEnvironmentVariableW(varName, L"?");
+        StoreScriptVariable(L"OPTIND", optindStr);
+        RemoveScriptVariable(L"__CMDC_OPTPOS");
+        StoreScriptVariable(varName, L"?");
         return 1;
     }
 
@@ -27131,19 +33799,19 @@ int Builtin_Getopts(wchar_t *args) {
     if (!osPtr || optChar == L':') {
         wchar_t chStr[4] = { optChar, L'\0' };
         if (silentErr) {
-            SetEnvironmentVariableW(L"OPTARG", chStr);
+            StoreScriptVariable(L"OPTARG", chStr);
         } else {
             wprintf(L"sh: illegal option -- %c\n", optChar);
-            SetEnvironmentVariableW(L"OPTARG", NULL);
+            RemoveScriptVariable(L"OPTARG");
         }
-        SetEnvironmentVariableW(varName, L"?");
+        StoreScriptVariable(varName, L"?");
         if (curArg[subpos + 1] != L'\0') {
             swprintf_s(subposStr, _countof(subposStr), L"%d", subpos + 1);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", subposStr);
+            StoreScriptVariable(L"__CMDC_OPTPOS", subposStr);
         } else {
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 1);
-            SetEnvironmentVariableW(L"OPTIND", optindStr);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
+            StoreScriptVariable(L"OPTIND", optindStr);
+            RemoveScriptVariable(L"__CMDC_OPTPOS");
         }
         return 0;
     }
@@ -27151,41 +33819,41 @@ int Builtin_Getopts(wchar_t *args) {
     wchar_t chStr[4] = { optChar, L'\0' };
     if (osPtr[1] == L':') {
         if (curArg[subpos + 1] != L'\0') {
-            SetEnvironmentVariableW(L"OPTARG", curArg + subpos + 1);
+            StoreScriptVariable(L"OPTARG", curArg + subpos + 1);
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 1);
-            SetEnvironmentVariableW(L"OPTIND", optindStr);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
-            SetEnvironmentVariableW(varName, chStr);
+            StoreScriptVariable(L"OPTIND", optindStr);
+            RemoveScriptVariable(L"__CMDC_OPTPOS");
+            StoreScriptVariable(varName, chStr);
         } else if ((size_t)(optind + 1) <= totalArgs && (hasExplicit || (size_t)(optind + 1) < MAX_SCRIPT_ARGS)) {
-            const wchar_t *nextArg = hasExplicit ? nextArgBuf : g_CurrentScript->args[optind + 1];
-            SetEnvironmentVariableW(L"OPTARG", nextArg);
+            const wchar_t *nextArg = hasExplicit ? nextArgBuf : (g_CurrentScript->args[optind + 1] ? g_CurrentScript->args[optind + 1] : L"");
+            StoreScriptVariable(L"OPTARG", nextArg);
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 2);
-            SetEnvironmentVariableW(L"OPTIND", optindStr);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
-            SetEnvironmentVariableW(varName, chStr);
+            StoreScriptVariable(L"OPTIND", optindStr);
+            RemoveScriptVariable(L"__CMDC_OPTPOS");
+            StoreScriptVariable(varName, chStr);
         } else {
             if (silentErr) {
-                SetEnvironmentVariableW(L"OPTARG", chStr);
-                SetEnvironmentVariableW(varName, L":");
+                StoreScriptVariable(L"OPTARG", chStr);
+                StoreScriptVariable(varName, L":");
             } else {
                 wprintf(L"sh: option requires an argument -- %c\n", optChar);
-                SetEnvironmentVariableW(L"OPTARG", NULL);
-                SetEnvironmentVariableW(varName, L"?");
+                RemoveScriptVariable(L"OPTARG");
+                StoreScriptVariable(varName, L"?");
             }
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 1);
-            SetEnvironmentVariableW(L"OPTIND", optindStr);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
+            StoreScriptVariable(L"OPTIND", optindStr);
+            RemoveScriptVariable(L"__CMDC_OPTPOS");
         }
     } else {
-        SetEnvironmentVariableW(L"OPTARG", NULL);
-        SetEnvironmentVariableW(varName, chStr);
+        RemoveScriptVariable(L"OPTARG");
+        StoreScriptVariable(varName, chStr);
         if (curArg[subpos + 1] != L'\0') {
             swprintf_s(subposStr, _countof(subposStr), L"%d", subpos + 1);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", subposStr);
+            StoreScriptVariable(L"__CMDC_OPTPOS", subposStr);
         } else {
             swprintf_s(optindStr, _countof(optindStr), L"%d", optind + 1);
-            SetEnvironmentVariableW(L"OPTIND", optindStr);
-            SetEnvironmentVariableW(L"__CMDC_OPTPOS", NULL);
+            StoreScriptVariable(L"OPTIND", optindStr);
+            RemoveScriptVariable(L"__CMDC_OPTPOS");
         }
     }
     return 0;
@@ -27310,33 +33978,40 @@ int Builtin_Shift(wchar_t *args) {
             if (numStr[0] == L'/' || numStr[0] == L'-') numStr++;
             if (iswdigit(numStr[0])) {
                 int n = _wtoi(numStr);
-                if (n >= 0 && n < MAX_SCRIPT_ARGS - 1) {
-                    startIdx = (size_t)n;
+                if (n < 0 || n > 8) {
+                    wprintf(L"Invalid shift start index: %d (expected 0-8).\n", n);
+                    return 1;
                 }
+                startIdx = (size_t)n;
             }
         }
     }
 
-    if (g_CurrentScript->argCount < startIdx) {
+    if (startIdx > 0 && startIdx > g_CurrentScript->argCount) {
         return 0;
     }
 
+    if (startIdx == 0 && g_CurrentScript->argCount == 0) {
+        return 0;
+    }
+
+    free(g_CurrentScript->args[startIdx]);
+    g_CurrentScript->args[startIdx] = NULL;
     for (size_t i = startIdx; i + 1 < MAX_SCRIPT_ARGS; i++) {
-        wcscpy_s(g_CurrentScript->args[i], MAX_CMD_LEN, g_CurrentScript->args[i + 1]);
+        g_CurrentScript->args[i] = g_CurrentScript->args[i + 1];
+        g_CurrentScript->args[i + 1] = NULL;
     }
-    g_CurrentScript->args[MAX_SCRIPT_ARGS - 1][0] = L'\0';
-    if (g_CurrentScript->argCount >= startIdx) {
-        g_CurrentScript->argCount--;
-    }
+    if (g_CurrentScript->argCount > 0) g_CurrentScript->argCount--;
 
     /* Reconstruct allArgs (%*) from args[1]..args[argCount] */
     g_CurrentScript->allArgs[0] = L'\0';
     for (size_t i = 1; i <= g_CurrentScript->argCount && i < MAX_SCRIPT_ARGS; i++) {
+        const wchar_t *a = g_CurrentScript->args[i] ? g_CurrentScript->args[i] : L"";
         size_t curLen = wcslen(g_CurrentScript->allArgs);
-        size_t argLen = wcslen(g_CurrentScript->args[i]);
+        size_t argLen = wcslen(a);
         if (curLen + (i > 1 ? 1 : 0) + argLen + 1 < MAX_CMD_LEN) {
             if (i > 1) wcscat_s(g_CurrentScript->allArgs, MAX_CMD_LEN, L" ");
-            wcscat_s(g_CurrentScript->allArgs, MAX_CMD_LEN, g_CurrentScript->args[i]);
+            wcscat_s(g_CurrentScript->allArgs, MAX_CMD_LEN, a);
         }
     }
 
@@ -27421,15 +34096,15 @@ int Builtin_Call(wchar_t *args, bool defaultPosix) {
         subCtx->currentLineNumber = initialLineNo;
         subCtx->fileHandle = f;
         wcscpy_s(subCtx->scriptPath, _countof(subCtx->scriptPath), g_CurrentScript->scriptPath);
-        wcscpy_s(subCtx->args[0], MAX_CMD_LEN, labelName);
+        SetScriptArg(subCtx, 0, labelName);
         if (rest && *rest) {
             wcscpy_s(subCtx->allArgs, MAX_CMD_LEN, rest);
             wchar_t *tokCur = subCtx->allArgs;
             wchar_t token[MAX_CMD_LEN];
-            while (ReadTokenEx(&tokCur, token, MAX_CMD_LEN, false)) {
+            while (ReadTokenEx(&tokCur, token, MAX_CMD_LEN, subCtx->isPosix)) {
                 if (subCtx->argCount + 1 < MAX_SCRIPT_ARGS) {
                     subCtx->argCount++;
-                    wcscpy_s(subCtx->args[subCtx->argCount], MAX_CMD_LEN, token);
+                    SetScriptArg(subCtx, subCtx->argCount, token);
                 }
             }
             wcscpy_s(subCtx->allArgs, MAX_CMD_LEN, rest);
@@ -27507,7 +34182,10 @@ int Builtin_Call(wchar_t *args, bool defaultPosix) {
                         }
                     }
                     subCtx->gotoLabel[0] = L'\0';
-                    subRc = ExecuteCommand(blockBuf);
+                    wchar_t expandedBlock[MAX_CMD_LEN] = {0};
+                    ExpandBatchPercentVariables(blockBuf, expandedBlock,
+                                                _countof(expandedBlock));
+                    subRc = ExecuteCommand(expandedBlock);
                     free(blockBuf);
                     goto sub_check_label;
                 }
@@ -27576,7 +34254,7 @@ sub_check_label:
         }
 
         g_CurrentScript = prevScript;
-        free(subCtx);
+        FreeScriptContext(subCtx);
         fclose(f);
         s_CallDepth--;
         return subRc;
@@ -27597,7 +34275,9 @@ sub_check_label:
 
     size_t len = wcslen(scriptPath);
     bool isPosix = defaultPosix || (len > 3 && _wcsicmp(&scriptPath[len - 3], L".sh") == 0);
+    if (defaultPosix) s_SourceExecutionDepth++;
     int rc = ExecuteScript(scriptPath, rest, isPosix);
+    if (defaultPosix) s_SourceExecutionDepth--;
     s_CallDepth--;
     return rc;
 }
@@ -27931,10 +34611,11 @@ typedef struct LocalVarBackup {
     wchar_t name[256];
     wchar_t *origVal;
     bool existed;
+    bool exported;
 } LocalVarBackup;
 
 typedef struct FunctionFrame {
-    wchar_t args[MAX_SCRIPT_ARGS][MAX_CMD_LEN];
+    wchar_t *args[MAX_SCRIPT_ARGS];
     wchar_t allArgs[MAX_CMD_LEN];
     size_t argCount;
     LocalVarBackup locals[64];
@@ -27968,17 +34649,17 @@ int Builtin_Local(wchar_t *args) {
     if (name[0] && g_CurrentFunctionFrame->localCount < 64) {
         LocalVarBackup *bk = &g_CurrentFunctionFrame->locals[g_CurrentFunctionFrame->localCount++];
         wcscpy_s(bk->name, _countof(bk->name), name);
-        DWORD req = GetEnvironmentVariableW(name, NULL, 0);
-        if (req > 0) {
-            bk->origVal = (wchar_t *)calloc(req + 1, sizeof(wchar_t));
-            if (bk->origVal) GetEnvironmentVariableW(name, bk->origVal, req + 1);
-            bk->existed = true;
+        bk->exported = ShellVariableIsExported(name);
+        if (ShellVariableExists(name)) {
+            bk->origVal = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
+            if (bk->origVal) ShellGetVariable(name, bk->origVal, MAX_CMD_LEN);
+            bk->existed = bk->origVal != NULL;
         } else {
             bk->origVal = NULL;
             bk->existed = false;
         }
     }
-    SetEnvironmentVariableW(name, eq ? val : L"");
+    ShellSetVariable(name, eq ? val : L"", false);
     return 0;
 }
 
@@ -28192,21 +34873,29 @@ int ExecutePosixFor(const wchar_t *varName, const wchar_t *wordsStr, const wchar
 
     wchar_t expandedWords[MAX_CMD_LEN * 2] = {0};
     if (wordsStr && *wordsStr) {
-        ExpandDualVariables(wordsStr, expandedWords, _countof(expandedWords));
+        ExpandPosixCommandVariables(wordsStr, expandedWords,
+                                    _countof(expandedWords));
     } else {
         if (g_CurrentScript && g_CurrentScript->argCount > 0) {
             for (size_t i = 1; i <= g_CurrentScript->argCount && i < MAX_SCRIPT_ARGS; i++) {
+                const wchar_t *a = g_CurrentScript->args[i] ? g_CurrentScript->args[i] : L"";
                 size_t curLen = wcslen(expandedWords);
-                size_t argLen = wcslen(g_CurrentScript->args[i]);
+                size_t argLen = wcslen(a);
                 if (curLen + (i > 1 ? 1 : 0) + argLen + 1 < _countof(expandedWords)) {
                     if (i > 1) wcscat_s(expandedWords, _countof(expandedWords), L" ");
-                    wcscat_s(expandedWords, _countof(expandedWords), g_CurrentScript->args[i]);
+                    wcscat_s(expandedWords, _countof(expandedWords), a);
                 }
             }
         }
     }
 
-    wchar_t *cursor = expandedWords;
+    wchar_t expandedFields[MAX_CMD_LEN * 2] = {0};
+    if (!ExpandPosixCommandWords(expandedWords, expandedFields, _countof(expandedFields))) {
+        g_PosixLoopDepth--;
+        return 2;
+    }
+
+    wchar_t *cursor = expandedFields;
     wchar_t token[MAX_CMD_LEN];
 
     while (!g_Interrupted && ReadTokenEx(&cursor, token, _countof(token), true)) {
@@ -28234,7 +34923,7 @@ int ExecutePosixFor(const wchar_t *varName, const wchar_t *wordsStr, const wchar
                         wcscpy_s(fullPath, _countof(fullPath), fd.cFileName);
                     }
 
-                    SetEnvironmentVariableW(varName, fullPath);
+                    StoreScriptVariable(varName, fullPath);
                     g_PosixLoopBreak = false;
                     g_PosixLoopContinue = false;
 
@@ -28267,7 +34956,7 @@ int ExecutePosixFor(const wchar_t *varName, const wchar_t *wordsStr, const wchar
             }
         }
 
-        SetEnvironmentVariableW(varName, token);
+        StoreScriptVariable(varName, token);
         g_PosixLoopBreak = false;
         g_PosixLoopContinue = false;
 
@@ -28462,17 +35151,17 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
     frame->argCount = g_CurrentScript->argCount;
 
     for (size_t i = 1; i < MAX_SCRIPT_ARGS; i++) {
-        g_CurrentScript->args[i][0] = L'\0';
+        g_CurrentScript->args[i] = NULL;
     }
     g_CurrentScript->argCount = 0;
     if (args && *args) {
         wcscpy_s(g_CurrentScript->allArgs, _countof(g_CurrentScript->allArgs), args);
         wchar_t *cursor = g_CurrentScript->allArgs;
         wchar_t token[MAX_CMD_LEN];
-        while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, false)) {
+        while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, true)) {
             if (g_CurrentScript->argCount + 1 < MAX_SCRIPT_ARGS) {
                 g_CurrentScript->argCount++;
-                wcscpy_s(g_CurrentScript->args[g_CurrentScript->argCount], MAX_CMD_LEN, token);
+                SetScriptArg(g_CurrentScript, g_CurrentScript->argCount, token);
             }
         }
         wcscpy_s(g_CurrentScript->allArgs, _countof(g_CurrentScript->allArgs), args);
@@ -28498,20 +35187,24 @@ int ExecuteShellFunction(ShellFunction *fn, const wchar_t *args) {
     for (size_t i = frame->localCount; i > 0; i--) {
         LocalVarBackup *bk = &frame->locals[i - 1];
         if (bk->existed && bk->origVal) {
-            SetEnvironmentVariableW(bk->name, bk->origVal);
+            ShellSetVariable(bk->name, bk->origVal, bk->exported);
             free(bk->origVal);
         } else {
-            SetEnvironmentVariableW(bk->name, NULL);
+            ShellUnsetVariable(bk->name);
         }
     }
     g_CurrentFunctionFrame = frame->prev;
 
+    for (size_t i = 1; i < MAX_SCRIPT_ARGS; i++) {
+        free(g_CurrentScript->args[i]);
+        g_CurrentScript->args[i] = NULL;
+    }
     memcpy(g_CurrentScript->args, frame->args, sizeof(frame->args));
     memcpy(g_CurrentScript->allArgs, frame->allArgs, sizeof(frame->allArgs));
     g_CurrentScript->argCount = frame->argCount;
 
     if (createdSubCtx) {
-        free(g_CurrentScript);
+        FreeScriptContext(g_CurrentScript);
         g_CurrentScript = prevScript;
     }
 
@@ -28664,95 +35357,197 @@ static void ForRecursiveHelper(const wchar_t *baseDir, const wchar_t *pattern, c
     FindClose(h);
 }
 
-static int ExecuteForFIteration(const wchar_t *line, const wchar_t *forOpts, const wchar_t *varTok, const wchar_t *cmdTmpl) {
-    if (!line || !*line) return 0;
-
-    wchar_t delims[64] = L" \t";
-    const wchar_t *dPtr = wcsstr(forOpts, L"delims=");
-    if (dPtr) {
-        dPtr += 7;
-        size_t di = 0;
-        while (*dPtr && *dPtr != L'"' && di < _countof(delims) - 1) {
-            if (_wcsnicmp(dPtr, L" tokens=", 8) == 0 || _wcsnicmp(dPtr, L" eol=", 5) == 0 || _wcsnicmp(dPtr, L" skip=", 6) == 0) {
-                break;
-            }
-            delims[di++] = *dPtr++;
-        }
-        delims[di] = L'\0';
-    }
-
+typedef struct ForFOptions {
     int tokenIndices[32];
-    int tokenCount = 0;
-    const wchar_t *tPtr = wcsstr(forOpts, L"tokens=");
-    if (tPtr) {
-        tPtr += 7;
-        while (*tPtr && *tPtr != L' ' && *tPtr != L'"' && tokenCount < 32) {
-            if (iswdigit(*tPtr)) {
-                int tokNum = 0;
-                while (iswdigit(*tPtr)) {
-                    tokNum = tokNum * 10 + (*tPtr - L'0');
-                    tPtr++;
+    int tokenCount;
+    int skipLines;
+    wchar_t eol;
+    wchar_t delims[64];
+    bool usebackq;
+} ForFOptions;
+
+typedef struct ForFToken {
+    const wchar_t *start;
+    size_t length;
+} ForFToken;
+
+static bool ReadForFOptionValue(const wchar_t *options, const wchar_t *name,
+                                wchar_t *out, size_t outCount) {
+    if (!options || !name || !out || outCount == 0) return false;
+    out[0] = L'\0';
+    size_t nameLen = wcslen(name);
+    const wchar_t *cursor = options;
+    while (*cursor) {
+        while (*cursor && iswspace(*cursor)) cursor++;
+        if (!*cursor) break;
+        const wchar_t *start = cursor;
+        while (*cursor && !iswspace(*cursor)) cursor++;
+        size_t itemLen = (size_t)(cursor - start);
+        if (itemLen >= nameLen + 1 &&
+            _wcsnicmp(start, name, nameLen) == 0 &&
+            start[nameLen] == L'=') {
+            size_t valueLen = itemLen - nameLen - 1;
+            if (valueLen == 0 && _wcsicmp(name, L"delims") == 0) {
+                const wchar_t *trailing = cursor;
+                while (*trailing && iswspace(*trailing)) trailing++;
+                if (!*trailing && trailing > cursor) {
+                    wcscpy_s(out, outCount, L" ");
+                    return true;
                 }
-                tokenIndices[tokenCount++] = tokNum;
-            } else if (*tPtr == L'*') {
-                tokenIndices[tokenCount++] = -1;
-                tPtr++;
-            } else {
-                tPtr++;
             }
+            if (valueLen >= outCount) valueLen = outCount - 1;
+            wmemcpy(out, start + nameLen + 1, valueLen);
+            out[valueLen] = L'\0';
+            return true;
         }
-    } else {
-        tokenIndices[0] = 1;
-        tokenCount = 1;
     }
+    return false;
+}
 
-    wchar_t lineCopy[MAX_CMD_LEN];
-    wcscpy_s(lineCopy, _countof(lineCopy), line);
+static void ParseForFTokens(const wchar_t *spec, ForFOptions *options) {
+    options->tokenCount = 0;
+    const wchar_t *cursor = spec;
+    while (*cursor &&
+           (size_t)options->tokenCount < _countof(options->tokenIndices)) {
+        while (*cursor && (iswspace(*cursor) || *cursor == L',')) cursor++;
+        if (*cursor == L'*') {
+            options->tokenIndices[options->tokenCount++] = -1;
+            cursor++;
+            continue;
+        }
+        if (!iswdigit(*cursor)) {
+            cursor++;
+            continue;
+        }
+        int first = 0;
+        while (iswdigit(*cursor)) {
+            first = first * 10 + (*cursor++ - L'0');
+        }
+        int last = first;
+        if (*cursor == L'-') {
+            cursor++;
+            int parsedLast = 0;
+            while (iswdigit(*cursor)) {
+                parsedLast = parsedLast * 10 + (*cursor++ - L'0');
+            }
+            if (parsedLast >= first) last = parsedLast;
+        }
+        for (int value = first;
+             value <= last &&
+             (size_t)options->tokenCount < _countof(options->tokenIndices);
+             value++) {
+            options->tokenIndices[options->tokenCount++] = value;
+        }
+    }
+    if (options->tokenCount == 0) {
+        options->tokenIndices[0] = 1;
+        options->tokenCount = 1;
+    }
+}
 
-    wchar_t *tokensFound[64] = {0};
+static void ParseForFOptions(const wchar_t *rawOptions, ForFOptions *options) {
+    ZeroMemory(options, sizeof(*options));
+    wcscpy_s(options->delims, _countof(options->delims), L" \t");
+    options->eol = L';';
+    options->tokenIndices[0] = 1;
+    options->tokenCount = 1;
+
+    wchar_t value[MAX_CMD_LEN] = {0};
+    if (ReadForFOptionValue(rawOptions, L"tokens", value, _countof(value))) {
+        ParseForFTokens(value, options);
+    }
+    if (ReadForFOptionValue(rawOptions, L"delims", value, _countof(value))) {
+        wcscpy_s(options->delims, _countof(options->delims), value);
+    }
+    if (ReadForFOptionValue(rawOptions, L"skip", value, _countof(value))) {
+        options->skipLines = _wtoi(value);
+        if (options->skipLines < 0) options->skipLines = 0;
+    }
+    if (ReadForFOptionValue(rawOptions, L"eol", value, _countof(value))) {
+        options->eol = value[0];
+    }
+    options->usebackq = ContainsSubstring(rawOptions, L"usebackq", true);
+}
+
+static int ExecuteForFIteration(const wchar_t *line, const ForFOptions *options,
+                                const wchar_t *varTok, const wchar_t *cmdTmpl) {
+    if (!line || !options || !varTok || !cmdTmpl) return 1;
+
+    ForFToken tokens[64] = {{0}};
     int foundCount = 0;
-
-    wchar_t *p = lineCopy;
-    while (*p && foundCount < 64) {
-        while (*p && wcschr(delims, *p)) p++;
-        if (!*p) break;
-        tokensFound[foundCount++] = p;
-        while (*p && !wcschr(delims, *p)) p++;
-        if (*p) {
-            *p = L'\0';
-            p++;
-        }
+    const wchar_t *cursor = line;
+    while (*cursor && (size_t)foundCount < _countof(tokens)) {
+        while (*cursor && wcschr(options->delims, *cursor)) cursor++;
+        if (!*cursor) break;
+        const wchar_t *start = cursor;
+        while (*cursor && !wcschr(options->delims, *cursor)) cursor++;
+        tokens[foundCount].start = start;
+        tokens[foundCount].length = (size_t)(cursor - start);
+        foundCount++;
     }
+    if (foundCount == 0) return 0;
 
     wchar_t baseChar = L'\0';
-    size_t vLen = wcslen(varTok);
-    if (vLen > 0) baseChar = varTok[vLen - 1];
+    size_t varLen = wcslen(varTok);
+    if (varLen > 0) baseChar = varTok[varLen - 1];
     if (!baseChar) baseChar = L'i';
 
     wchar_t currentCmd[MAX_CMD_LEN];
     wcscpy_s(currentCmd, _countof(currentCmd), cmdTmpl);
-
-    for (int t = 0; t < tokenCount; t++) {
-        int idx = tokenIndices[t];
-        const wchar_t *val = L"";
-        if (idx == -1) {
-            if (foundCount > 0 && t > 0 && tokenIndices[t - 1] <= foundCount) {
-                val = tokensFound[tokenIndices[t - 1] - 1] + wcslen(tokensFound[tokenIndices[t - 1] - 1]) + 1;
-            } else if (foundCount > 0) {
-                val = line;
+    for (int optionIndex = 0; optionIndex < options->tokenCount; optionIndex++) {
+        int tokenIndex = options->tokenIndices[optionIndex];
+        const wchar_t *valueStart = L"";
+        size_t valueLength = 0;
+        if (tokenIndex > 0 && tokenIndex <= foundCount) {
+            valueStart = tokens[tokenIndex - 1].start;
+            valueLength = tokens[tokenIndex - 1].length;
+        } else if (tokenIndex == -1) {
+            int remainderIndex = 0;
+            if (optionIndex > 0) {
+                int previous = options->tokenIndices[optionIndex - 1];
+                if (previous > 0) remainderIndex = previous;
             }
-        } else if (idx > 0 && idx <= foundCount) {
-            val = tokensFound[idx - 1];
+            if (remainderIndex < foundCount) {
+                valueStart = tokens[remainderIndex].start;
+                valueLength = (size_t)((line + wcslen(line)) - valueStart);
+            }
         }
 
-        wchar_t curVar[8];
-        swprintf_s(curVar, _countof(curVar), L"%%%c", (wchar_t)(baseChar + t));
-        wchar_t nextCmd[MAX_CMD_LEN];
-        ReplaceLoopToken(currentCmd, curVar, val, nextCmd, _countof(nextCmd));
+        wchar_t value[MAX_CMD_LEN] = {0};
+        if (valueLength >= _countof(value)) valueLength = _countof(value) - 1;
+        wmemcpy(value, valueStart, valueLength);
+        value[valueLength] = L'\0';
+
+        wchar_t currentVar[8] = {0};
+        swprintf_s(currentVar, _countof(currentVar), L"%%%c",
+                   (wchar_t)(baseChar + optionIndex));
+        wchar_t nextCmd[MAX_CMD_LEN] = {0};
+        ReplaceLoopToken(currentCmd, currentVar, value,
+                         nextCmd, _countof(nextCmd));
         wcscpy_s(currentCmd, _countof(currentCmd), nextCmd);
     }
-
     return ExecuteCommand(currentCmd);
+}
+
+static int ExecuteForFStream(FILE *stream, const ForFOptions *options,
+                             const wchar_t *varTok, const wchar_t *cmdTmpl) {
+    int lastRc = 0;
+    int skipped = 0;
+    wchar_t line[MAX_CMD_LEN];
+    while (!ShouldAbortLoop() && fgetws(line, _countof(line), stream)) {
+        size_t length = wcslen(line);
+        while (length > 0 &&
+               (line[length - 1] == L'\r' || line[length - 1] == L'\n')) {
+            line[--length] = L'\0';
+        }
+        if (skipped < options->skipLines) {
+            skipped++;
+            continue;
+        }
+        if (!*line || (options->eol && line[0] == options->eol)) continue;
+        lastRc = ExecuteForFIteration(line, options, varTok, cmdTmpl);
+    }
+    return lastRc;
 }
 
 int Builtin_For(wchar_t *args) {
@@ -28883,8 +35678,21 @@ int Builtin_For(wchar_t *args) {
             wcscpy_s(flag, _countof(flag), L"/f");
             while (iswspace(*cursor)) cursor++;
             if (*cursor == L'"') {
-                ReadTokenEx(&cursor, forOpts, _countof(forOpts), true);
+                const wchar_t *optionStart = ++cursor;
+                const wchar_t *optionEnd = wcschr(cursor, L'"');
+                if (!optionEnd) {
+                    wprintf(L"Usage: for /f [\"options\"] %%v in (...) do <command>\n");
+                    return 1;
+                }
+                size_t optionLength = (size_t)(optionEnd - optionStart);
+                if (optionLength >= _countof(forOpts)) {
+                    optionLength = _countof(forOpts) - 1;
+                }
+                wmemcpy(forOpts, optionStart, optionLength);
+                forOpts[optionLength] = L'\0';
+                cursor = (wchar_t *)(optionEnd + 1);
             }
+            break;
         } else {
             cursor = save;
             break;
@@ -28906,11 +35714,13 @@ int Builtin_For(wchar_t *args) {
     }
     cursor++;
     wchar_t *closeParen = NULL;
-    bool inQ = false;
+    wchar_t quote = L'\0';
     for (wchar_t *sc = cursor; *sc; sc++) {
-        if (*sc == L'"' || *sc == L'\'') {
-            inQ = !inQ;
-        } else if (*sc == L')' && !inQ) {
+        if (quote) {
+            if (*sc == quote) quote = L'\0';
+        } else if (*sc == L'"' || *sc == L'\'' || *sc == L'`') {
+            quote = *sc;
+        } else if (*sc == L')') {
             closeParen = sc;
             break;
         }
@@ -28975,11 +35785,12 @@ int Builtin_For(wchar_t *args) {
 
     if (_wcsicmp(flag, L"/f") == 0) {
         wchar_t *content = TrimWhitespace(listBuf);
-        bool usebackq = ContainsSubstring(forOpts, L"usebackq", true);
+        ForFOptions parsedOptions;
+        ParseForFOptions(forOpts, &parsedOptions);
         bool isCmd = false;
         bool isLiteralStr = false;
 
-        if (usebackq) {
+        if (parsedOptions.usebackq) {
             if (content[0] == L'`') {
                 isCmd = true;
             } else if (content[0] == L'\'') {
@@ -29002,18 +35813,17 @@ int Builtin_For(wchar_t *args) {
                 if (clen > 1 && content[clen - 1] == endQuote) cmdLen--;
                 wcsncpy_s(subCmd, _countof(subCmd), content + 1, cmdLen);
                 wchar_t tempFile[MAX_PATH_LEN] = {0};
-                CaptureCommandOutputToFile(subCmd, tempFile, _countof(tempFile));
+                if (!CaptureCommandOutputToFile(subCmd, tempFile,
+                                                _countof(tempFile))) {
+                    return 1;
+                }
                 FILE *f = NULL;
                 if (_wfopen_s(&f, tempFile, L"rt, ccs=UTF-8") != 0 || !f) {
                     _wfopen_s(&f, tempFile, L"rt");
                 }
                 if (f) {
-                    wchar_t line[MAX_CMD_LEN];
-                    while (!ShouldAbortLoop() && fgetws(line, _countof(line), f)) {
-                        wchar_t *l = TrimWhitespace(line);
-                        if (!*l) continue;
-                        lastRc = ExecuteForFIteration(l, forOpts, varTok, cmdTmpl);
-                    }
+                    lastRc = ExecuteForFStream(f, &parsedOptions,
+                                               varTok, cmdTmpl);
                     fclose(f);
                 }
                 DeleteFileW(tempFile);
@@ -29026,7 +35836,11 @@ int Builtin_For(wchar_t *args) {
                 wchar_t endQuote = (content[0] == L'\'') ? L'\'' : L'"';
                 if (clen > 1 && content[clen - 1] == endQuote) strLen--;
                 wcsncpy_s(strBuf, _countof(strBuf), content + 1, strLen);
-                lastRc = ExecuteForFIteration(strBuf, forOpts, varTok, cmdTmpl);
+                if (parsedOptions.skipLines == 0 &&
+                    (!parsedOptions.eol || strBuf[0] != parsedOptions.eol)) {
+                    lastRc = ExecuteForFIteration(strBuf, &parsedOptions,
+                                                  varTok, cmdTmpl);
+                }
             }
         } else {
             wchar_t *fileCursor = content;
@@ -29042,12 +35856,8 @@ int Builtin_For(wchar_t *args) {
                     _wfopen_s(&f, curFile, L"rt");
                 }
                 if (f) {
-                    wchar_t line[MAX_CMD_LEN];
-                    while (!ShouldAbortLoop() && fgetws(line, _countof(line), f)) {
-                        wchar_t *l = TrimWhitespace(line);
-                        if (!*l) continue;
-                        lastRc = ExecuteForFIteration(l, forOpts, varTok, cmdTmpl);
-                    }
+                    lastRc = ExecuteForFStream(f, &parsedOptions,
+                                               varTok, cmdTmpl);
                     fclose(f);
                 }
             }
@@ -29731,15 +36541,15 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
         ctx->nounset = s_PendingShNounset;
         s_PendingShErrexit = s_PendingShXtrace = s_PendingShNounset = false;
         GetFullPathNameW(filepath, _countof(ctx->scriptPath), ctx->scriptPath, NULL);
-        wcscpy_s(ctx->args[0], MAX_CMD_LEN, filepath);
+        SetScriptArg(ctx, 0, filepath);
         if (scriptArgs && *scriptArgs) {
             wcscpy_s(ctx->allArgs, MAX_CMD_LEN, scriptArgs);
             wchar_t *cursor = ctx->allArgs;
             wchar_t token[MAX_CMD_LEN];
-            while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, false)) {
+            while (ReadTokenEx(&cursor, token, MAX_CMD_LEN, ctx->isPosix)) {
                 if (ctx->argCount + 1 < MAX_SCRIPT_ARGS) {
                     ctx->argCount++;
-                    wcscpy_s(ctx->args[ctx->argCount], MAX_CMD_LEN, token);
+                    SetScriptArg(ctx, ctx->argCount, token);
                 }
             }
             wcscpy_s(ctx->allArgs, MAX_CMD_LEN, scriptArgs);
@@ -30590,7 +37400,7 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                     g_LastExitCode = 1;
                     break;
                 }
-                lastExitCode = Builtin_Set(expandedExport);
+                lastExitCode = Builtin_Export(expandedExport);
                 g_LastExitCode = lastExitCode;
                 continue;
             }
@@ -30657,7 +37467,10 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                         }
                     }
                     if (ctx) ctx->gotoLabel[0] = L'\0';
-                    lastExitCode = ExecuteCommand(blockBuf);
+                    wchar_t expandedBlock[MAX_CMD_LEN] = {0};
+                    ExpandBatchPercentVariables(blockBuf, expandedBlock,
+                                                _countof(expandedBlock));
+                    lastExitCode = ExecuteCommand(expandedBlock);
                     free(blockBuf);
                     goto script_check_label;
                 }
@@ -30706,7 +37519,7 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                     GetTempPathW(_countof(tDir), tDir);
                     if (GetTempFileNameW(tDir, L"cch", 0, tempHeredocFile) != 0) {
                         FILE *fHd = NULL;
-                        if (_wfopen_s(&fHd, tempHeredocFile, L"w, ccs=UTF-8") == 0 && fHd) {
+                        if (_wfopen_s(&fHd, tempHeredocFile, L"wb") == 0 && fHd) {
                             wchar_t hdBuf[MAX_CMD_LEN];
                             while (GetNextScriptLine(f, &memCursor, hdBuf, MAX_CMD_LEN)) {
                                 if (ctx) ctx->currentLineNumber++;
@@ -30724,18 +37537,28 @@ static int ExecuteScriptCore(FILE *f, const wchar_t *memScript, const wchar_t *f
                                 if (!hdQuoted) {
                                     wchar_t expBuf[MAX_CMD_LEN] = {0};
                                     ExpandDualVariables(hdBuf, expBuf, MAX_CMD_LEN);
-                                    fputws(expBuf, fHd);
+                                    char *utf8 = CmdcWideToUtf8Alloc(expBuf);
+                                    if (utf8) {
+                                        fputs(utf8, fHd);
+                                        free(utf8);
+                                    }
                                 } else {
-                                    fputws(hdBuf, fHd);
+                                    char *utf8 = CmdcWideToUtf8Alloc(hdBuf);
+                                    if (utf8) {
+                                        fputs(utf8, fHd);
+                                        free(utf8);
+                                    }
                                 }
-                                fputws(L"\n", fHd);
+                                fputc('\n', fHd);
                             }
                             fclose(fHd);
 
                             size_t pfxLen = (size_t)(hdOp - line);
+                            if (pfxLen < MAX_CMD_LEN) {
+                                wcsncpy_s(heredocCmd, MAX_CMD_LEN, line, pfxLen);
+                            }
                             if (pfxLen < MAX_CMD_LEN &&
                                 swprintf_s(heredocCmd + pfxLen, MAX_CMD_LEN - pfxLen, L"< \"%s\" %s", tempHeredocFile, pD) >= 0) {
-                                wcsncpy_s(heredocCmd, MAX_CMD_LEN, line, pfxLen);
                                 line = heredocCmd;
                                 hasHeredoc = true;
                             } else {
@@ -30838,10 +37661,10 @@ script_check_label:
             if (g_SetlocalStack == prevFrame) break;
         }
         g_CurrentScript = prevScript;
-        free(ctx);
+        FreeScriptContext(ctx);
         fclose(f);
     } else if (createdCtx) {
-        free(ctx);
+        FreeScriptContext(ctx);
         g_CurrentScript = prevScript;
     }
 
@@ -30860,7 +37683,16 @@ int ExecuteScript(const wchar_t *filepath, const wchar_t *scriptArgs, bool isPos
             return 1;
         }
     }
-    return ExecuteScriptCore(f, NULL, filepath, scriptArgs, isPosix);
+    bool isolate = isPosix && g_CurrentScript && g_CurrentScript->active && s_SourceExecutionDepth == 0;
+    void *shellState = isolate ? ShellSaveVariableState() : NULL;
+    wchar_t savedDirectory[MAX_PATH_LEN] = {0};
+    if (isolate) GetCurrentDirectoryW(_countof(savedDirectory), savedDirectory);
+    int rc = ExecuteScriptCore(f, NULL, filepath, scriptArgs, isPosix);
+    if (isolate) {
+        if (savedDirectory[0]) SetCurrentDirectoryW(savedDirectory);
+        ShellRestoreVariableState(shellState);
+    }
+    return rc;
 }
 
 int ExecuteScriptFromMemory(const wchar_t *memScript, bool isPosix) {
@@ -30895,6 +37727,52 @@ int Builtin_Sh(wchar_t *args) {
         }
     }
     if (_wcsicmp(token, L"-c") == 0) {
+        const CmdcPosixArgv *commandArgv = CmdcCurrentCommandArgv();
+        if (commandArgv && CmdcPosixArgvCount(commandArgv) >= 3 &&
+            wcscmp(CmdcPosixArgvGet(commandArgv, 1), L"-c") == 0) {
+            wchar_t *cmdBuf = (wchar_t *)calloc(MAX_CMD_LEN * 2, sizeof(wchar_t));
+            if (!cmdBuf) return 1;
+            wcscpy_s(cmdBuf, MAX_CMD_LEN * 2,
+                     CmdcPosixArgvGet(commandArgv, 2));
+            ScriptContext *subCtx = (ScriptContext *)calloc(1, sizeof(ScriptContext));
+            if (!subCtx) {
+                free(cmdBuf);
+                return 1;
+            }
+            subCtx->active = true;
+            subCtx->isPosix = true;
+            subCtx->errexit = optErrexit;
+            subCtx->xtrace = optXtrace;
+            subCtx->nounset = optNounset;
+            wcscpy_s(subCtx->scriptPath, _countof(subCtx->scriptPath), L"sh -c");
+            SetScriptArg(subCtx, 0, CmdcPosixArgvCount(commandArgv) > 3
+                                      ? CmdcPosixArgvGet(commandArgv, 3)
+                                      : L"sh");
+            for (size_t i = 4; i < CmdcPosixArgvCount(commandArgv) &&
+                               i - 3 < MAX_SCRIPT_ARGS; i++) {
+                SetScriptArg(subCtx, i - 3,
+                             CmdcPosixArgvGet(commandArgv, i));
+                subCtx->argCount++;
+            }
+            ScriptContext *prevScript = g_CurrentScript;
+            void *shellState = prevScript && prevScript->active
+                                   ? ShellSaveVariableState() : NULL;
+            wchar_t savedDirectory[MAX_PATH_LEN] = {0};
+            if (prevScript && prevScript->active) {
+                GetCurrentDirectoryW(_countof(savedDirectory), savedDirectory);
+            }
+            g_CurrentScript = subCtx;
+            int rc = ExecuteScriptFromMemory(cmdBuf, true);
+            g_CurrentScript = prevScript;
+            FreeScriptContext(subCtx);
+            if (shellState) {
+                if (savedDirectory[0]) SetCurrentDirectoryW(savedDirectory);
+                ShellRestoreVariableState(shellState);
+            }
+            free(cmdBuf);
+            g_LastExitCode = rc;
+            return rc;
+        }
         wchar_t *pCmd = TrimWhitespace(cursor);
         if (!*pCmd) {
             wprintf(L"sh: -c requires an argument\n");
@@ -30932,16 +37810,16 @@ int Builtin_Sh(wchar_t *args) {
         subCtx->xtrace = optXtrace;
         subCtx->nounset = optNounset;
         wcscpy_s(subCtx->scriptPath, _countof(subCtx->scriptPath), L"sh -c");
-        wcscpy_s(subCtx->args[0], MAX_CMD_LEN, L"sh");
+        SetScriptArg(subCtx, 0, L"sh");
 
         if (restArgs && *restArgs) {
             wchar_t *aCur = restArgs;
             wchar_t aTok[MAX_CMD_LEN];
             if (ReadTokenEx(&aCur, aTok, _countof(aTok), true)) {
-                wcscpy_s(subCtx->args[0], MAX_CMD_LEN, aTok);
+                SetScriptArg(subCtx, 0, aTok);
                 size_t aIdx = 1;
                 while (aIdx < MAX_SCRIPT_ARGS && ReadTokenEx(&aCur, aTok, _countof(aTok), true)) {
-                    wcscpy_s(subCtx->args[aIdx], MAX_CMD_LEN, aTok);
+                    SetScriptArg(subCtx, aIdx, aTok);
                     size_t curAllLen = wcslen(subCtx->allArgs);
                     size_t aTokLen = wcslen(aTok);
                     if (curAllLen + (aIdx > 1 ? 1 : 0) + aTokLen + 1 < MAX_CMD_LEN) {
@@ -30955,10 +37833,17 @@ int Builtin_Sh(wchar_t *args) {
         }
 
         ScriptContext *prevScript = g_CurrentScript;
+        void *shellState = prevScript && prevScript->active ? ShellSaveVariableState() : NULL;
+        wchar_t savedDirectory[MAX_PATH_LEN] = {0};
+        if (prevScript && prevScript->active) GetCurrentDirectoryW(_countof(savedDirectory), savedDirectory);
         g_CurrentScript = subCtx;
         int rc = ExecuteScriptFromMemory(cmdBuf, true);
         g_CurrentScript = prevScript;
-        free(subCtx);
+        FreeScriptContext(subCtx);
+        if (shellState) {
+            if (savedDirectory[0]) SetCurrentDirectoryW(savedDirectory);
+            ShellRestoreVariableState(shellState);
+        }
         free(cmdBuf);
         g_LastExitCode = rc;
         return rc;
@@ -32165,18 +39050,31 @@ int Builtin_Cedit(wchar_t *args) {
 /* COMMAND HISTORY SERVICES                                                  */
 /* ========================================================================= */
 
+void HistoryCleanup(void) {
+    for (size_t i = 0; i < HISTORY_SIZE; i++) {
+        free(g_CommandHistory[i]);
+        g_CommandHistory[i] = NULL;
+    }
+    g_HistoryStart = 0;
+    g_HistoryCount = 0;
+}
+
 void AddHistoryEntry(const wchar_t *cmd) {
     if (!cmd || !*cmd) return;
     if (g_HistoryCount > 0) {
         size_t lastSlot = (g_HistoryStart + g_HistoryCount - 1) % HISTORY_SIZE;
-        if (wcscmp(g_CommandHistory[lastSlot], cmd) == 0) return;
+        if (g_CommandHistory[lastSlot] && wcscmp(g_CommandHistory[lastSlot], cmd) == 0) return;
     }
+    wchar_t *copy = _wcsdup(cmd);
+    if (!copy) return;
     if (g_HistoryCount < HISTORY_SIZE) {
         size_t slot = (g_HistoryStart + g_HistoryCount) % HISTORY_SIZE;
-        wcscpy_s(g_CommandHistory[slot], MAX_CMD_LEN, cmd);
+        free(g_CommandHistory[slot]);
+        g_CommandHistory[slot] = copy;
         g_HistoryCount++;
     } else {
-        wcscpy_s(g_CommandHistory[g_HistoryStart], MAX_CMD_LEN, cmd);
+        free(g_CommandHistory[g_HistoryStart]);
+        g_CommandHistory[g_HistoryStart] = copy;
         g_HistoryStart = (g_HistoryStart + 1) % HISTORY_SIZE;
     }
 }
@@ -32242,6 +39140,7 @@ void SaveHistoryFile(void) {
     if (_wfopen_s(&f, path, L"wt, ccs=UTF-8") != 0 || !f) return;
     for (size_t i = 0; i < g_HistoryCount; i++) {
         size_t slot = (g_HistoryStart + i) % HISTORY_SIZE;
+        if (!g_CommandHistory[slot]) continue;
         wchar_t masked[MAX_CMD_LEN];
         if (IsSensitiveHistoryLine(g_CommandHistory[slot], masked, _countof(masked))) {
             fputws(masked, f);
@@ -32257,8 +39156,7 @@ int Builtin_History(wchar_t *args) {
     if (args) {
         wchar_t *trimmed = TrimWhitespace(args);
         if (_wcsicmp(trimmed, L"-c") == 0 || _wcsicmp(trimmed, L"/c") == 0) {
-            g_HistoryCount = 0;
-            g_HistoryStart = 0;
+            HistoryCleanup();
             SaveHistoryFile();
             wprintf(L"Command history cleared.\n");
             return 0;
@@ -32267,11 +39165,15 @@ int Builtin_History(wchar_t *args) {
             long long entryNum = 0;
             if (ParseSignedInteger(TrimWhitespace(trimmed + 3), &entryNum) && entryNum >= 1 && (size_t)entryNum <= g_HistoryCount) {
                 size_t delIdx = (size_t)entryNum - 1;
+                size_t delSlot = (g_HistoryStart + delIdx) % HISTORY_SIZE;
+                free(g_CommandHistory[delSlot]);
                 for (size_t i = delIdx; i + 1 < g_HistoryCount; i++) {
                     size_t s1 = (g_HistoryStart + i) % HISTORY_SIZE;
                     size_t s2 = (g_HistoryStart + i + 1) % HISTORY_SIZE;
-                    wcscpy_s(g_CommandHistory[s1], MAX_CMD_LEN, g_CommandHistory[s2]);
+                    g_CommandHistory[s1] = g_CommandHistory[s2];
                 }
+                size_t lastSlot = (g_HistoryStart + g_HistoryCount - 1) % HISTORY_SIZE;
+                g_CommandHistory[lastSlot] = NULL;
                 g_HistoryCount--;
                 SaveHistoryFile();
                 return 0;
@@ -32285,7 +39187,9 @@ int Builtin_History(wchar_t *args) {
             size_t start = (g_HistoryCount > (size_t)n) ? (g_HistoryCount - (size_t)n) : 0;
             for (size_t i = start; i < g_HistoryCount; i++) {
                 size_t slot = (g_HistoryStart + i) % HISTORY_SIZE;
-                wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+                if (g_CommandHistory[slot]) {
+                    wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+                }
             }
             return 0;
         }
@@ -32293,7 +39197,9 @@ int Builtin_History(wchar_t *args) {
 
     for (size_t i = 0; i < g_HistoryCount; i++) {
         size_t slot = (g_HistoryStart + i) % HISTORY_SIZE;
-        wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+        if (g_CommandHistory[slot]) {
+            wprintf(L"%5zu  %s\n", i + 1, g_CommandHistory[slot]);
+        }
     }
     return 0;
 }
@@ -32969,7 +39875,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
                 bool nextFound = false;
                 for (size_t i = searchHistIdx; i > 0; i--) {
                     size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                    if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                    if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                         searchHistIdx = i - 1;
                         wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                         foundMatch = true;
@@ -32981,7 +39887,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
                     /* Wrap around from top */
                     for (size_t i = g_HistoryCount; i > searchHistIdx + 1; i--) {
                         size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                        if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                        if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                             searchHistIdx = i - 1;
                             wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                             foundMatch = true;
@@ -33025,7 +39931,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
                 if (searchLen > 0) {
                     for (size_t i = g_HistoryCount; i > 0; i--) {
                         size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                        if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                        if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                             searchHistIdx = i - 1;
                             wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                             foundMatch = true;
@@ -33069,7 +39975,7 @@ static bool RunReverseHistorySearch(wchar_t *outBuf, size_t *pLen, size_t *pCurP
             foundMatch = false;
             for (size_t i = g_HistoryCount; i > 0; i--) {
                 size_t slot = (g_HistoryStart + i - 1) % HISTORY_SIZE;
-                if (CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
+                if (g_CommandHistory[slot] && CaseInsensitiveSubStr(g_CommandHistory[slot], searchTerm) != NULL) {
                     searchHistIdx = i - 1;
                     wcscpy_s(matchedCmd, MAX_CMD_LEN, g_CommandHistory[slot]);
                     foundMatch = true;
@@ -33190,7 +40096,7 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     while (cand > 0) {
                         cand--;
                         size_t slot = (g_HistoryStart + cand) % HISTORY_SIZE;
-                        if (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0) {
+                        if (g_CommandHistory[slot] && (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0)) {
                             histIdx = cand;
                             found = true;
                             break;
@@ -33199,7 +40105,9 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     if (found) {
                         if (!useConsole) ClearVisualLine(curPos, len);
                         size_t slot = (g_HistoryStart + histIdx) % HISTORY_SIZE;
-                        wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        if (g_CommandHistory[slot]) {
+                            wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        }
                         len = wcslen(outBuf);
                         curPos = len;
                         if (useConsole) {
@@ -33217,7 +40125,7 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     while (cand + 1 < g_HistoryCount) {
                         cand++;
                         size_t slot = (g_HistoryStart + cand) % HISTORY_SIZE;
-                        if (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0) {
+                        if (g_CommandHistory[slot] && (!hasPrefix || _wcsnicmp(g_CommandHistory[slot], prefixFilter, wcslen(prefixFilter)) == 0)) {
                             histIdx = cand;
                             found = true;
                             break;
@@ -33226,7 +40134,9 @@ bool ReadInteractiveLine(wchar_t *outBuf, size_t maxLen) {
                     if (!useConsole) ClearVisualLine(curPos, len);
                     if (found) {
                         size_t slot = (g_HistoryStart + histIdx) % HISTORY_SIZE;
-                        wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        if (g_CommandHistory[slot]) {
+                            wcscpy_s(outBuf, maxLen, g_CommandHistory[slot]);
+                        }
                         len = wcslen(outBuf);
                         curPos = len;
                     } else {
@@ -33595,7 +40505,7 @@ const wchar_t *g_AllBuiltinVerbs[] = {
     L"on", L"trap",
     L"continue", L"while", L"until", L"done", L"local",
     L"awk", L"case", L"esac", L"let", L"[[",
-    L"eval", L"readonly", L"getopts", L"mktemp", L"command", L"{", L"}"
+    L"eval", L"readonly", L"export", L"getopts", L"mktemp", L"command", L"{", L"}"
 };
 
 const size_t g_AllBuiltinVerbsCount = sizeof(g_AllBuiltinVerbs) / sizeof(g_AllBuiltinVerbs[0]);
@@ -33919,11 +40829,11 @@ void Builtin_Help(const wchar_t *topic) {
         wprintf(L"GZIP [-d] [-k] <f>   Compresses or decompresses (-d) a .gz file (alias: GUNZIP).\n");
         wprintf(L"HEAD [-n count] [f]  Prints the first lines of a file or stdin.\n");
         wprintf(L"HISTORY              Lists commands entered in this interactive session.\n");
-        wprintf(L"KILL <pid|name>      Terminates a process by PID or name (alias: TASKKILL).\n");
+        wprintf(L"KILL <pid|name>      Terminates a process by PID or name.\n");
         wprintf(L"LN [-s] <tgt> <link> Creates hard or symbolic (-s) links (alias: MKLINK).\n");
         wprintf(L"NL [file]            Numbers lines from a file or stdin.\n");
         wprintf(L"PRINTF <fmt> [...]   Formats and prints text with escape sequences.\n");
-        wprintf(L"PS [filter]          Lists running processes and PIDs (alias: TASKLIST).\n");
+        wprintf(L"PS [filter]          Lists running processes and PIDs.\n");
         wprintf(L"PUSHD / POPD <dir>   Pushes directory onto stack or pops back to previous directory.\n");
         wprintf(L"PWD                  Displays the current directory.\n");
         wprintf(L"READ [-p prm] <var>  Reads a line from stdin into an environment variable.\n");
@@ -33940,6 +40850,8 @@ void Builtin_Help(const wchar_t *topic) {
         wprintf(L"SYSINFO              Displays CPU, RAM, and uptime stats (aliases: FREE, UPTIME).\n");
         wprintf(L"TAIL [-n count] [f]  Prints the last lines of a file or stdin.\n");
         wprintf(L"TAR -cf|-tf|-xf <f>  Creates, lists, or extracts POSIX ustar .tar archives.\n");
+        wprintf(L"TASKKILL [/PID|/IM]  Terminates tasks by PID, image name, or filter (/F, /T).\n");
+        wprintf(L"TASKLIST [/FO fmt]   Displays running processes with cmd-compatible qualifiers.\n");
         wprintf(L"TEE [-a] <file>      Copies stdin to both stdout and a file.\n");
         wprintf(L"TEST <expr>          Evaluates a POSIX-style condition (alias: [).\n");
         wprintf(L"TIMEIT <cmd ...>     Measures command execution time in milliseconds.\n");
@@ -34225,8 +41137,10 @@ void Builtin_Help(const wchar_t *topic) {
             wprintf(L"IPCONFIG displays the local computer name and bound IPv4/IPv6 addresses.\n");
         } else if (_wcsicmp(topic, L"json") == 0 || _wcsicmp(topic, L"jq") == 0) {
             wprintf(L"JSON <key.path> [file] extracts nested keys/array items from JSON (alias: JQ).\n");
-        } else if (_wcsicmp(topic, L"kill") == 0 || _wcsicmp(topic, L"taskkill") == 0) {
+        } else if (_wcsicmp(topic, L"kill") == 0) {
             wprintf(L"KILL <pid | process_name> terminates a running process.\n");
+        } else if (_wcsicmp(topic, L"taskkill") == 0) {
+            Builtin_Taskkill(L"/?");
         } else if (_wcsicmp(topic, L"ln") == 0 || _wcsicmp(topic, L"mklink") == 0) {
             wprintf(L"LN [-s] <target> <link> creates a hard link or symbolic link (-s).\n");
         } else if (_wcsicmp(topic, L"md") == 0 || _wcsicmp(topic, L"mkdir") == 0) {
@@ -34315,8 +41229,10 @@ void Builtin_Help(const wchar_t *topic) {
             wprintf(L"SPLIT [-l lines] <file> [prefix] splits a text file into chunks (xaa, xab, ...).\n");
         } else if (_wcsicmp(topic, L"pause") == 0) {
             wprintf(L"PAUSE waits for a key in the console, or a line when input is redirected.\n");
-        } else if (_wcsicmp(topic, L"ps") == 0 || _wcsicmp(topic, L"tasklist") == 0) {
+        } else if (_wcsicmp(topic, L"ps") == 0) {
             wprintf(L"PS [filter] lists running processes with PID, PPID, thread count, and image name.\n");
+        } else if (_wcsicmp(topic, L"tasklist") == 0) {
+            Builtin_Tasklist(L"/?");
         } else if (_wcsicmp(topic, L"set") == 0 || _wcsicmp(topic, L"env") == 0) {
             wprintf(L"SET [/A|/P] [var[=value]] lists, sets, prompts (/P), or evaluates math (/A).\n");
         } else if (_wcsicmp(topic, L"setx") == 0) {
@@ -34569,6 +41485,51 @@ int SpawnExternalProcess(wchar_t *cmdLine) {
     return SpawnExternalProcessEx(cmdLine, false);
 }
 
+static bool PrivilegedResolveExecutable(const wchar_t *name, wchar_t *outPath,
+                                        size_t outSize) {
+    if (!name || !*name || !outPath || outSize == 0) return false;
+
+    const wchar_t *systemRoot = _wgetenv(L"SystemRoot");
+    if (!systemRoot || !*systemRoot) systemRoot = L"C:\\Windows";
+
+    if (wcspbrk(name, L"\\/:") != NULL) {
+        wchar_t absolute[MAX_PATH_LEN] = {0};
+        if (!GetFullPathNameW(name, _countof(absolute), absolute, NULL)) {
+            return false;
+        }
+        DWORD attributes = GetFileAttributesW(absolute);
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return wcscpy_s(outPath, outSize, absolute) == 0;
+        }
+        return false;
+    }
+
+    wchar_t safePath[MAX_PATH_LEN] = {0};
+    if (swprintf_s(safePath, _countof(safePath),
+                   L"%s\\System32;%s\\SysWOW64;%s\\System32\\WindowsPowerShell\\v1.0;%s",
+                   systemRoot, systemRoot, systemRoot, systemRoot) < 0) {
+        return false;
+    }
+    const wchar_t *extensions[] = { L".exe", L".cmd", L".bat", NULL };
+    for (size_t i = 0; i < _countof(extensions); i++) {
+        DWORD result = SearchPathW(safePath, name, extensions[i],
+                                   (DWORD)outSize, outPath, NULL);
+        if (result > 0 && result < outSize) return true;
+    }
+    return false;
+}
+
+static void CloseOpenedSpawnHandles(STARTUPINFOW *startup, bool openedIn,
+                                    bool openedOut, bool openedErr) {
+    if (openedIn && startup->hStdInput != INVALID_HANDLE_VALUE)
+        CloseHandle(startup->hStdInput);
+    if (openedOut && startup->hStdOutput != INVALID_HANDLE_VALUE)
+        CloseHandle(startup->hStdOutput);
+    if (openedErr && startup->hStdError != INVALID_HANDLE_VALUE)
+        CloseHandle(startup->hStdError);
+}
+
 int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
     STARTUPINFOW si = { 0 };
     si.cb = sizeof(si);
@@ -34608,7 +41569,59 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
 
     wchar_t *p = cmdLine;
     while (*p == L' ' || *p == L'\t') p++;
-    if (*p != L'\"') {
+    if (g_PrivilegedMode) {
+        wchar_t firstTok[MAX_PATH_LEN] = {0};
+        const wchar_t *arguments = NULL;
+        if (*p == L'\"') {
+            const wchar_t *end = wcschr(p + 1, L'\"');
+            if (!end || (size_t)(end - (p + 1)) >= _countof(firstTok)) {
+                fwprintf(stderr, L"cmdc: invalid privileged command line\n");
+                CloseOpenedSpawnHandles(&si, openedIn, openedOut, openedErr);
+                return 1;
+            }
+            size_t nameLength = (size_t)(end - (p + 1));
+            wmemcpy(firstTok, p + 1, nameLength);
+            firstTok[nameLength] = L'\0';
+            arguments = end + 1;
+        } else {
+            size_t nameLength = 0;
+            while (p[nameLength] && !iswspace(p[nameLength]) &&
+                   nameLength + 1 < _countof(firstTok)) {
+                firstTok[nameLength] = p[nameLength];
+                nameLength++;
+            }
+            firstTok[nameLength] = L'\0';
+            arguments = p + nameLength;
+        }
+
+        wchar_t resolvedPath[MAX_PATH_LEN] = {0};
+        if (!PrivilegedResolveExecutable(firstTok, resolvedPath,
+                                         _countof(resolvedPath))) {
+            fwprintf(stderr,
+                     L"cmdc: privileged execution refused untrusted command '%s'\n",
+                     firstTok);
+            CloseOpenedSpawnHandles(&si, openedIn, openedOut, openedErr);
+            return 1;
+        }
+        const wchar_t *extension = wcsrchr(resolvedPath, L'.');
+        bool isBatch = extension &&
+            (_wcsicmp(extension, L".cmd") == 0 ||
+             _wcsicmp(extension, L".bat") == 0);
+        int formatted = isBatch
+            ? swprintf_s(safeCmd, _countof(safeCmd),
+                         L"\"%s\\System32\\cmd.exe\" /d /s /c \"\"%s\" %s\"",
+                         _wgetenv(L"SystemRoot") ? _wgetenv(L"SystemRoot") :
+                                                   L"C:\\Windows",
+                         resolvedPath, arguments)
+            : swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s",
+                         resolvedPath, arguments);
+        if (formatted < 0) {
+            fwprintf(stderr, L"cmdc: privileged command line too long\n");
+            CloseOpenedSpawnHandles(&si, openedIn, openedOut, openedErr);
+            return 1;
+        }
+        pCmd = safeCmd;
+    } else if (*p != L'\"') {
         wchar_t firstTok[MAX_PATH_LEN] = {0};
         size_t ti = 0;
         while (p[ti] && !iswspace(p[ti]) && ti < MAX_PATH_LEN - 1) {
@@ -34627,7 +41640,14 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
             spRet = SearchPathW(NULL, firstTok, L".bat", _countof(resolvedPath), resolvedPath, NULL);
         }
         if (spRet > 0 && spRet < _countof(resolvedPath)) {
-            if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti) < 0) {
+            const wchar_t *ext = wcsrchr(resolvedPath, L'.');
+            bool isBatch = ext && (_wcsicmp(ext, L".cmd") == 0 || _wcsicmp(ext, L".bat") == 0);
+            int formatted = isBatch
+                ? swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\\system32\\cmd.exe\" /d /s /c \"\"%s\" %s\"",
+                             _wgetenv(L"SystemRoot") ? _wgetenv(L"SystemRoot") : L"C:\\Windows",
+                             resolvedPath, p + ti)
+                : swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", resolvedPath, p + ti);
+            if (formatted < 0) {
                 if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
                 if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
                 if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
@@ -34673,7 +41693,11 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
                         if (swprintf_s(candBat, _countof(candBat), L"%s.bat", candidate) >= 0) {
                             attr = GetFileAttributesW(candBat);
                             if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                                if (swprintf_s(safeCmd, _countof(safeCmd), L"\"%s\" %s", candBat, p + i) >= 0) {
+                                const wchar_t *systemRoot = _wgetenv(L"SystemRoot");
+                                if (swprintf_s(safeCmd, _countof(safeCmd),
+                                               L"\"%s\\system32\\cmd.exe\" /d /s /c \"\"%s\" %s\"",
+                                               systemRoot ? systemRoot : L"C:\\Windows",
+                                               candBat, p + i) >= 0) {
                                     pCmd = safeCmd;
                                 }
                                 break;
@@ -34739,8 +41763,37 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
     siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
     siEx.lpAttributeList = attrList;
 
-    if (!CreateProcessW(NULL, pCmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &siEx.StartupInfo, &pi)) {
+    LPWCH environment = ShellCreateProcessEnvironment();
+    if (!environment) {
+        DeleteProcThreadAttributeList(attrList);
+        free(attrList);
+        if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
+        if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
+        if (openedErr && si.hStdError != INVALID_HANDLE_VALUE) CloseHandle(si.hStdError);
+        wprintf(L"Memory allocation failed for process environment.\n");
+        return 1;
+    }
+    if (!g_PrivilegedMode &&
+        CmdcTerminalCreateProcess(pCmd, si.hStdInput, si.hStdOutput, si.hStdError,
+                                  !inBackground, environment, &pi)) {
+        ShellDestroyProcessEnvironment(environment);
+        DeleteProcThreadAttributeList(attrList);
+        free(attrList);
+        goto process_started;
+    }
+    wchar_t privilegedDirectory[MAX_PATH_LEN] = {0};
+    const wchar_t *processDirectory = NULL;
+    if (g_PrivilegedMode) {
+        const wchar_t *root = _wgetenv(L"SystemRoot");
+        swprintf_s(privilegedDirectory, _countof(privilegedDirectory),
+                   L"%s\\System32", root && *root ? root : L"C:\\Windows");
+        processDirectory = privilegedDirectory;
+    }
+    if (!CreateProcessW(NULL, pCmd, NULL, NULL, TRUE,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                        environment, processDirectory, &siEx.StartupInfo, &pi)) {
         DWORD err = GetLastError();
+        ShellDestroyProcessEnvironment(environment);
         DeleteProcThreadAttributeList(attrList);
         free(attrList);
         if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
@@ -34753,10 +41806,12 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
         }
         return (int)err;
     }
+    ShellDestroyProcessEnvironment(environment);
 
     DeleteProcThreadAttributeList(attrList);
     free(attrList);
 
+process_started:
     /* Close handles we opened for sanitization */
     if (openedIn && si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
     if (openedOut && si.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdOutput);
@@ -34767,12 +41822,15 @@ int SpawnExternalProcessEx(wchar_t *cmdLine, bool inBackground) {
         int jobId = JobsAdd(pi.dwProcessId, pi.hProcess, pi.hThread, cmdLine, JOB_RUNNING);
         if (jobId > 0) {
             wprintf(L"[%d] %lu\n", jobId, pi.dwProcessId);
+            return 0;
         } else {
-            wprintf(L"[bg] %lu\n", pi.dwProcessId);
+            wprintf(L"Failed to register background process %lu.\n", pi.dwProcessId);
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
+            return 1;
         }
-        return 0;
     }
 
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -34813,16 +41871,66 @@ int DispatchCommandInternal(wchar_t *cmdLine) {
 #define MAX_DISPATCH_DEPTH 16
 static __declspec(thread) int s_DispatchDepth = 0;
 static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground);
+static __declspec(thread) CmdcCommandInvocation s_CurrentCommand;
+static __declspec(thread) CmdcCommandInvocation *s_CurrentCommandPtr = NULL;
 
-int DispatchCommandInternalEx(wchar_t *cmdLine, bool inBackground) {
+const CmdcCommandInvocation *CmdcCurrentCommandInvocation(void) {
+    return s_CurrentCommandPtr;
+}
+
+const CmdcPosixArgv *CmdcCurrentCommandArgv(void) {
+    return s_CurrentCommandPtr ? s_CurrentCommandPtr->argv : NULL;
+}
+
+const wchar_t *CmdcCurrentCommandRaw(void) {
+    return s_CurrentCommandPtr ? s_CurrentCommandPtr->raw : NULL;
+}
+
+static int DispatchCommandInternalExTransport(
+    wchar_t *cmdLine, bool inBackground, const CmdcPosixArgv *transportArgv,
+    const wchar_t *rawFallback) {
     if (s_DispatchDepth >= MAX_DISPATCH_DEPTH) {
         fwprintf(stderr, L"cmdc: command nesting too deep\n");
         return 1;
     }
     s_DispatchDepth++;
+    CmdcPosixArgv *ownedArgv = transportArgv
+                                   ? NULL
+                                   : CmdcPosixArgvFromCommandLine(cmdLine);
+    CmdcCommandInvocation previous = s_CurrentCommand;
+    CmdcCommandInvocation *previousPtr = s_CurrentCommandPtr;
+    s_CurrentCommand.argv = transportArgv ? transportArgv : ownedArgv;
+    s_CurrentCommand.raw = rawFallback ? rawFallback : cmdLine;
+    s_CurrentCommandPtr = s_CurrentCommand.argv ? &s_CurrentCommand : previousPtr;
     int rc = DispatchCommandInternalExBody(cmdLine, inBackground);
+    CmdcPosixArgvDestroy(ownedArgv);
+    s_CurrentCommand = previous;
+    s_CurrentCommandPtr = previousPtr;
     s_DispatchDepth--;
     return rc;
+}
+
+int DispatchCommandInternalEx(wchar_t *cmdLine, bool inBackground) {
+    return DispatchCommandInternalExTransport(cmdLine, inBackground, NULL, NULL);
+}
+
+int DispatchCommandArgv(const CmdcPosixArgv *argv, const wchar_t *rawCommand,
+                        bool inBackground) {
+    if (!argv) return 1;
+    wchar_t raw[MAX_CMD_LEN] = {0};
+    if (rawCommand) {
+        if (wcslen(rawCommand) >= _countof(raw)) return 1;
+        wcscpy_s(raw, _countof(raw), rawCommand);
+    } else if (!CmdcPosixArgvToCommandLine(argv, raw, _countof(raw))) {
+        return 1;
+    }
+    wchar_t dispatchLine[MAX_CMD_LEN] = {0};
+    if (!CmdcPosixArgvToCommandLine(argv, dispatchLine,
+                                    _countof(dispatchLine))) {
+        return 1;
+    }
+    return DispatchCommandInternalExTransport(dispatchLine, inBackground,
+                                              argv, raw);
 }
 
 static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
@@ -35059,16 +42167,13 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
                             return 1;
                         }
                         wchar_t oldVal[MAX_CMD_LEN] = {0};
-                        SetLastError(0);
-                        DWORD oldLen = GetEnvironmentVariableW(varName, oldVal, _countof(oldVal));
-                        bool hadOld = (oldLen > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND);
-
-                        SetEnvironmentVariableW(varName, eqPos + 1);
+                        bool hadOld = ShellGetVariable(varName, oldVal, _countof(oldVal));
+                        if (!ShellSetVariable(varName, eqPos + 1, true)) return 1;
                         int rc = DispatchCommandInternalEx(args, inBackground);
                         if (hadOld) {
-                            SetEnvironmentVariableW(varName, oldVal);
+                            ShellSetVariable(varName, oldVal, true);
                         } else {
-                            SetEnvironmentVariableW(varName, NULL);
+                            ShellUnsetVariable(varName);
                         }
                         return rc;
                     }
@@ -35228,6 +42333,7 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
     if (_wcsicmp(verb, L"let") == 0)           { return Builtin_Let(args); }
     if (_wcsicmp(verb, L"eval") == 0)          { return Builtin_Eval(args); }
     if (_wcsicmp(verb, L"readonly") == 0)      { return Builtin_Readonly(args); }
+    if (_wcsicmp(verb, L"export") == 0)        { return Builtin_Export(args); }
     if (_wcsicmp(verb, L"getopts") == 0)       { return Builtin_Getopts(args); }
     if (_wcsicmp(verb, L"mktemp") == 0)        { return Builtin_Mktemp(args); }
     if (_wcsicmp(verb, L"command") == 0)       { return Builtin_Command(args); }
@@ -35257,10 +42363,10 @@ static int DispatchCommandInternalExBody(wchar_t *cmdLine, bool inBackground) {
     if (_wcsicmp(verb, L"pause") == 0)         { return Builtin_Pause(); }
     if (_wcsicmp(verb, L"history") == 0)       { return Builtin_History(args); }
     if (_wcsicmp(verb, L"osver") == 0)         { return Builtin_Osver(); }
-    if (_wcsicmp(verb, L"ps") == 0 ||
-        _wcsicmp(verb, L"tasklist") == 0)      { return Builtin_Ps(args); }
-    if (_wcsicmp(verb, L"kill") == 0 ||
-        _wcsicmp(verb, L"taskkill") == 0)      { return Builtin_Kill(args); }
+    if (_wcsicmp(verb, L"ps") == 0)            { return Builtin_Ps(args); }
+    if (_wcsicmp(verb, L"tasklist") == 0)      { return Builtin_Tasklist(args); }
+    if (_wcsicmp(verb, L"kill") == 0)          { return Builtin_Kill(args); }
+    if (_wcsicmp(verb, L"taskkill") == 0)      { return Builtin_Taskkill(args); }
     if (_wcsicmp(verb, L"whoami") == 0)        { return Builtin_Whoami(); }
     if (_wcsicmp(verb, L"hostname") == 0)      { return Builtin_Hostname(); }
     if (_wcsicmp(verb, L"date") == 0)          { return Builtin_Date(args); }
@@ -35484,6 +42590,18 @@ static bool ReadRedirectionTarget(wchar_t **pCursor, wchar_t *outTok, size_t max
     return ti > 0;
 }
 
+static void ExpandPosixRedirectionValue(wchar_t *value, size_t capacity) {
+    wchar_t expanded[MAX_CMD_LEN] = {0};
+    wchar_t normalized[MAX_CMD_LEN] = {0};
+    ExpandPosixCommandVariables(value, expanded, _countof(expanded));
+    wchar_t *cursor = expanded;
+    if (ReadPathToken(&cursor, normalized, _countof(normalized))) {
+        wcscpy_s(value, capacity, normalized);
+    } else {
+        wcscpy_s(value, capacity, expanded);
+    }
+}
+
 static INIT_ONCE s_RedirLockOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION s_RedirLock;
 
@@ -35491,6 +42609,45 @@ static BOOL CALLBACK InitRedirLock(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&s_RedirLock);
     return TRUE;
+}
+
+static LPWCH CopyEnvironmentBlock(void) {
+    LPWCH source = GetEnvironmentStringsW();
+    if (!source) return NULL;
+    size_t length = 0;
+    while (source[length] != L'\0' || source[length + 1] != L'\0') length++;
+    length += 2;
+    LPWCH copy = (LPWCH)malloc(length * sizeof(wchar_t));
+    if (copy) memcpy(copy, source, length * sizeof(wchar_t));
+    FreeEnvironmentStringsW(source);
+    return copy;
+}
+
+static void RestoreEnvironmentBlock(LPWCH saved) {
+    if (!saved) return;
+    LPWCH current = CopyEnvironmentBlock();
+    if (current) {
+        for (LPWCH entry = current; *entry; entry += wcslen(entry) + 1) {
+            wchar_t *eq = (*entry == L'=') ? wcschr(entry + 1, L'=') : wcschr(entry, L'=');
+            if (!eq) continue;
+            size_t nameLen = (size_t)(eq - entry);
+            wchar_t name[1024] = {0};
+            if (nameLen >= _countof(name)) continue;
+            wcsncpy_s(name, _countof(name), entry, nameLen);
+            SetEnvironmentVariableW(name, NULL);
+        }
+        free(current);
+    }
+    for (LPWCH entry = saved; *entry; entry += wcslen(entry) + 1) {
+        wchar_t *eq = (*entry == L'=') ? wcschr(entry + 1, L'=') : wcschr(entry, L'=');
+        if (!eq) continue;
+        size_t nameLen = (size_t)(eq - entry);
+        wchar_t name[1024] = {0};
+        if (nameLen >= _countof(name)) continue;
+        wcsncpy_s(name, _countof(name), entry, nameLen);
+        SetEnvironmentVariableW(name, eq + 1);
+    }
+    free(saved);
 }
 
 int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
@@ -35501,14 +42658,21 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
         free(cleanCmd);
         return 1;
     }
-    wchar_t inFile[MAX_PATH_LEN] = {0};
-    wchar_t outFile[MAX_PATH_LEN] = {0};
-    wchar_t errFile[MAX_PATH_LEN] = {0};
+    enum RedirectionType {
+        REDIR_INPUT,
+        REDIR_OUTPUT,
+        REDIR_ERROR,
+        REDIR_ERROR_TO_OUTPUT,
+        REDIR_OUTPUT_TO_ERROR
+    };
+    typedef struct {
+        enum RedirectionType type;
+        wchar_t path[MAX_PATH_LEN];
+        bool append;
+    } RedirectionOperation;
+    RedirectionOperation redirections[8] = {0};
+    size_t redirectionCount = 0;
     wchar_t tempHereStrFile[MAX_PATH_LEN] = {0};
-    bool appendOut = false;
-    bool appendErr = false;
-    bool errToOut = false;
-    bool outToErr = false;
 
     wchar_t *pRaw = TrimWhitespace(rawSegment);
     const wchar_t *loopDo = NULL;
@@ -35541,8 +42705,39 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
         isFunc = true;
     }
 
-    if (isLoop || isFunc || isCase) {
+    bool isPosixCommand = (g_CurrentScript && g_CurrentScript->active &&
+                           g_CurrentScript->isPosix);
+    bool deferBatchDelayedExpansion = false;
+    if (!isPosixCommand) {
+        wchar_t *batchStart = TrimWhitespace(pRaw);
+        bool commandCanOpenBlock =
+            (_wcsnicmp(batchStart, L"if", 2) == 0 &&
+             (iswspace(batchStart[2]) || batchStart[2] == L'/' ||
+              batchStart[2] == L'(')) ||
+            (_wcsnicmp(batchStart, L"for", 3) == 0 &&
+             (iswspace(batchStart[3]) || batchStart[3] == L'/' ||
+              batchStart[3] == L'(')) ||
+            (_wcsnicmp(batchStart, L"else", 4) == 0 &&
+             (iswspace(batchStart[4]) || batchStart[4] == L'('));
+        bool inDoubleQuotes = false;
+        for (const wchar_t *scan = batchStart; *scan; scan++) {
+            if (*scan == L'^' && scan[1] != L'\0') {
+                scan++;
+                continue;
+            }
+            if (*scan == L'"') {
+                inDoubleQuotes = !inDoubleQuotes;
+            } else if (!inDoubleQuotes && *scan == L'(' &&
+                       (*batchStart == L'(' || commandCanOpenBlock)) {
+                deferBatchDelayedExpansion = true;
+                break;
+            }
+        }
+    }
+    if (isPosixCommand || isLoop || isFunc || isCase) {
         wcscpy_s(expanded, MAX_CMD_LEN, pRaw);
+    } else if (deferBatchDelayedExpansion) {
+        ExpandBatchPercentVariables(rawSegment, expanded, MAX_CMD_LEN);
     } else {
         ExpandDualVariables(rawSegment, expanded, MAX_CMD_LEN);
         if (g_PosixNounsetError) {
@@ -35596,6 +42791,7 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 p += 3;
                 wchar_t hsVal[MAX_CMD_LEN] = {0};
                 ReadRedirectionTarget(&p, hsVal, _countof(hsVal));
+                if (isPosixCommand) ExpandPosixRedirectionValue(hsVal, _countof(hsVal));
                 wchar_t tDir[MAX_PATH_LEN];
                 GetTempPathW(_countof(tDir), tDir);
                 if (GetTempFileNameW(tDir, L"chs", 0, tempHereStrFile) != 0) {
@@ -35604,7 +42800,11 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                         fputws(hsVal, fHs);
                         fputws(L"\n", fHs);
                         fclose(fHs);
-                        wcscpy_s(inFile, _countof(inFile), tempHereStrFile);
+                        if (redirectionCount < _countof(redirections)) {
+                            redirections[redirectionCount].type = REDIR_INPUT;
+                            wcscpy_s(redirections[redirectionCount++].path,
+                                     MAX_PATH_LEN, tempHereStrFile);
+                        }
                     }
                 }
                 continue;
@@ -35614,7 +42814,10 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 const wchar_t *chk = p + 2;
                 while (iswspace(*chk)) chk++;
                 if (chk[0] == L'&' && chk[1] == L'1') {
-                    errToOut = true;
+                    if (redirectionCount < _countof(redirections)) {
+                        redirections[redirectionCount++].type =
+                            REDIR_ERROR_TO_OUTPUT;
+                    }
                     p = (wchar_t *)(chk + 2);
                     continue;
                 }
@@ -35622,7 +42825,10 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 const wchar_t *chk = p + 2;
                 while (iswspace(*chk)) chk++;
                 if (chk[0] == L'&' && chk[1] == L'2') {
-                    outToErr = true;
+                    if (redirectionCount < _countof(redirections)) {
+                        redirections[redirectionCount++].type =
+                            REDIR_OUTPUT_TO_ERROR;
+                    }
                     p = (wchar_t *)(chk + 2);
                     continue;
                 }
@@ -35630,11 +42836,13 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                 const wchar_t *chk = p + 1;
                 while (iswspace(*chk)) chk++;
                 if (chk[0] == L'&' && chk[1] == L'1') {
-                    errToOut = true;
                     p = (wchar_t *)(chk + 2);
                     continue;
                 } else if (chk[0] == L'&' && chk[1] == L'2') {
-                    outToErr = true;
+                    if (redirectionCount < _countof(redirections)) {
+                        redirections[redirectionCount++].type =
+                            REDIR_OUTPUT_TO_ERROR;
+                    }
                     p = (wchar_t *)(chk + 2);
                     continue;
                 }
@@ -35655,10 +42863,15 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                     free(cleanCmd);
                     return 1;
                 }
+                if (isPosixCommand) ExpandPosixRedirectionValue(target, _countof(target));
                 wchar_t normTarget[MAX_PATH_LEN] = {0};
                 NormalizePosixPath(target, normTarget, _countof(normTarget));
-                wcscpy_s(errFile, _countof(errFile), normTarget);
-                appendErr = isApp;
+                if (redirectionCount < _countof(redirections)) {
+                    redirections[redirectionCount].type = REDIR_ERROR;
+                    redirections[redirectionCount].append = isApp;
+                    wcscpy_s(redirections[redirectionCount++].path,
+                             MAX_PATH_LEN, normTarget);
+                }
                 continue;
             }
             /* Check for 1> or > or < */
@@ -35680,13 +42893,15 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
                     free(cleanCmd);
                     return 1;
                 }
+                if (isPosixCommand) ExpandPosixRedirectionValue(target, _countof(target));
                 wchar_t normTarget[MAX_PATH_LEN] = {0};
                 NormalizePosixPath(target, normTarget, _countof(normTarget));
-                if (isOutput) {
-                    wcscpy_s(outFile, _countof(outFile), normTarget);
-                    appendOut = isAppend;
-                } else {
-                    wcscpy_s(inFile, _countof(inFile), normTarget);
+                if (redirectionCount < _countof(redirections)) {
+                    redirections[redirectionCount].type =
+                        isOutput ? REDIR_OUTPUT : REDIR_INPUT;
+                    redirections[redirectionCount].append = isAppend;
+                    wcscpy_s(redirections[redirectionCount++].path,
+                             MAX_PATH_LEN, normTarget);
                 }
                 continue;
             }
@@ -35695,128 +42910,63 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
     }
     cleanCmd[ci] = L'\0';
 
-    int savedStdin = -1;
-    int savedStdout = -1;
-    int savedStderr = -1;
-    bool hasRedir = (inFile[0] || outFile[0] || errFile[0] || outToErr || errToOut);
+    bool hasRedir = redirectionCount > 0;
+    CmdcPosixDescriptors *descriptors = NULL;
     if (hasRedir) {
         InitOnceExecuteOnce(&s_RedirLockOnce, InitRedirLock, NULL, NULL);
         EnterCriticalSection(&s_RedirLock);
-    }
-
-    if (inFile[0]) {
-        int inFd = -1;
-        const wchar_t *inPath = (_wcsicmp(inFile, L"NUL") == 0) ? L"NUL" : inFile;
-        if (_wsopen_s(&inFd, inPath, _O_RDONLY | _O_TEXT, _SH_DENYNO, 0) != 0 || inFd < 0) {
-            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
-            wprintf(L"The system cannot find the file specified: %s\n", inFile);
-            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
-            if (tempHereStrFile[0]) _wremove(tempHereStrFile);
-            free(expanded);
-            free(cleanCmd);
-            return 1;
-        }
-        fflush(stdin);
-        savedStdin = _dup(_fileno(stdin));
-        if (savedStdin >= 0) {
-            _dup2(inFd, _fileno(stdin));
-            HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
-            SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            SetStdHandle(STD_INPUT_HANDLE, hIn);
-        }
-        _close(inFd);
-    }
-
-    if (outFile[0]) {
-        int outFd = -1;
-        const wchar_t *outPath = (_wcsicmp(outFile, L"NUL") == 0) ? L"NUL" : outFile;
-        int flags = _O_WRONLY | _O_CREAT | (appendOut ? _O_APPEND : _O_TRUNC) | _O_TEXT;
-        if (_wsopen_s(&outFd, outPath, flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0 || outFd < 0) {
-            wprintf(L"Could not open output file: %s\n", outFile);
-            if (savedStdin != -1) {
-                _dup2(savedStdin, _fileno(stdin));
-                _close(savedStdin);
-                HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
-                if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
-                    hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-                }
-                SetStdHandle(STD_INPUT_HANDLE, hIn);
-            }
-            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+        descriptors = CmdcPosixDescriptorsCreate();
+        if (!descriptors) {
+            LeaveCriticalSection(&s_RedirLock);
             free(expanded);
             free(cleanCmd);
             if (tempHereStrFile[0]) _wremove(tempHereStrFile);
             return 1;
         }
-        fflush(stdout);
-        savedStdout = _dup(_fileno(stdout));
-        if (savedStdout >= 0) {
-            _dup2(outFd, _fileno(stdout));
-            HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
-            SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            SetStdHandle(STD_OUTPUT_HANDLE, hOut);
-        }
-        _close(outFd);
     }
 
-    if (errFile[0]) {
-        int errFd = -1;
-        const wchar_t *ePath = (_wcsicmp(errFile, L"NUL") == 0) ? L"NUL" : errFile;
-        int flags = _O_WRONLY | _O_CREAT | (appendErr ? _O_APPEND : _O_TRUNC) | _O_TEXT;
-        if (_wsopen_s(&errFd, ePath, flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0 || errFd < 0) {
-            wprintf(L"Could not open error file: %s\n", errFile);
-            if (savedStdout != -1) {
-                _dup2(savedStdout, _fileno(stdout));
-                _close(savedStdout);
-                HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
-                if (hOut == INVALID_HANDLE_VALUE || hOut == NULL) {
-                    hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-                }
-                SetStdHandle(STD_OUTPUT_HANDLE, hOut);
+    for (size_t redirectionIndex = 0;
+         descriptors && redirectionIndex < redirectionCount;
+         redirectionIndex++) {
+        RedirectionOperation *operation =
+            &redirections[redirectionIndex];
+        bool applied = false;
+        if (operation->type == REDIR_INPUT) {
+            applied = CmdcPosixDescriptorsRedirectFile(
+                descriptors, 0, operation->path, false);
+        } else if (operation->type == REDIR_OUTPUT) {
+            applied = CmdcPosixDescriptorsRedirectFile(
+                descriptors, 1, operation->path, operation->append);
+        } else if (operation->type == REDIR_ERROR) {
+            applied = CmdcPosixDescriptorsRedirectFile(
+                descriptors, 2, operation->path, operation->append);
+        } else if (operation->type == REDIR_ERROR_TO_OUTPUT) {
+            applied = CmdcPosixDescriptorsDuplicate(descriptors, 2, 1);
+        } else {
+            applied = CmdcPosixDescriptorsDuplicate(descriptors, 1, 2);
+        }
+        if (!applied) {
+            if (operation->path[0]) {
+                wprintf(L"Could not apply redirection to %s\n",
+                        operation->path);
+            } else {
+                wprintf(L"Could not apply file descriptor redirection.\n");
             }
-            if (savedStdin != -1) {
-                _dup2(savedStdin, _fileno(stdin));
-                _close(savedStdin);
-                HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
-                if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
-                    hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-                }
-                SetStdHandle(STD_INPUT_HANDLE, hIn);
-            }
-            if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+            CmdcPosixDescriptorsDestroy(descriptors);
+            LeaveCriticalSection(&s_RedirLock);
             if (tempHereStrFile[0]) _wremove(tempHereStrFile);
             free(expanded);
             free(cleanCmd);
             return 1;
         }
-        fflush(stderr);
-        savedStderr = _dup(_fileno(stderr));
-        if (savedStderr >= 0) {
-            _dup2(errFd, _fileno(stderr));
-            HANDLE hErr = (HANDLE)_get_osfhandle(_fileno(stderr));
-            SetHandleInformation(hErr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            SetStdHandle(STD_ERROR_HANDLE, hErr);
-        }
-        _close(errFd);
     }
-
-    if (outToErr) {
-        fflush(stdout);
-        if (savedStdout == -1) savedStdout = _dup(_fileno(stdout));
-        if (savedStdout >= 0) {
-            _dup2(_fileno(stderr), _fileno(stdout));
-            SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
-        }
-    } else if (errToOut) {
-        fflush(stderr);
-        if (savedStderr == -1) savedStderr = _dup(_fileno(stderr));
-        if (savedStderr >= 0) {
-            _dup2(_fileno(stdout), _fileno(stderr));
-            SetStdHandle(STD_ERROR_HANDLE, GetStdHandle(STD_OUTPUT_HANDLE));
-        }
+    if (descriptors && !CmdcPosixDescriptorsApply(descriptors)) {
+        CmdcPosixDescriptorsDestroy(descriptors);
+        if (hasRedir) LeaveCriticalSection(&s_RedirLock);
+        free(expanded);
+        free(cleanCmd);
+        if (tempHereStrFile[0]) _wremove(tempHereStrFile);
+        return 1;
     }
 
     bool wasGroup = false;
@@ -35869,52 +43019,64 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
         }
     }
     int rc = 0;
-    if (hasTopLevelOp) {
+    LPWCH savedEnvironment = wasGroup ? CopyEnvironmentBlock() : NULL;
+    void *savedShellVars = wasGroup ? ShellSaveVariableState() : NULL;
+    wchar_t savedDirectory[MAX_PATH_LEN] = {0};
+    if (wasGroup) GetCurrentDirectoryW(_countof(savedDirectory), savedDirectory);
+    if (wasGroup && (!savedEnvironment || !savedShellVars)) {
+        free(savedEnvironment);
+        savedEnvironment = NULL;
+        if (savedShellVars) ShellRestoreVariableState(savedShellVars);
+        savedShellVars = NULL;
+        rc = 1;
+    } else if (hasTopLevelOp) {
         rc = ExecuteCommand(dispatchTarget);
     } else {
-        rc = DispatchCommandInternalEx(dispatchTarget, inBackground);
+        wchar_t expandedVariables[MAX_CMD_LEN] = {0};
+        wchar_t expandedWords[MAX_CMD_LEN] = {0};
+        bool isPosix = isPosixCommand;
+        if (isPosix) {
+            ExpandPosixCommandVariables(dispatchTarget, expandedVariables,
+                                        _countof(expandedVariables));
+        }
+        if (isPosix && (g_PosixNounsetError ||
+                        !ExpandPosixCommandWords(expandedVariables, expandedWords,
+                                                 _countof(expandedWords)))) {
+            fwprintf(stderr, L"sh: syntax error in command expansion\n");
+            rc = 2;
+        } else {
+            wchar_t *rawCommand = isPosix ? expandedWords : dispatchTarget;
+            bool preserveBatchSyntax =
+                !isPosix &&
+                ((_wcsnicmp(rawCommand, L"for", 3) == 0 &&
+                  iswspace(rawCommand[3])) ||
+                 (_wcsnicmp(rawCommand, L"if", 2) == 0 &&
+                  (iswspace(rawCommand[2]) || rawCommand[2] == L'/')));
+            if (preserveBatchSyntax) {
+                rc = DispatchCommandInternalEx(rawCommand, inBackground);
+            } else {
+                CmdcPosixArgv *argv =
+                    CmdcPosixArgvFromCommandLine(rawCommand);
+                if (argv) {
+                    rc = DispatchCommandArgv(argv, rawCommand, inBackground);
+                    CmdcPosixArgvDestroy(argv);
+                } else {
+                    fwprintf(stderr, L"cmdc: command argument parsing failed\n");
+                    rc = 1;
+                }
+            }
+        }
+    }
+    if (wasGroup) {
+        if (savedDirectory[0]) SetCurrentDirectoryW(savedDirectory);
+        RestoreEnvironmentBlock(savedEnvironment);
+        ShellRestoreVariableState(savedShellVars);
     }
 
-    if (savedStderr != -1) {
-        fflush(stderr);
-        _dup2(savedStderr, _fileno(stderr));
-        _close(savedStderr);
-        setvbuf(stderr, NULL, _IONBF, 0);
-        /* Sync CRT descriptor with Win32 handle after _dup2 restore */
-        HANDLE hErr = (HANDLE)_get_osfhandle(_fileno(stderr));
-        if (hErr == INVALID_HANDLE_VALUE || hErr == NULL) {
-            hErr = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        }
-        SetStdHandle(STD_ERROR_HANDLE, hErr);
-        clearerr(stderr);
-    }
-    if (savedStdout != -1) {
-        fflush(stdout);
-        _dup2(savedStdout, _fileno(stdout));
-        _close(savedStdout);
-        setvbuf(stdout, NULL, _IONBF, 0);
-        /* Sync CRT descriptor with Win32 handle after _dup2 restore */
-        HANDLE hOut = (HANDLE)_get_osfhandle(_fileno(stdout));
-        if (hOut == INVALID_HANDLE_VALUE || hOut == NULL) {
-            hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        }
-        SetStdHandle(STD_OUTPUT_HANDLE, hOut);
-        clearerr(stdout);
+    if (descriptors) {
+        (void)CmdcPosixDescriptorsRestore(descriptors);
+        CmdcPosixDescriptorsDestroy(descriptors);
         CmdcInitConsole();
-    }
-    if (savedStdin != -1) {
-        _dup2(savedStdin, _fileno(stdin));
-        _close(savedStdin);
-        /* Sync CRT descriptor with Win32 handle after _dup2 restore */
-        HANDLE hIn = (HANDLE)_get_osfhandle(_fileno(stdin));
-        if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
-            hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        }
-        SetStdHandle(STD_INPUT_HANDLE, hIn);
-        clearerr(stdin);
     }
     if (hasRedir) {
         LeaveCriticalSection(&s_RedirLock);
@@ -35931,6 +43093,29 @@ int ExecuteSingleWithRedirection(wchar_t *rawSegment, bool inBackground) {
 int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
     if (wcschr(pipelineCmd, L'|') == NULL) {
         return ExecuteSingleWithRedirection(pipelineCmd, inBackground);
+    }
+
+    if (inBackground) {
+        BgJobParam *param = (BgJobParam *)malloc(sizeof(BgJobParam));
+        if (!param) return 1;
+        wcscpy_s(param->cmdLine, _countof(param->cmdLine), pipelineCmd);
+        param->jobId = 0;
+        HANDLE thread = CreateThread(NULL, 0, BgJobThreadProc, param, CREATE_SUSPENDED, NULL);
+        if (!thread) {
+            free(param);
+            return 1;
+        }
+        int jobId = JobsAdd(GetCurrentProcessId(), NULL, thread, pipelineCmd, JOB_RUNNING);
+        if (jobId <= 0) {
+            TerminateThread(thread, 1);
+            CloseHandle(thread);
+            free(param);
+            return 1;
+        }
+        param->jobId = jobId;
+        ResumeThread(thread);
+        wprintf(L"[%d] %lu\n", jobId, (unsigned long)GetCurrentProcessId());
+        return 0;
     }
 
     wchar_t (*stages)[MAX_CMD_LEN] = (wchar_t (*)[MAX_CMD_LEN])calloc(MAX_PIPE_STAGES, sizeof(*stages));
@@ -36030,11 +43215,6 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
         return ExecuteSingleWithRedirection(pipelineCmd, inBackground);
     }
 
-    wchar_t selfExe[MAX_PATH_LEN] = {0};
-    if (!GetModuleFileNameW(NULL, selfExe, MAX_PATH_LEN) || !selfExe[0]) {
-        wcscpy_s(selfExe, MAX_PATH_LEN, L"cmdc.exe");
-    }
-
     HANDLE hReadPipes[MAX_PIPE_STAGES] = {0};
     HANDLE hWritePipes[MAX_PIPE_STAGES] = {0};
     SECURITY_ATTRIBUTES sa;
@@ -36058,10 +43238,18 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
         SetHandleInformation(hWritePipes[i], HANDLE_FLAG_INHERIT, 0);
     }
 
-    PROCESS_INFORMATION pi[MAX_PIPE_STAGES] = {0};
-    HANDLE hProcesses[MAX_PIPE_STAGES] = {0};
-    size_t procCount = 0;
+    CmdcWorkerLease *workers[MAX_PIPE_STAGES] = {0};
+    int stageExitCodes[MAX_PIPE_STAGES] = {0};
     bool spawnFailed = false;
+    LPWCH pipelineEnvironment = ShellCreateProcessEnvironment();
+    if (!pipelineEnvironment) {
+        for (size_t k = 0; k + 1 < stageCount; k++) {
+            CloseHandle(hReadPipes[k]);
+            CloseHandle(hWritePipes[k]);
+        }
+        free(stages);
+        return 1;
+    }
 
     for (size_t i = 0; i < stageCount; i++) {
         if (g_Interrupted) {
@@ -36069,124 +43257,25 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
             break;
         }
 
-        bool openedIn = false;
-        bool openedOut = false;
-        DWORD origInFlags = 0;
-        DWORD origOutFlags = 0;
-
         HANDLE hIn = (i == 0) ? GetStdHandle(STD_INPUT_HANDLE) : hReadPipes[i - 1];
         HANDLE hOut = (i + 1 == stageCount) ? GetStdHandle(STD_OUTPUT_HANDLE) : hWritePipes[i];
-
-        if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
-            hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-            openedIn = true;
-        } else {
-            GetHandleInformation(hIn, &origInFlags);
+        HANDLE hError = GetStdHandle(STD_ERROR_HANDLE);
+        workers[i] = CmdcWorkerAcquire();
+        bool submitted = workers[i] &&
+            CmdcWorkerSubmitWithEnvironment(workers[i], stages[i],
+                                            hIn, hOut, hError,
+                                            pipelineEnvironment);
+        if (!submitted && workers[i]) {
+            int ignored = 0;
+            CmdcWorkerWait(workers[i], &ignored);
+            workers[i] = CmdcWorkerAcquire();
+            submitted = workers[i] &&
+                CmdcWorkerSubmitWithEnvironment(workers[i], stages[i],
+                                                hIn, hOut, hError,
+                                                pipelineEnvironment);
         }
-        if (hOut == INVALID_HANDLE_VALUE || hOut == NULL) {
-            hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-            openedOut = true;
-        } else {
-            GetHandleInformation(hOut, &origOutFlags);
-        }
-
-        SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-
-        STARTUPINFOW si;
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = hIn;
-        si.hStdOutput = hOut;
-        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-
-        /* Sanitize std handles: ensure non-null and inheritable */
-        bool openedErr = false;
-        if (si.hStdError == NULL || si.hStdError == INVALID_HANDLE_VALUE) {
-            si.hStdError = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-            openedErr = true;
-        }
-        SetHandleInformation(si.hStdError, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-
-        wchar_t childCmd[MAX_CMD_LEN * 2];
-        swprintf_s(childCmd, _countof(childCmd), L"\"%s\" /d /q /c %s", selfExe, stages[i]);
-
-        /* Use explicit handle inheritance list to prevent leaking unrelated handles */
-        SIZE_T attrSize = 0;
-        InitializeProcThreadAttributeList(NULL, 1, 0, &attrSize);
-        PPROC_THREAD_ATTRIBUTE_LIST attrList = (PPROC_THREAD_ATTRIBUTE_LIST)malloc(attrSize);
-        if (attrList) {
-            if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
-                free(attrList);
-                spawnFailed = true;
-                if (openedIn) CloseHandle(hIn);
-                else SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, origInFlags);
-                if (openedOut) CloseHandle(hOut);
-                else SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, origOutFlags);
-                if (openedErr) CloseHandle(si.hStdError);
-                break;
-            }
-            HANDLE inheritHandles[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
-            /* Deduplicate: if any two handles are the same, only include unique ones */
-            size_t inheritCount = 3;
-            if (inheritHandles[0] == inheritHandles[1]) {
-                inheritHandles[1] = inheritHandles[2];
-                inheritCount = 2;
-            }
-            if (inheritCount == 3 && inheritHandles[0] == inheritHandles[2]) {
-                inheritCount = 2;
-            }
-            if (inheritCount == 3 && inheritHandles[1] == inheritHandles[2]) {
-                inheritCount = 2;
-            }
-            if (inheritCount == 2 && inheritHandles[0] == inheritHandles[1]) {
-                inheritCount = 1;
-            }
-            UpdateProcThreadAttribute(
-                attrList, 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inheritHandles, (DWORD)(inheritCount * sizeof(HANDLE)),
-                NULL, NULL
-            );
-
-            STARTUPINFOEXW siEx = { 0 };
-            siEx.StartupInfo = si;
-            siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
-            siEx.lpAttributeList = attrList;
-
-            if (!CreateProcessW(NULL, childCmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &siEx.StartupInfo, &pi[i])) {
-                spawnFailed = true;
-            } else {
-                hProcesses[procCount++] = pi[i].hProcess;
-            }
-
-            DeleteProcThreadAttributeList(attrList);
-            free(attrList);
-        } else {
-            /* Fallback to blanket inheritance if attribute list allocation fails */
-            if (!CreateProcessW(NULL, childCmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi[i])) {
-                spawnFailed = true;
-            } else {
-                hProcesses[procCount++] = pi[i].hProcess;
-            }
-        }
-
-        if (openedIn) {
-            CloseHandle(hIn);
-        } else {
-            SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, origInFlags);
-        }
-        if (openedOut) {
-            CloseHandle(hOut);
-        } else {
-            SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, origOutFlags);
-        }
-        if (openedErr) {
-            CloseHandle(si.hStdError);
+        if (!submitted) {
+            spawnFailed = true;
         }
 
         /* Close parent's copy of pipe ends after spawning each stage to prevent
@@ -36203,63 +43292,32 @@ int ExecutePipelineSegment(wchar_t *pipelineCmd, bool inBackground) {
 
         if (spawnFailed) break;
     }
+    ShellDestroyProcessEnvironment(pipelineEnvironment);
 
     int lastRc = 0;
     if (spawnFailed) {
-        /* pi[] is indexed by stage, not compacted like hProcesses[], so walk every stage */
         for (size_t k = 0; k < stageCount; k++) {
-            if (pi[k].hProcess) {
-                TerminateProcess(pi[k].hProcess, 1);
-                CloseHandle(pi[k].hProcess);
+            if (workers[k]) {
+                CmdcWorkerWait(workers[k], &stageExitCodes[k]);
             }
-            if (pi[k].hThread) CloseHandle(pi[k].hThread);
         }
         lastRc = 1;
-    } else if (inBackground && stageCount > 0) {
-        size_t lastIdx = stageCount - 1;
-        for (size_t k = 0; k < lastIdx; k++) {
-            if (pi[k].hProcess) CloseHandle(pi[k].hProcess);
-            if (pi[k].hThread) CloseHandle(pi[k].hThread);
-        }
-        int jid = JobsAdd(pi[lastIdx].dwProcessId, pi[lastIdx].hProcess, pi[lastIdx].hThread, pipelineCmd, JOB_RUNNING);
-        if (jid > 0) {
-            wprintf(L"[%d] %lu\n", jid, pi[lastIdx].dwProcessId);
-        } else {
-            CloseHandle(pi[lastIdx].hProcess);
-            CloseHandle(pi[lastIdx].hThread);
-        }
-        lastRc = 0;
     } else {
-        while (1) {
-            DWORD waitRes = WaitForMultipleObjects((DWORD)procCount, hProcesses, TRUE, 50);
-            if (waitRes != WAIT_TIMEOUT) break;
-            if (g_Interrupted) {
-                for (size_t k = 0; k < procCount; k++) {
-                    TerminateProcess(hProcesses[k], 1);
-                }
+        for (size_t k = 0; k < stageCount; k++) {
+            if (!CmdcWorkerWait(workers[k], &stageExitCodes[k])) {
                 lastRc = 1;
-                break;
             }
         }
-        if (!g_Interrupted) {
-            if (g_CurrentScript && g_CurrentScript->active && g_CurrentScript->pipefail) {
-                lastRc = 0;
-                for (size_t k = 0; k < procCount; k++) {
-                    DWORD stageExit = 0;
-                    GetExitCodeProcess(pi[k].hProcess, &stageExit);
-                    if (stageExit != 0) {
-                        lastRc = (int)stageExit;
-                    }
+        if (g_CurrentScript && g_CurrentScript->active && g_CurrentScript->pipefail) {
+            lastRc = 0;
+            for (size_t k = stageCount; k > 0; k--) {
+                if (stageExitCodes[k - 1] != 0) {
+                    lastRc = stageExitCodes[k - 1];
+                    break;
                 }
-            } else {
-                DWORD exitCode = 0;
-                GetExitCodeProcess(pi[stageCount - 1].hProcess, &exitCode);
-                lastRc = (int)exitCode;
             }
-        }
-        for (size_t k = 0; k < procCount; k++) {
-            CloseHandle(pi[k].hProcess);
-            CloseHandle(pi[k].hThread);
+        } else if (stageCount) {
+            lastRc = stageExitCodes[stageCount - 1];
         }
     }
 
@@ -36302,7 +43360,8 @@ int ExecuteCommand(wchar_t *cmdLine) {
         }
     }
 
-    while (cmdLine[0] == L'(' && cmdLine[1] != L'(') {
+    bool isPosixCommand = (g_CurrentScript && g_CurrentScript->active && g_CurrentScript->isPosix);
+    while (!isPosixCommand && cmdLine[0] == L'(' && cmdLine[1] != L'(') {
         size_t cl = wcslen(cmdLine);
         if (cl >= 2 && cmdLine[cl - 1] == L')') {
             int depth = 0;
@@ -36496,6 +43555,948 @@ int ExecuteCommand(wchar_t *cmdLine) {
     return g_LastExitCode;
 }
 
+/* --- cmdc_worker.c --- */
+
+
+#define CMDC_WORKER_MAGIC 0x5743444du
+#define CMDC_WORKER_VERSION 1u
+#define CMDC_WORKER_RUN 1u
+#define CMDC_WORKER_QUIT 2u
+
+typedef struct {
+    DWORD magic;
+    DWORD version;
+    DWORD type;
+    DWORD requestId;
+    DWORD commandChars;
+    DWORD cwdChars;
+    DWORD environmentBytes;
+    UINT64 inputHandle;
+    UINT64 outputHandle;
+    UINT64 errorHandle;
+} CmdcWorkerRequest;
+
+typedef struct {
+    DWORD magic;
+    DWORD requestId;
+    int exitCode;
+    DWORD status;
+} CmdcWorkerResponse;
+
+struct CmdcWorkerLease {
+    HANDLE process;
+    HANDLE request;
+    HANDLE response;
+    DWORD pid;
+    DWORD nextRequestId;
+    bool alive;
+    bool busy;
+};
+
+static CRITICAL_SECTION s_WorkerLock;
+static bool s_WorkerLockReady;
+static CmdcWorkerLease s_Workers[MAX_PIPE_STAGES];
+static size_t s_WorkersSpawned;
+static size_t s_WorkersReused;
+static size_t s_WorkersDeaths;
+
+static void WorkerInitLock(void) {
+    if (!s_WorkerLockReady) {
+        InitializeCriticalSection(&s_WorkerLock);
+        s_WorkerLockReady = true;
+    }
+}
+
+static bool ReadFull(HANDLE handle, void *buffer, DWORD bytes) {
+    unsigned char *cursor = (unsigned char *)buffer;
+    DWORD left = bytes;
+    while (left) {
+        DWORD read = 0;
+        if (!ReadFile(handle, cursor, left, &read, NULL) || read == 0) return false;
+        cursor += read;
+        left -= read;
+    }
+    return true;
+}
+
+static bool WriteFull(HANDLE handle, const void *buffer, DWORD bytes) {
+    const unsigned char *cursor = (const unsigned char *)buffer;
+    DWORD left = bytes;
+    while (left) {
+        DWORD written = 0;
+        if (!WriteFile(handle, cursor, left, &written, NULL) || written == 0) return false;
+        cursor += written;
+        left -= written;
+    }
+    return true;
+}
+
+static HANDLE DuplicateToWorker(HANDLE source, HANDLE process) {
+    HANDLE copy = NULL;
+    return source && source != INVALID_HANDLE_VALUE &&
+           DuplicateHandle(GetCurrentProcess(), source, process, &copy,
+                           0, FALSE, DUPLICATE_SAME_ACCESS)
+        ? copy : NULL;
+}
+
+static void WorkerDiscard(CmdcWorkerLease *worker) {
+    if (worker->request) CloseHandle(worker->request);
+    if (worker->response) CloseHandle(worker->response);
+    if (worker->process) CloseHandle(worker->process);
+    ZeroMemory(worker, sizeof(*worker));
+}
+
+static bool WorkerSpawn(CmdcWorkerLease *worker) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE childRequest = NULL;
+    HANDLE parentRequest = NULL;
+    HANDLE parentResponse = NULL;
+    HANDLE childResponse = NULL;
+    if (!CreatePipe(&childRequest, &parentRequest, &sa, 65536) ||
+        !CreatePipe(&parentResponse, &childResponse, &sa, 65536)) {
+        if (childRequest) CloseHandle(childRequest);
+        if (parentRequest) CloseHandle(parentRequest);
+        if (parentResponse) CloseHandle(parentResponse);
+        if (childResponse) CloseHandle(childResponse);
+        return false;
+    }
+    SetHandleInformation(parentRequest, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(parentResponse, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = childRequest;
+    si.hStdOutput = childResponse;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    if (!si.hStdError || si.hStdError == INVALID_HANDLE_VALUE) {
+        si.hStdError = childResponse;
+    }
+    SetHandleInformation(childRequest, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    SetHandleInformation(childResponse, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+    wchar_t exe[MAX_PATH_LEN];
+    wchar_t commandLine[MAX_PATH_LEN + 32];
+    if (!GetModuleFileNameW(NULL, exe, _countof(exe)) ||
+        swprintf_s(commandLine, _countof(commandLine), L"\"%s\" --internal-worker", exe) < 0) {
+        CloseHandle(childRequest);
+        CloseHandle(parentRequest);
+        CloseHandle(parentResponse);
+        CloseHandle(childResponse);
+        return false;
+    }
+
+    PROCESS_INFORMATION pi = {0};
+    BOOL created = CreateProcessW(NULL, commandLine, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                                  NULL, NULL, &si, &pi);
+    CloseHandle(childRequest);
+    CloseHandle(childResponse);
+    if (!created) {
+        CloseHandle(parentRequest);
+        CloseHandle(parentResponse);
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    worker->process = pi.hProcess;
+    worker->pid = pi.dwProcessId;
+    worker->request = parentRequest;
+    worker->response = parentResponse;
+    worker->nextRequestId = 1;
+    worker->alive = true;
+    worker->busy = false;
+    CmdcWorkerResponse ready = {0};
+    if (!ReadFull(parentResponse, &ready, sizeof(ready)) ||
+        ready.magic != CMDC_WORKER_MAGIC || ready.requestId != 0 ||
+        ready.status != 0) {
+        TerminateProcess(pi.hProcess, 1);
+        WorkerDiscard(worker);
+        return false;
+    }
+    s_WorkersSpawned++;
+    return true;
+}
+
+CmdcWorkerLease *CmdcWorkerAcquire(void) {
+    WorkerInitLock();
+    EnterCriticalSection(&s_WorkerLock);
+    CmdcWorkerLease *found = NULL;
+    for (size_t i = 0; i < _countof(s_Workers); i++) {
+        CmdcWorkerLease *candidate = &s_Workers[i];
+        if (candidate->alive &&
+            WaitForSingleObject(candidate->process, 0) == WAIT_OBJECT_0) {
+            s_WorkersDeaths++;
+            WorkerDiscard(candidate);
+        }
+        if (candidate->alive && !candidate->busy) {
+            found = candidate;
+            s_WorkersReused++;
+            break;
+        }
+        if (!found && !candidate->alive) found = candidate;
+    }
+    if (found && !found->alive && !WorkerSpawn(found)) found = NULL;
+    if (found) found->busy = true;
+    LeaveCriticalSection(&s_WorkerLock);
+    return found;
+}
+
+bool CmdcWorkerSubmit(CmdcWorkerLease *lease, const wchar_t *command,
+                      HANDLE input, HANDLE output, HANDLE error) {
+    LPWCH environment = GetEnvironmentStringsW();
+    if (!environment) return false;
+    bool success = CmdcWorkerSubmitWithEnvironment(
+        lease, command, input, output, error, environment);
+    FreeEnvironmentStringsW(environment);
+    return success;
+}
+
+bool CmdcWorkerSubmitWithEnvironment(CmdcWorkerLease *lease,
+                                     const wchar_t *command,
+                                     HANDLE input, HANDLE output, HANDLE error,
+                                     const wchar_t *environment) {
+    if (!lease || !lease->alive || !command) return false;
+
+    wchar_t cwd[MAX_PATH_LEN] = {0};
+    GetCurrentDirectoryW(_countof(cwd), cwd);
+    if (!environment) return false;
+    size_t environmentChars = 0;
+    while (environmentChars < 1024u * 1024u &&
+           !(environment[environmentChars] == 0 && environment[environmentChars + 1] == 0)) {
+        environmentChars++;
+    }
+    environmentChars += 2;
+    if (environmentChars > MAXDWORD / sizeof(wchar_t)) {
+        return false;
+    }
+
+    size_t commandChars = wcslen(command) + 1;
+    size_t cwdChars = wcslen(cwd) + 1;
+    HANDLE childInput = DuplicateToWorker(input, lease->process);
+    HANDLE childOutput = DuplicateToWorker(output, lease->process);
+    HANDLE childError = DuplicateToWorker(error, lease->process);
+    bool success = commandChars <= MAXDWORD && cwdChars <= MAXDWORD && childInput &&
+                   childOutput && childError;
+
+    CmdcWorkerRequest request = {0};
+    request.magic = CMDC_WORKER_MAGIC;
+    request.version = CMDC_WORKER_VERSION;
+    request.type = CMDC_WORKER_RUN;
+    request.requestId = lease->nextRequestId++;
+    request.commandChars = (DWORD)commandChars;
+    request.cwdChars = (DWORD)cwdChars;
+    request.environmentBytes = (DWORD)(environmentChars * sizeof(wchar_t));
+    request.inputHandle = (UINT64)(uintptr_t)childInput;
+    request.outputHandle = (UINT64)(uintptr_t)childOutput;
+    request.errorHandle = (UINT64)(uintptr_t)childError;
+
+    if (success) {
+        success = WriteFull(lease->request, &request, sizeof(request)) &&
+                  WriteFull(lease->request, command, request.commandChars * sizeof(wchar_t)) &&
+                  WriteFull(lease->request, cwd, request.cwdChars * sizeof(wchar_t)) &&
+                  WriteFull(lease->request, environment, request.environmentBytes);
+    }
+    if (!success) {
+        lease->alive = false;
+        TerminateProcess(lease->process, 1);
+    } else {
+        CmdcWorkerResponse accepted = {0};
+        success = ReadFull(lease->response, &accepted, sizeof(accepted)) &&
+                  accepted.magic == CMDC_WORKER_MAGIC &&
+                  accepted.requestId == request.requestId &&
+                  accepted.status == ERROR_IO_PENDING;
+        if (!success) {
+            lease->alive = false;
+            TerminateProcess(lease->process, 1);
+        }
+        CmdcWorkerResponse installed = {0};
+        if (success) {
+            success = ReadFull(lease->response, &installed, sizeof(installed)) &&
+                      installed.magic == CMDC_WORKER_MAGIC &&
+                      installed.requestId == request.requestId &&
+                      installed.status == ERROR_MORE_DATA;
+            if (!success) {
+                lease->alive = false;
+                TerminateProcess(lease->process, 1);
+            }
+        }
+    }
+    return success;
+}
+
+bool CmdcWorkerWait(CmdcWorkerLease *lease, int *exitCode) {
+    if (!lease || !exitCode) return false;
+    CmdcWorkerResponse response = {0};
+    bool readOk = lease->alive &&
+                  ReadFull(lease->response, &response, sizeof(response));
+    bool ok = readOk && response.magic == CMDC_WORKER_MAGIC && response.status == 0;
+    if (ok) {
+        *exitCode = response.exitCode;
+    } else {
+        s_WorkersDeaths++;
+        lease->alive = false;
+        if (lease->process) TerminateProcess(lease->process, 1);
+        *exitCode = 1;
+    }
+    WorkerInitLock();
+    EnterCriticalSection(&s_WorkerLock);
+    lease->busy = false;
+    if (!lease->alive) WorkerDiscard(lease);
+    LeaveCriticalSection(&s_WorkerLock);
+    return ok;
+}
+
+void CmdcWorkerShutdown(void) {
+    WorkerInitLock();
+    EnterCriticalSection(&s_WorkerLock);
+    for (size_t i = 0; i < _countof(s_Workers); i++) {
+        CmdcWorkerLease *worker = &s_Workers[i];
+        if (!worker->alive) continue;
+        CmdcWorkerRequest quit = {0};
+        quit.magic = CMDC_WORKER_MAGIC;
+        quit.version = CMDC_WORKER_VERSION;
+        quit.type = CMDC_WORKER_QUIT;
+        WriteFull(worker->request, &quit, sizeof(quit));
+        CloseHandle(worker->request);
+        worker->request = NULL;
+    }
+    LeaveCriticalSection(&s_WorkerLock);
+    for (size_t i = 0; i < _countof(s_Workers); i++) {
+        CmdcWorkerLease *worker = &s_Workers[i];
+        if (!worker->alive) continue;
+        WaitForSingleObject(worker->process, 2000);
+        if (WaitForSingleObject(worker->process, 0) != WAIT_OBJECT_0) {
+            TerminateProcess(worker->process, 1);
+        }
+        EnterCriticalSection(&s_WorkerLock);
+        WorkerDiscard(worker);
+        LeaveCriticalSection(&s_WorkerLock);
+    }
+}
+
+void CmdcWorkerTestStats(size_t *active, size_t *spawned, size_t *reused,
+                         size_t *deaths) {
+    WorkerInitLock();
+    EnterCriticalSection(&s_WorkerLock);
+    size_t count = 0;
+    for (size_t i = 0; i < _countof(s_Workers); i++) if (s_Workers[i].alive) count++;
+    if (active) *active = count;
+    if (spawned) *spawned = s_WorkersSpawned;
+    if (reused) *reused = s_WorkersReused;
+    if (deaths) *deaths = s_WorkersDeaths;
+    LeaveCriticalSection(&s_WorkerLock);
+}
+
+bool CmdcWorkerTestKillOneIdle(void) {
+    WorkerInitLock();
+    EnterCriticalSection(&s_WorkerLock);
+    bool killed = false;
+    for (size_t i = 0; i < _countof(s_Workers); i++) {
+        if (s_Workers[i].alive && !s_Workers[i].busy) {
+            TerminateProcess(s_Workers[i].process, 1);
+            WaitForSingleObject(s_Workers[i].process, INFINITE);
+            killed = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&s_WorkerLock);
+    return killed;
+}
+
+static void ApplyEnvironment(const wchar_t *environment) {
+    LPWCH current = GetEnvironmentStringsW();
+    if (current) {
+        for (const wchar_t *entry = current; entry[0]; entry += wcslen(entry) + 1) {
+            if (entry[0] == L'=') continue;
+            const wchar_t *equals = wcschr(entry, L'=');
+            if (!equals) continue;
+            size_t nameChars = (size_t)(equals - entry);
+            bool found = false;
+            for (const wchar_t *wanted = environment; wanted[0];
+                 wanted += wcslen(wanted) + 1) {
+                if (wanted[0] != L'=' &&
+                    _wcsnicmp(entry, wanted, nameChars) == 0 &&
+                    wanted[nameChars] == L'=') {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                wchar_t name[1024] = {0};
+                if (nameChars < _countof(name)) {
+                    wmemcpy(name, entry, nameChars);
+                    name[nameChars] = L'\0';
+                    SetEnvironmentVariableW(name, NULL);
+                }
+            }
+        }
+        FreeEnvironmentStringsW(current);
+    }
+    for (const wchar_t *entry = environment; entry[0]; entry += wcslen(entry) + 1) {
+        if (entry[0] == L'=') continue;
+        const wchar_t *equals = wcschr(entry, L'=');
+        if (!equals) continue;
+        wchar_t name[1024] = {0};
+        size_t nameChars = (size_t)(equals - entry);
+        if (nameChars >= _countof(name)) continue;
+        wmemcpy(name, entry, nameChars);
+        name[nameChars] = L'\0';
+        SetEnvironmentVariableW(name, equals + 1);
+    }
+}
+
+static bool InstallWorkerHandles(HANDLE input, HANDLE output, HANDLE error,
+                                 const HANDLE savedHandles[3], int savedFds[3]) {
+    HANDLE handles[3] = { input, output, error };
+    FILE *streams[3] = { stdin, stdout, stderr };
+    int flags[3] = { _O_TEXT | _O_RDONLY, _O_TEXT | _O_WRONLY,
+                     _O_TEXT | _O_WRONLY };
+    for (int i = 0; i < 3; i++) {
+        savedFds[i] = _dup(_fileno(streams[i]));
+        if (savedFds[i] < 0) {
+            for (int j = i; j < 3; j++) {
+                if (handles[j]) CloseHandle(handles[j]);
+            }
+            for (int j = 0; j < i; j++) {
+                _dup2(savedFds[j], _fileno(streams[j]));
+                _close(savedFds[j]);
+                SetStdHandle(STD_INPUT_HANDLE + j, savedHandles[j]);
+                clearerr(streams[j]);
+            }
+            return false;
+        }
+        int fd = _open_osfhandle((intptr_t)handles[i], flags[i]);
+        if (fd < 0 || _dup2(fd, _fileno(streams[i])) < 0) {
+            if (fd >= 0) {
+                _close(fd);
+            } else if (handles[i]) {
+                CloseHandle(handles[i]);
+            }
+            for (int j = i + 1; j < 3; j++) {
+                if (handles[j]) CloseHandle(handles[j]);
+            }
+            _close(savedFds[i]);
+            for (int j = 0; j < i; j++) {
+                _dup2(savedFds[j], _fileno(streams[j]));
+                _close(savedFds[j]);
+                SetStdHandle(STD_INPUT_HANDLE + j, savedHandles[j]);
+                clearerr(streams[j]);
+            }
+            return false;
+        }
+        _close(fd);
+        SetStdHandle(STD_INPUT_HANDLE + i,
+                     (HANDLE)_get_osfhandle(_fileno(streams[i])));
+        clearerr(streams[i]);
+    }
+    return true;
+}
+
+static void RestoreWorkerHandles(const HANDLE savedHandles[3], const int savedFds[3]) {
+    FILE *streams[3] = { stdin, stdout, stderr };
+    for (int i = 0; i < 3; i++) {
+        fflush(streams[i]);
+        _dup2(savedFds[i], _fileno(streams[i]));
+        _close(savedFds[i]);
+        SetStdHandle(STD_INPUT_HANDLE + i, savedHandles[i]);
+        clearerr(streams[i]);
+    }
+}
+
+int CmdcWorkerMain(void) {
+    HANDLE requestPipe = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE responsePipe = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE controlInput = NULL;
+    HANDLE controlResponse = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), requestPipe, GetCurrentProcess(), &controlInput,
+                         0, FALSE, DUPLICATE_SAME_ACCESS) ||
+        !DuplicateHandle(GetCurrentProcess(), responsePipe, GetCurrentProcess(), &controlResponse,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        if (controlInput) CloseHandle(controlInput);
+        if (controlResponse) CloseHandle(controlResponse);
+        return 1;
+    }
+    CmdcWorkerResponse ready = { CMDC_WORKER_MAGIC, 0, 0, 0 };
+    if (!WriteFull(controlResponse, &ready, sizeof(ready))) {
+        CloseHandle(controlInput);
+        CloseHandle(controlResponse);
+        return 1;
+    }
+    for (;;) {
+        CmdcWorkerRequest request = {0};
+        if (!ReadFull(controlInput, &request, sizeof(request))) break;
+        CmdcWorkerResponse invalid = { CMDC_WORKER_MAGIC, request.requestId, 1, ERROR_INVALID_DATA };
+        if (request.magic != CMDC_WORKER_MAGIC || request.version != CMDC_WORKER_VERSION) {
+            WriteFull(controlResponse, &invalid, sizeof(invalid));
+            break;
+        }
+        if (request.type == CMDC_WORKER_QUIT) break;
+        if (request.type != CMDC_WORKER_RUN ||
+            request.commandChars == 0 || request.commandChars > MAX_CMD_LEN ||
+            request.cwdChars == 0 || request.cwdChars > MAX_PATH_LEN ||
+            request.environmentBytes < sizeof(wchar_t) * 2 ||
+            request.environmentBytes > 2u * 1024u * 1024u) {
+            invalid.status = ERROR_BAD_LENGTH;
+            WriteFull(controlResponse, &invalid, sizeof(invalid));
+            break;
+        }
+
+        wchar_t *command = (wchar_t *)malloc(request.commandChars * sizeof(wchar_t));
+        wchar_t *cwd = (wchar_t *)malloc(request.cwdChars * sizeof(wchar_t));
+        wchar_t *environment = (wchar_t *)malloc(request.environmentBytes);
+        bool ok = command && cwd && environment &&
+                  ReadFull(controlInput, command, request.commandChars * sizeof(wchar_t)) &&
+                  ReadFull(controlInput, cwd, request.cwdChars * sizeof(wchar_t)) &&
+                  ReadFull(controlInput, environment, request.environmentBytes);
+        CmdcWorkerResponse accepted = {
+            CMDC_WORKER_MAGIC, request.requestId, 0, ERROR_IO_PENDING
+        };
+        if (!ok || !WriteFull(controlResponse, &accepted, sizeof(accepted))) {
+            free(command);
+            free(cwd);
+            free(environment);
+            break;
+        }
+        CmdcWorkerResponse response = {0};
+        response.magic = CMDC_WORKER_MAGIC;
+        response.requestId = request.requestId;
+        int exitCode = 1;
+        if (ok) {
+            command[request.commandChars - 1] = L'\0';
+            cwd[request.cwdChars - 1] = L'\0';
+            ((wchar_t *)((BYTE *)environment + request.environmentBytes))[-1] = L'\0';
+            ApplyEnvironment(environment);
+            SetCurrentDirectoryW(cwd);
+            HANDLE savedHandles[3] = {
+                GetStdHandle(STD_INPUT_HANDLE),
+                GetStdHandle(STD_OUTPUT_HANDLE),
+                GetStdHandle(STD_ERROR_HANDLE)
+            };
+            int savedFds[3] = { -1, -1, -1 };
+            ok = InstallWorkerHandles((HANDLE)(uintptr_t)request.inputHandle,
+                                      (HANDLE)(uintptr_t)request.outputHandle,
+                                      (HANDLE)(uintptr_t)request.errorHandle,
+                                      savedHandles, savedFds);
+            CmdcWorkerResponse installed = {
+                CMDC_WORKER_MAGIC, request.requestId, 0, ok ? ERROR_MORE_DATA : ERROR_INVALID_HANDLE
+            };
+            WriteFull(controlResponse, &installed, sizeof(installed));
+            if (ok) {
+                exitCode = ExecuteCommand(command);
+                fflush(stdout);
+                fflush(stderr);
+                RestoreWorkerHandles(savedHandles, savedFds);
+            }
+        }
+        free(command);
+        free(cwd);
+        free(environment);
+        response.exitCode = exitCode;
+        response.status = ok ? 0 : ERROR_INVALID_PARAMETER;
+        if (!WriteFull(controlResponse, &response, sizeof(response))) break;
+    }
+    CloseHandle(controlInput);
+    CloseHandle(controlResponse);
+    return 0;
+}
+
+/* --- cmdc_terminal.c --- */
+
+
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE ((DWORD_PTR)0x00020016)
+#endif
+
+typedef void *CMDC_HPCON;
+typedef HRESULT (WINAPI *CreatePseudoConsoleFn)(
+    COORD, HANDLE, HANDLE, DWORD, CMDC_HPCON *);
+typedef void (WINAPI *ClosePseudoConsoleFn)(CMDC_HPCON);
+
+typedef struct {
+    DWORD pid;
+    CMDC_HPCON pseudo;
+    HANDLE input;
+    HANDLE output;
+    HANDLE hostInput;
+    HANDLE hostOutput;
+    HANDLE hostError;
+    HANDLE process;
+    HANDLE outputThread;
+    HANDLE inputThread;
+    HANDLE closed;
+    DWORD hostInputMode;
+    DWORD hostOutputMode;
+    bool hostModesChanged;
+    volatile LONG foreground;
+} CmdcTerminalSession;
+
+static CRITICAL_SECTION s_TerminalLock;
+static bool s_TerminalLockReady;
+static CmdcTerminalSession s_Terminals[MAX_JOBS];
+
+static CreatePseudoConsoleFn s_CreatePseudoConsole;
+static ClosePseudoConsoleFn s_ClosePseudoConsole;
+static bool s_TerminalApiProbed;
+
+static void TerminalLock(void) {
+    if (!s_TerminalLockReady) {
+        InitializeCriticalSection(&s_TerminalLock);
+        s_TerminalLockReady = true;
+    }
+    EnterCriticalSection(&s_TerminalLock);
+}
+
+static void TerminalUnlock(void) {
+    LeaveCriticalSection(&s_TerminalLock);
+}
+
+static bool TerminalLoadApi(void) {
+    if (s_TerminalApiProbed) return s_CreatePseudoConsole && s_ClosePseudoConsole;
+    s_TerminalApiProbed = true;
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel) return false;
+    s_CreatePseudoConsole = (CreatePseudoConsoleFn)(void *)GetProcAddress(
+        kernel, "CreatePseudoConsole");
+    s_ClosePseudoConsole = (ClosePseudoConsoleFn)(void *)GetProcAddress(
+        kernel, "ClosePseudoConsole");
+    return s_CreatePseudoConsole && s_ClosePseudoConsole;
+}
+
+static CmdcTerminalSession *FindTerminal(DWORD pid) {
+    for (size_t i = 0; i < _countof(s_Terminals); i++) {
+        if (s_Terminals[i].pid == pid) return &s_Terminals[i];
+    }
+    return NULL;
+}
+
+static DWORD WINAPI TerminalOutputPump(void *argument) {
+    CmdcTerminalSession *session = (CmdcTerminalSession *)argument;
+    unsigned char buffer[8192];
+    for (;;) {
+        DWORD bytes = 0;
+        if (!ReadFile(session->output, buffer, sizeof(buffer), &bytes, NULL) ||
+            bytes == 0) break;
+        HANDLE target = session->hostOutput;
+        DWORD offset = 0;
+        while (offset < bytes) {
+            DWORD written = 0;
+            if (!WriteFile(target, buffer + offset, bytes - offset, &written, NULL) ||
+                written == 0) break;
+            offset += written;
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI TerminalInputPump(void *argument) {
+    CmdcTerminalSession *session = (CmdcTerminalSession *)argument;
+    unsigned char buffer[4096];
+    for (;;) {
+        if (WaitForSingleObject(session->closed, 0) == WAIT_OBJECT_0) break;
+        if (!InterlockedCompareExchange(&session->foreground, 0, 0)) {
+            Sleep(25);
+            continue;
+        }
+        HANDLE waits[2] = { session->closed, session->hostInput };
+        DWORD ready = WaitForMultipleObjects(2, waits, FALSE, 100);
+        if (ready == WAIT_OBJECT_0) break;
+        if (ready != WAIT_OBJECT_0 + 1) continue;
+        if (!InterlockedCompareExchange(&session->foreground, 0, 0)) continue;
+        DWORD bytes = 0;
+        if (!ReadFile(session->hostInput, buffer, sizeof(buffer), &bytes, NULL) ||
+            bytes == 0) break;
+        DWORD offset = 0;
+        while (offset < bytes) {
+            DWORD written = 0;
+            if (!WriteFile(session->input, buffer + offset, bytes - offset, &written, NULL) ||
+                written == 0) return 0;
+            offset += written;
+        }
+    }
+    return 0;
+}
+
+static void CloseTerminalSession(CmdcTerminalSession *session) {
+    if (!session || session->pid == 0) return;
+    if (session->closed) SetEvent(session->closed);
+    if (session->inputThread) CancelSynchronousIo(session->inputThread);
+    if (session->outputThread) CancelSynchronousIo(session->outputThread);
+    if (session->pseudo) {
+        s_ClosePseudoConsole(session->pseudo);
+        session->pseudo = NULL;
+    }
+    if (session->input) {
+        CloseHandle(session->input);
+        session->input = NULL;
+    }
+    if (session->output) {
+        CloseHandle(session->output);
+        session->output = NULL;
+    }
+    if (session->inputThread) {
+        WaitForSingleObject(session->inputThread, INFINITE);
+        CloseHandle(session->inputThread);
+    }
+    if (session->outputThread) {
+        WaitForSingleObject(session->outputThread, INFINITE);
+        CloseHandle(session->outputThread);
+    }
+    if (session->hostModesChanged) {
+        if (session->hostInput) SetConsoleMode(session->hostInput,
+                                                session->hostInputMode);
+        if (session->hostOutput) SetConsoleMode(session->hostOutput,
+                                                 session->hostOutputMode);
+    }
+    if (session->process) CloseHandle(session->process);
+    if (session->closed) CloseHandle(session->closed);
+    ZeroMemory(session, sizeof(*session));
+}
+
+static DWORD WINAPI TerminalMonitor(void *argument) {
+    CmdcTerminalSession *session = (CmdcTerminalSession *)argument;
+    WaitForSingleObject(session->process, INFINITE);
+    TerminalLock();
+    if (session->pid != 0) CloseTerminalSession(session);
+    TerminalUnlock();
+    return 0;
+}
+
+bool CmdcTerminalCreateProcess(wchar_t *commandLine,
+                               HANDLE input, HANDLE output, HANDLE error,
+                               bool foreground,
+                               const wchar_t *environment,
+                               PROCESS_INFORMATION *process) {
+    if (!process || !commandLine || !TerminalLoadApi()) return false;
+    DWORD inputMode = 0, outputMode = 0;
+    if (!GetConsoleMode(input, &inputMode) ||
+        !GetConsoleMode(output, &outputMode)) return false;
+    DWORD rawInputMode = inputMode;
+    DWORD rawOutputMode = outputMode;
+    if (foreground) {
+        rawInputMode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
+                          ENABLE_PROCESSED_INPUT);
+        rawInputMode |= ENABLE_WINDOW_INPUT;
+#ifdef ENABLE_VIRTUAL_TERMINAL_INPUT
+        rawInputMode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+#endif
+        if (!SetConsoleMode(input, rawInputMode)) return false;
+#ifdef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        rawOutputMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if (!SetConsoleMode(output, rawOutputMode)) {
+            SetConsoleMode(input, inputMode);
+            return false;
+        }
+#endif
+    }
+
+    HANDLE pseudoInput = NULL, hostInput = NULL, pseudoOutput = NULL, hostOutput = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (!CreatePipe(&pseudoInput, &hostInput, &sa, 0) ||
+        !CreatePipe(&hostOutput, &pseudoOutput, &sa, 0)) {
+        if (pseudoInput) CloseHandle(pseudoInput);
+        if (hostInput) CloseHandle(hostInput);
+        if (pseudoOutput) CloseHandle(pseudoOutput);
+        if (hostOutput) CloseHandle(hostOutput);
+        if (foreground) {
+            SetConsoleMode(input, inputMode);
+            SetConsoleMode(output, outputMode);
+        }
+        return false;
+    }
+
+    CONSOLE_SCREEN_BUFFER_INFO info = {0};
+    COORD size = {80, 25};
+    if (GetConsoleScreenBufferInfo(output, &info)) {
+        size.X = info.srWindow.Right - info.srWindow.Left + 1;
+        size.Y = info.srWindow.Bottom - info.srWindow.Top + 1;
+        if (size.X < 20) size.X = 20;
+        if (size.Y < 5) size.Y = 5;
+    }
+    CMDC_HPCON pseudo = NULL;
+    HRESULT result = s_CreatePseudoConsole(size, pseudoInput, pseudoOutput, 0, &pseudo);
+    CloseHandle(pseudoInput);
+    CloseHandle(pseudoOutput);
+    if (FAILED(result)) {
+        CloseHandle(hostInput);
+        CloseHandle(hostOutput);
+        if (foreground) {
+            SetConsoleMode(input, inputMode);
+            SetConsoleMode(output, outputMode);
+        }
+        return false;
+    }
+
+    SIZE_T attributeSize = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attributeSize);
+    PPROC_THREAD_ATTRIBUTE_LIST attributes =
+        (PPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attributeSize);
+    if (!attributes ||
+        !InitializeProcThreadAttributeList(attributes, 1, 0, &attributeSize) ||
+        !UpdateProcThreadAttribute(attributes, 0,
+                                   PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                   pseudo, sizeof(pseudo), NULL, NULL)) {
+        if (attributes) HeapFree(GetProcessHeap(), 0, attributes);
+        s_ClosePseudoConsole(pseudo);
+        CloseHandle(hostInput);
+        CloseHandle(hostOutput);
+        if (foreground) {
+            SetConsoleMode(input, inputMode);
+            SetConsoleMode(output, outputMode);
+        }
+        return false;
+    }
+
+    STARTUPINFOEXW startup = {0};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = 0;
+    startup.lpAttributeList = attributes;
+    BOOL created = CreateProcessW(NULL, commandLine, NULL, NULL, FALSE,
+                                  EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                  (LPWCH)(uintptr_t)environment, NULL,
+                                  &startup.StartupInfo, process);
+    DeleteProcThreadAttributeList(attributes);
+    HeapFree(GetProcessHeap(), 0, attributes);
+    if (!created) {
+        s_ClosePseudoConsole(pseudo);
+        CloseHandle(hostInput);
+        CloseHandle(hostOutput);
+        if (foreground) {
+            SetConsoleMode(input, inputMode);
+            SetConsoleMode(output, outputMode);
+        }
+        return false;
+    }
+
+    TerminalLock();
+    CmdcTerminalSession *session = FindTerminal(0);
+    if (!session) {
+        TerminalUnlock();
+        TerminateProcess(process->hProcess, 1);
+        WaitForSingleObject(process->hProcess, 1000);
+        CloseHandle(process->hThread);
+        CloseHandle(process->hProcess);
+        ZeroMemory(process, sizeof(*process));
+        s_ClosePseudoConsole(pseudo);
+        CloseHandle(hostInput);
+        CloseHandle(hostOutput);
+        if (foreground) {
+            SetConsoleMode(input, inputMode);
+            SetConsoleMode(output, outputMode);
+        }
+        return false;
+    }
+    HANDLE closed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE sessionProcess = NULL;
+    if (!closed ||
+        !DuplicateHandle(GetCurrentProcess(), process->hProcess,
+                         GetCurrentProcess(), &sessionProcess,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        if (closed) CloseHandle(closed);
+        if (sessionProcess) CloseHandle(sessionProcess);
+        TerminalUnlock();
+        TerminateProcess(process->hProcess, 1);
+        WaitForSingleObject(process->hProcess, 1000);
+        CloseHandle(process->hThread);
+        CloseHandle(process->hProcess);
+        ZeroMemory(process, sizeof(*process));
+        s_ClosePseudoConsole(pseudo);
+        CloseHandle(hostInput);
+        CloseHandle(hostOutput);
+        if (foreground) {
+            SetConsoleMode(input, inputMode);
+            SetConsoleMode(output, outputMode);
+        }
+        return false;
+    }
+    session->pid = process->dwProcessId;
+    session->pseudo = pseudo;
+    session->input = hostInput;
+    session->output = hostOutput;
+    session->hostInput = input;
+    session->hostOutput = output;
+    session->hostError = error;
+    session->hostInputMode = inputMode;
+    session->hostOutputMode = outputMode;
+    session->hostModesChanged = foreground;
+    session->closed = closed;
+    session->foreground = foreground ? 1 : 0;
+    session->process = sessionProcess;
+    session->outputThread = CreateThread(NULL, 0, TerminalOutputPump, session, 0, NULL);
+    if (foreground) {
+        session->inputThread = CreateThread(NULL, 0, TerminalInputPump, session, 0, NULL);
+    }
+    HANDLE monitor = CreateThread(NULL, 0, TerminalMonitor, session, 0, NULL);
+    if (!session->outputThread || (foreground && !session->inputThread) || !monitor) {
+        if (monitor) CloseHandle(monitor);
+        TerminateProcess(process->hProcess, 1);
+        WaitForSingleObject(process->hProcess, 1000);
+        CloseTerminalSession(session);
+        CloseHandle(process->hThread);
+        CloseHandle(process->hProcess);
+        ZeroMemory(process, sizeof(*process));
+        TerminalUnlock();
+        return false;
+    }
+    CloseHandle(monitor);
+    TerminalUnlock();
+    return true;
+}
+
+void CmdcTerminalForeground(DWORD pid) {
+    TerminalLock();
+    CmdcTerminalSession *session = FindTerminal(pid);
+    if (session) {
+        if (!session->hostModesChanged && session->hostInput &&
+            session->hostOutput) {
+            DWORD rawInput = session->hostInputMode;
+            DWORD rawOutput = session->hostOutputMode;
+            rawInput &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
+                          ENABLE_PROCESSED_INPUT);
+            rawInput |= ENABLE_WINDOW_INPUT;
+#ifdef ENABLE_VIRTUAL_TERMINAL_INPUT
+            rawInput |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+#endif
+#ifdef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            rawOutput |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+#endif
+            if (SetConsoleMode(session->hostInput, rawInput) &&
+                SetConsoleMode(session->hostOutput, rawOutput)) {
+                session->hostModesChanged = true;
+            } else {
+                SetConsoleMode(session->hostInput, session->hostInputMode);
+            }
+        }
+        InterlockedExchange(&session->foreground, 1);
+        if (!session->inputThread) {
+            session->inputThread = CreateThread(
+                NULL, 0, TerminalInputPump, session, 0, NULL);
+        }
+    }
+    TerminalUnlock();
+}
+
+void CmdcTerminalBackground(DWORD pid) {
+    TerminalLock();
+    CmdcTerminalSession *session = FindTerminal(pid);
+    if (session) {
+        InterlockedExchange(&session->foreground, 0);
+        if (session->hostModesChanged) {
+            SetConsoleMode(session->hostInput, session->hostInputMode);
+            SetConsoleMode(session->hostOutput, session->hostOutputMode);
+            session->hostModesChanged = false;
+        }
+    }
+    TerminalUnlock();
+}
+
+void CmdcTerminalShutdown(void) {
+    TerminalLock();
+    for (size_t i = 0; i < _countof(s_Terminals); i++) {
+        CloseTerminalSession(&s_Terminals[i]);
+    }
+    TerminalUnlock();
+}
+
 /* --- cmdc_selftest.c --- */
 
 
@@ -36576,8 +44577,111 @@ static void TestDispatchExitCodes(void) {
     for (int i = 0; i < 800; i++) {
         wcscat_s(cmd, _countof(cmd), L"f(){ rem} ");
     }
+
     int rc = ExecuteCommand(cmd);
     Check(rc != 0, L"deeply nested definition chain is rejected instead of overflowing the stack");
+}
+
+static void TestPersistentWorkerStress(void) {
+    wchar_t cmd[MAX_CMD_LEN];
+    wcscpy_s(cmd, _countof(cmd), L"echo worker-reuse | findstr worker | head -n 1 > NUL");
+    Check(ExecuteCommand(cmd) == 0, L"persistent worker pipeline succeeds");
+
+    DWORD handlesBefore = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+    size_t active = 0, spawned = 0, reused = 0, deaths = 0;
+    CmdcWorkerTestStats(&active, &spawned, &reused, &deaths);
+    for (int i = 0; i < 200; i++) {
+        wcscpy_s(cmd, _countof(cmd),
+                 L"echo worker-reuse | findstr worker | head -n 1 > NUL");
+        if (ExecuteCommand(cmd) != 0) {
+            Check(false, L"persistent workers remain correct under stress");
+            return;
+        }
+    }
+    Check(true, L"persistent workers remain correct under stress");
+
+    size_t activeAfter = 0, spawnedAfter = 0, reusedAfter = 0, deathsAfter = 0;
+    CmdcWorkerTestStats(&activeAfter, &spawnedAfter, &reusedAfter, &deathsAfter);
+    DWORD handlesAfter = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    Check(activeAfter <= MAX_PIPE_STAGES && spawnedAfter == spawned,
+          L"worker stress reuses the bounded pool");
+    Check(reusedAfter > reused + 500, L"worker stress performs repeated reuse");
+    Check(handlesAfter <= handlesBefore + 2, L"worker stress does not leak handles");
+
+    Check(CmdcWorkerTestKillOneIdle(), L"worker death test terminates an idle worker");
+    wcscpy_s(cmd, _countof(cmd), L"echo recovered | findstr recovered | head -n 1 > NUL");
+    Check(ExecuteCommand(cmd) == 0, L"worker pool recovers after worker death");
+    CmdcWorkerTestStats(NULL, &spawned, NULL, &deathsAfter);
+    Check(deathsAfter > deaths, L"worker death is detected");
+    (void)active;
+}
+
+static void TestPosixVariableSemantics(void) {
+    const wchar_t *name = L"CMDC_POSIX_TEST_LOCAL";
+    ShellUnsetVariable(name);
+    Check(ShellSetVariable(name, L"local-only", false), L"POSIX shell variable can be set");
+
+    wchar_t envValue[MAX_CMD_LEN] = {0};
+    DWORD envLen = GetEnvironmentVariableW(name, envValue, _countof(envValue));
+    Check(envLen == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND,
+          L"unexported POSIX variable is absent from process environment");
+    LPWCH localBlock = ShellCreateProcessEnvironment();
+    bool localLeaked = false;
+    if (localBlock) {
+        for (LPWCH entry = localBlock; *entry; entry += wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, name, wcslen(name)) == 0 &&
+                entry[wcslen(name)] == L'=') {
+                localLeaked = true;
+                break;
+            }
+        }
+    }
+    bool haveLocalBlock = localBlock != NULL;
+    ShellDestroyProcessEnvironment(localBlock);
+    Check(haveLocalBlock && !localLeaked,
+          L"unexported POSIX variable is absent from child environment");
+
+    ShellMarkExported(name);
+    Check(GetEnvironmentVariableW(name, NULL, 0) == 0 &&
+          GetLastError() == ERROR_ENVVAR_NOT_FOUND,
+          L"exported POSIX variable remains lazy in process environment");
+    LPWCH exportedBlock = ShellCreateProcessEnvironment();
+    bool foundExport = false;
+    if (exportedBlock) {
+        for (LPWCH entry = exportedBlock; *entry; entry += wcslen(entry) + 1) {
+            const wchar_t *expected = L"CMDC_POSIX_TEST_LOCAL=local-only";
+            if (_wcsicmp(entry, expected) == 0) {
+                foundExport = true;
+                break;
+            }
+        }
+    }
+    bool haveExportedBlock = exportedBlock != NULL;
+    ShellDestroyProcessEnvironment(exportedBlock);
+    Check(haveExportedBlock && foundExport,
+          L"exported POSIX variable materializes for a child");
+
+    Check(ShellSetVariable(name, L"updated", false), L"exported POSIX variable can be updated");
+    exportedBlock = ShellCreateProcessEnvironment();
+    bool foundUpdated = false;
+    if (exportedBlock) {
+        for (LPWCH entry = exportedBlock; *entry; entry += wcslen(entry) + 1) {
+            const wchar_t *expected = L"CMDC_POSIX_TEST_LOCAL=updated";
+            if (_wcsicmp(entry, expected) == 0) {
+                foundUpdated = true;
+                break;
+            }
+        }
+    }
+    bool haveUpdatedBlock = exportedBlock != NULL;
+    ShellDestroyProcessEnvironment(exportedBlock);
+    Check(haveUpdatedBlock && foundUpdated,
+          L"updated export is materialized without mutating process state");
+
+    ShellUnsetVariable(name);
+    Check(!ShellVariableExists(name), L"unset removes shell and exported variable");
 }
 
 /* Sums the bytes of busy blocks on the process heap, the same heap CRT malloc uses. */
@@ -36603,7 +44707,16 @@ static size_t ProcessHeapBusyBytes(void) {
 static void TestLeaks(void) {
     enum { WarmupIterations = 200, LeakIterations = 5000 };
     const size_t maxHeapGrowthBytes = 64 * 1024;
-    static const wchar_t *probes[] = { L"true", L"false", L"set LEAKPROBE=1", L"unset LEAKPROBE" };
+    static const wchar_t *probes[] = {
+        L"true",
+        L"false",
+        L"set LEAKPROBE=1",
+        L"unset LEAKPROBE",
+        L"sort leak-first -k >NUL 2>NUL",
+        L"find . -exec echo {} \";\" -name >NUL 2>NUL",
+        L"truncate leak-target /? >NUL 2>NUL",
+        L"awk \"{print 1}\" README.md missing-leak-probe-file >NUL 2>NUL"
+    };
     static wchar_t cmd[MAX_CMD_LEN];
 
     for (int i = 0; i < WarmupIterations; i++) {
@@ -36664,8 +44777,15 @@ static bool RunCmdcCapture(const wchar_t *command, const wchar_t *cwd, wchar_t *
     PROCESS_INFORMATION pi = {0};
     bool ok = CreateProcessW(NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, cwd, &si, &pi);
     if (ok) {
-        WaitForSingleObject(pi.hProcess, 30000);
-        GetExitCodeProcess(pi.hProcess, exitCode);
+        DWORD wait = WaitForSingleObject(pi.hProcess, 30000);
+        if (wait == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            ok = false;
+            *exitCode = 1;
+        } else if (!GetExitCodeProcess(pi.hProcess, exitCode)) {
+            ok = false;
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -36750,6 +44870,7 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"md5 f.txt",                 L"a0f2a3c1dcd5b1cac71bf0c03f2ff1bd",   MatchContains, 0 },
     { L"crc32 f.txt",               L"38e6c41a",           MatchContains, 0 },
     { L"base64 f.txt",              L"aGVsbG8gd29ybGQNCg==", MatchContains, 0 },
+    { L"echo !!!! | base64 -d",     L"invalid input",      MatchContains, 1 },
     { L"xxd f.txt",                 L"6865 6c6c 6f20",     MatchContains, 0 },
     { L"diff f.txt f.txt",          L"no differences",     MatchContains, 0 },
     { L"cmp f.txt f.txt",           L"no differences",     MatchContains, 0 },
@@ -36765,6 +44886,7 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"echo abc | grep b",         L"abc",                MatchExact,    0 },
     { L"echo abc123 | findstr /R \"[0-9][0-9]*\"", L"abc123", MatchExact,    0 },
     { L"echo aabbcc | tr -ds a b",  L"bcc",                MatchExact,    0 },
+    { L"printf \"x\\n\\n\" | strip -b", L"x",               MatchExact,    0 },
     { L"echo x | awk \"{print 10 - 3 + 2}\"", L"9",        MatchExact,    0 },
     { L"if 1 == 1 echo yes",        L"yes",                MatchExact,    0 },
     { L"true && echo ok",           L"ok",                 MatchExact,    0 },
@@ -36780,6 +44902,26 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"unzip -l z.zip",            L"f.txt",              MatchContains, 0 },
     { L"source s.sh",               L"value=hi\r\ndone",   MatchExact,    0 },
     { L"source s.bat",              L"value=hi\r\ndone",   MatchExact,    0 },
+    { L"batch_block.bat",           L"delayed=after\r\npercent=before", MatchExact, 0 },
+    { L"batch_shift.bat one two three four five",
+      L"before=one,two,three,four|one two three four five\r\n"
+      L"after2=one,three,four,five|one three four five\r\n"
+      L"after1=three,four,five,|three four five\r\n"
+      L"name=batch_shift\r\nshifted0=three",
+      MatchExact, 0 },
+    { L"batch_for_f.bat",
+      L"literal=[two][three][four five]\r\n"
+      L"file=[alpha][beta]\r\nfile=[gamma][delta epsilon]\r\n"
+      L"command=[right]\r\nbackq=[right]",
+      MatchExact, 0 },
+    { L"sh posix_quote.sh",         L"a b",               MatchExact,    0 },
+    { L"sh posix_split.sh",         L"[one]\r\n[two words]", MatchExact, 0 },
+    { L"sh posix_glob.sh",          L"a.posix\r\nb.posix\r\na.posix\r\nb.posix", MatchExact, 0 },
+    { L"sh posix_ifs.sh",           L"a\r\nb\r\nc",       MatchExact, 0 },
+    { L"sh posix_subshell.sh",      L"before\r\nscratch",  MatchExact, 0 },
+    { L"sh posix_child_scope.sh",   L"outside",           MatchExact, 0 },
+    { L"sh posix_source_scope.sh",  L"sourced",           MatchExact, 0 },
+    { L"sh posix_pipefail.sh",      L"",                  MatchEmpty, 1 },
 
     /* Shell health: exit-code propagation, unknown commands, quoting, sequencing, and bad scripts. */
     { L"exit 7",                    L"",                   MatchEmpty,    7 },
@@ -36805,11 +44947,11 @@ static const EndToEndCase s_EndToEndCases[] = {
 
     /* xargs: builds a command from piped tokens; rejects tokens with quotes or metacharacters. */
     { L"echo x2.txt | xargs type",  L"two",                MatchContains, 0 },
-    { L"echo x2.txt | xargs echo",  L"\"x2.txt\"",         MatchContains, 0 },
+    { L"echo x2.txt | xargs echo",  L"x2.txt",            MatchExact,    0 },
     { L"echo \"a&b.txt\" | xargs type", L"skipping argument with quotes", MatchContains, 0 },
 
     /* Job control: a background job is announced and reaped by wait. */
-    { L"sleep 1 & wait",            L"Done(0)",            MatchContains, 0 },
+    { L"sleep 1 & wait",            L"[1]",                MatchContains, 0 },
 
     /* filesync and robocopy: copy a file between two scratch directories. */
     { L"md src",                    L"",                   MatchEmpty,    0 },
@@ -36828,6 +44970,10 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"test -f out\\big.txt",      L"",                   MatchEmpty,    1 },
     { L"tar -xf big.tar -C out2",   L"",                   MatchEmpty,    0 },
     { L"test -f out2\\big.txt",     L"",                   MatchEmpty,    0 },
+    { L"tar -xf big.tar -C dryout --dry-run", L"DRY-RUN", MatchContains, 0 },
+    { L"test -f dryout\\big.txt",   L"",                   MatchEmpty,    1 },
+    { L"curl -T missing-upload.bin http://127.0.0.1:1",
+                                    L"cannot open upload file", MatchContains, 26 },
 };
 
 /* Strips trailing CR/LF characters in place. */
@@ -36895,7 +45041,38 @@ static void TestEndToEnd(void) {
         return;
     }
     bool seeded = WriteScratchFile(L"s.sh", "X=hi\r\necho value=$X\r\ngoto end\r\necho skipped\r\n:end\r\necho done\r\n") &&
-                  WriteScratchFile(L"s.bat", "set X=hi\r\necho value=%X%\r\ngoto end\r\necho skipped\r\n:end\r\necho done\r\n");
+                  WriteScratchFile(L"s.bat", "set X=hi\r\necho value=%X%\r\ngoto end\r\necho skipped\r\n:end\r\necho done\r\n") &&
+                  WriteScratchFile(L"batch_block.bat",
+                      "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset VALUE=before\r\n"
+                      "(\r\nset VALUE=after\r\necho delayed=!VALUE!\r\n"
+                      "echo percent=%VALUE%\r\n)\r\nendlocal\r\n") &&
+                  WriteScratchFile(L"batch_shift.bat",
+                      "@echo off\r\nsetlocal\r\n"
+                      "echo before=%1,%2,%3,%4^|%*\r\n"
+                      "shift /2\r\necho after2=%1,%2,%3,%4^|%*\r\n"
+                      "shift\r\necho after1=%1,%2,%3,%4^|%*\r\n"
+                      "echo name=%~n0\r\nshift /0\r\necho shifted0=%~n0\r\n"
+                      "endlocal\r\n") &&
+                  WriteScratchFile(L"batch_for_f.bat",
+                      "@echo off\r\n"
+                      "for /f \"tokens=2-3,* delims=,\" %%a in (\"one,two,three,four five\") do echo literal=[%%a][%%b][%%c]\r\n"
+                      "for /f \"usebackq skip=1 eol=# tokens=1-2 delims=,\" %%a in (\"forf data.txt\") do echo file=[%%a][%%b]\r\n"
+                      "for /f \"tokens=2 delims= \" %%a in ('echo left right') do echo command=[%%a]\r\n"
+                      "for /f \"usebackq tokens=2 delims=,\" %%a in (`echo left,right`) do echo backq=[%%a]\r\n") &&
+                  WriteScratchFile(L"forf data.txt",
+                      "header,skip\r\n#ignored,comment\r\n"
+                      "alpha,beta\r\ngamma,delta epsilon\r\n") &&
+                  WriteScratchFile(L"posix_quote.sh", "value='a b'\r\necho \"$value\"\r\n") &&
+                  WriteScratchFile(L"posix_split.sh", "for item in one 'two words'; do echo \"[$item]\"; done\r\n") &&
+                  WriteScratchFile(L"a.posix", "a\n") &&
+                  WriteScratchFile(L"b.posix", "b\n") &&
+                  WriteScratchFile(L"posix_glob.sh", "for item in *.posix; do echo \"$item\"; done\r\nfor item in [ab].posix; do echo \"$item\"; done\r\n") &&
+                  WriteScratchFile(L"posix_ifs.sh", "IFS=:\r\nitems=a:b:c\r\nfor item in $items; do echo \"$item\"; done\r\n") &&
+                  WriteScratchFile(L"posix_subshell.sh", "value=before\r\n( value=inside; cd .. )\r\necho \"$value\"\r\ntest -f posix_quote.sh && echo scratch\r\n") &&
+                  WriteScratchFile(L"posix_child.sh", "scope=sourced\r\nexport POSIX_CHILD_EXPORTED=sourced\r\n") &&
+                  WriteScratchFile(L"posix_child_scope.sh", "scope=outside\r\nsh posix_child.sh\r\necho \"$scope\"\r\n") &&
+                  WriteScratchFile(L"posix_source_scope.sh", "scope=outside\r\nsource posix_child.sh\r\necho \"$scope\"\r\n") &&
+                  WriteScratchFile(L"posix_pipefail.sh", "set -o pipefail\r\nfalse | true\r\n");
     Check(seeded, L"script fixtures are written for end-to-end tests");
 
     static wchar_t output[MAX_CMD_LEN];
@@ -36921,7 +45098,13 @@ static void TestEndToEnd(void) {
     ULONGLONG elapsed = GetTickCount64() - start;
     Check(sleepRan && sleepRc == 0 && elapsed >= 900, L"'sleep 1' waits about one second");
 
-    static const wchar_t *leftovers[] = { L"f.txt", L"s.sh", L"s.bat", L"t.tar", L"z.zip" };
+    static const wchar_t *leftovers[] = {
+        L"f.txt", L"s.sh", L"s.bat", L"batch_block.bat", L"batch_shift.bat",
+        L"batch_for_f.bat", L"forf data.txt", L"t.tar", L"z.zip", L"a.posix", L"b.posix",
+        L"posix_quote.sh", L"posix_split.sh", L"posix_glob.sh", L"posix_ifs.sh",
+        L"posix_subshell.sh", L"posix_child.sh", L"posix_child_scope.sh",
+        L"posix_source_scope.sh", L"posix_pipefail.sh"
+    };
     for (size_t i = 0; i < _countof(leftovers); i++) {
         wchar_t path[MAX_PATH_LEN];
         swprintf_s(path, _countof(path), L"%s\\%s", s_ScratchDir, leftovers[i]);
@@ -37027,6 +45210,110 @@ static void TestSecurityAndRobustness(void) {
     Check(g_LastExitCode == 0, L"for loop executes correctly");
 }
 
+static void TestCryptoAndCloudPrimitives(void) {
+    /* RFC 4231 Test Case 1 for HMAC-SHA256 */
+    uint8_t key[20];
+    memset(key, 0x0b, sizeof(key));
+    const char *data = "Hi There";
+    uint8_t mac[32];
+    CmdcHmacSha256(key, sizeof(key), (const uint8_t *)data, 8, mac);
+    static const uint8_t expected[32] = {
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53,
+        0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+        0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7,
+        0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7
+    };
+    Check(memcmp(mac, expected, 32) == 0, L"CmdcHmacSha256 matches RFC 4231 test vector #1");
+
+    /* Verify --unix-socket fails cleanly (exit 7) on non-existent pipe instead of rejecting flag */
+    wchar_t cmd[MAX_CMD_LEN];
+    wcscpy_s(cmd, _countof(cmd), L"curl -s --unix-socket \\\\.\\pipe\\cmdc_nonexistent_test_pipe http://localhost/version");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 7, L"curl --unix-socket attempts pipe connect and returns exit 7 on missing pipe");
+}
+
+static void TestTasklistAndTaskkill(void) {
+    wchar_t cmd[MAX_CMD_LEN];
+    DWORD selfPid = GetCurrentProcessId();
+
+    /* 1. Help & qualifier validation */
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /? > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /? succeeds");
+
+    wcscpy_s(cmd, _countof(cmd), L"taskkill /? > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"taskkill /? succeeds");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /FO LIST /NH > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"tasklist /FO LIST /NH rejects invalid combination");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /V /M > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"tasklist /V /M rejects mutually exclusive qualifiers");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /FI \"BADFIELD eq 1\" > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"tasklist rejects unrecognized /FI filter");
+
+    /* 2. Query current process by PID in TABLE, CSV, and LIST formats */
+    swprintf_s(cmd, _countof(cmd), L"tasklist /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /FI \"PID eq <self>\" succeeds");
+
+    swprintf_s(cmd, _countof(cmd), L"tasklist /V /FO CSV /NH /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /V /FO CSV /NH /FI \"PID eq <self>\" succeeds");
+
+    swprintf_s(cmd, _countof(cmd), L"tasklist /SVC /FO LIST /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /SVC /FO LIST /FI \"PID eq <self>\" succeeds");
+
+    swprintf_s(cmd, _countof(cmd), L"tasklist /M ntdll.dll /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /M ntdll.dll /FI \"PID eq <self>\" succeeds");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /FI \"IMAGENAME eq nonexistent_proc_xyz_999.exe\" > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist with no matching processes returns exit 0");
+
+    /* 3. taskkill qualifier validation */
+    wcscpy_s(cmd, _countof(cmd), L"taskkill > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"taskkill with no arguments fails");
+
+    wcscpy_s(cmd, _countof(cmd), L"taskkill /PID 123 /IM cmd.exe > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"taskkill rejects /PID and /IM together");
+
+    wcscpy_s(cmd, _countof(cmd), L"taskkill /IM * > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"taskkill rejects /IM * without /FI");
+
+    /* 4. Spawn a child process and terminate it with taskkill /F /PID */
+    wchar_t exePath[MAX_PATH_LEN] = {0};
+    GetModuleFileNameW(NULL, exePath, _countof(exePath));
+    wchar_t childCmd[MAX_PATH_LEN + 64];
+    swprintf_s(childCmd, _countof(childCmd), L"\"%s\" -c \"sleep 30\"", exePath);
+
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    si.cb = sizeof(si);
+    BOOL spawned = CreateProcessW(NULL, childCmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    Check(spawned == TRUE, L"Spawned child process for taskkill test");
+    if (spawned) {
+        swprintf_s(cmd, _countof(cmd), L"taskkill /F /PID %lu > NUL", pi.dwProcessId);
+        ExecuteCommand(cmd);
+        Check(g_LastExitCode == 0, L"taskkill /F /PID terminates spawned child process");
+
+        DWORD waitRes = WaitForSingleObject(pi.hProcess, 3000);
+        Check(waitRes == WAIT_OBJECT_0, L"Terminated child process exits promptly");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 int RunRegressionSelfTests(void) {
     s_Passed = 0;
     s_Failed = 0;
@@ -37037,10 +45324,14 @@ int RunRegressionSelfTests(void) {
     TestUtf8RoundTrip();
     TestStringBuilder();
     TestDispatchExitCodes();
+    TestPersistentWorkerStress();
+    TestPosixVariableSemantics();
     TestLeaks();
     TestProcSubPipeDacl();
     TestSecurityAndRobustness();
     TestEndToEnd();
+    TestCryptoAndCloudPrimitives();
+    TestTasklistAndTaskkill();
 
     wprintf(L"[CommandCore] Self-tests complete: %d passed, %d failed.\n", s_Passed, s_Failed);
     return s_Failed == 0 ? 0 : 1;
@@ -37123,6 +45414,41 @@ static bool AppendBounded(wchar_t *dst, size_t cap, const wchar_t *src) {
     return true;
 }
 
+static bool AppendCommandLineArgument(wchar_t *dst, size_t cap,
+                                      const wchar_t *argument) {
+    if (!argument) return false;
+    bool quote = wcspbrk(argument, L" \t\"") != NULL ||
+                 argument[0] == L'\0';
+    if (!quote) return AppendBounded(dst, cap, argument);
+    if (!AppendBounded(dst, cap, L"\"")) return false;
+
+    const wchar_t *cursor = argument;
+    while (*cursor) {
+        size_t slashes = 0;
+        while (cursor[slashes] == L'\\') slashes++;
+        if (cursor[slashes] == L'\"') {
+            for (size_t i = 0; i < slashes * 2 + 1; i++) {
+                if (!AppendBounded(dst, cap, L"\\")) return false;
+            }
+            if (!AppendBounded(dst, cap, L"\"")) return false;
+            cursor += slashes + 1;
+        } else if (cursor[slashes] == L'\0') {
+            for (size_t i = 0; i < slashes * 2; i++) {
+                if (!AppendBounded(dst, cap, L"\\")) return false;
+            }
+            cursor += slashes;
+        } else {
+            for (size_t i = 0; i < slashes; i++) {
+                if (!AppendBounded(dst, cap, L"\\")) return false;
+            }
+            wchar_t character[2] = {cursor[slashes], L'\0'};
+            if (!AppendBounded(dst, cap, character)) return false;
+            cursor += slashes + 1;
+        }
+    }
+    return AppendBounded(dst, cap, L"\"");
+}
+
 static int CommandLineTooLong(void) {
     wprintf(L"cmdc: command line too long (limit is %d characters)\n", MAX_CMD_LEN - 1);
     return 1;
@@ -37131,9 +45457,9 @@ static int CommandLineTooLong(void) {
 static const wchar_t *ExtractCommandAfterSwitch(const wchar_t *cmdLine);
 
 static bool CollectSwitchCommand(wchar_t *out, size_t cap, int argc, wchar_t **argv, int *argIdx) {
-    if (*argIdx < argc && argc - *argIdx == 1) return AppendBounded(out, cap, argv[*argIdx]);
     const wchar_t *raw = ExtractCommandAfterSwitch(GetCommandLineW());
     if (raw && *raw) return AppendBounded(out, cap, raw);
+    if (*argIdx < argc && argc - *argIdx == 1) return AppendBounded(out, cap, argv[*argIdx]);
     for (; *argIdx < argc; (*argIdx)++) {
         if (out[0] && !AppendBounded(out, cap, L" ")) return false;
         if (!AppendBounded(out, cap, argv[*argIdx])) return false;
@@ -37295,6 +45621,14 @@ static void CmdcPureCallHandler(void) {
 
 #ifndef CMDC_NO_MAIN
 int wmain(int argc, wchar_t *argv[]) {
+    if (argc == 2 && wcscmp(argv[1], L"--internal-worker") == 0) {
+        setlocale(LC_ALL, ".UTF-8");
+        setvbuf(stdin, NULL, _IONBF, 0);
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+        return CmdcWorkerMain();
+    }
+
     /* Register resilient CRT error handlers to prevent DoS aborts on malformed input */
     _set_invalid_parameter_handler(CmdcInvalidParameterHandler);
     _set_purecall_handler(CmdcPureCallHandler);
@@ -37368,6 +45702,10 @@ int wmain(int argc, wchar_t *argv[]) {
         } else if (_wcsicmp(arg, L"/d") == 0 || _wcsicmp(arg, L"-d") == 0) {
             disableAutoRun = true;
             argIdx++;
+        } else if (_wcsicmp(arg, L"--privileged") == 0) {
+            g_PrivilegedMode = true;
+            disableAutoRun = true;
+            argIdx++;
         } else if (_wcsicmp(arg, L"/s") == 0 || _wcsicmp(arg, L"-s") == 0) {
             argIdx++;
         } else if (_wcsicmp(arg, L"/v:on") == 0 || _wcsicmp(arg, L"-v:on") == 0) {
@@ -37391,11 +45729,9 @@ int wmain(int argc, wchar_t *argv[]) {
             if (!AppendBounded(scriptTarget, _countof(scriptTarget), arg)) return CommandLineTooLong();
             argIdx++;
             for (; argIdx < argc; argIdx++) {
-                bool needsQuotes = wcspbrk(argv[argIdx], L" \t") != NULL && argv[argIdx][0] != L'"';
                 if ((scriptArgs[0] && !AppendBounded(scriptArgs, MAX_CMD_LEN, L" ")) ||
-                    (needsQuotes && !AppendBounded(scriptArgs, MAX_CMD_LEN, L"\"")) ||
-                    !AppendBounded(scriptArgs, MAX_CMD_LEN, argv[argIdx]) ||
-                    (needsQuotes && !AppendBounded(scriptArgs, MAX_CMD_LEN, L"\""))) {
+                    !AppendCommandLineArgument(scriptArgs, MAX_CMD_LEN,
+                                               argv[argIdx])) {
                     return CommandLineTooLong();
                 }
             }
@@ -37406,10 +45742,11 @@ int wmain(int argc, wchar_t *argv[]) {
     }
 
     if (runAndExit) {
-        if (!disableAutoRun) {
+        if (!disableAutoRun && !g_PrivilegedMode) {
             EnsureAndRunProfile();
         }
         int exitCode = ExecuteCommand(commandToRun);
+        CmdcWorkerShutdown();
         JobsCleanup();
         return exitCode;
     }
@@ -37429,6 +45766,7 @@ int wmain(int argc, wchar_t *argv[]) {
                 rc = ExecuteScript(scriptTarget, scriptArgs, false);
             }
             JobsCleanup();
+            CmdcWorkerShutdown();
             return rc;
         }
 
@@ -37440,6 +45778,7 @@ int wmain(int argc, wchar_t *argv[]) {
             return CommandLineTooLong();
         }
         int exitCode = ExecuteCommand(directCmd);
+        CmdcWorkerShutdown();
         JobsCleanup();
         return exitCode;
     }
@@ -37478,7 +45817,9 @@ int wmain(int argc, wchar_t *argv[]) {
     }
 
     JobsCleanup();
+    CmdcWorkerShutdown();
     SaveHistoryFile();
+    HistoryCleanup();
     return g_LastExitCode;
 }
 #endif /* !CMDC_NO_MAIN */

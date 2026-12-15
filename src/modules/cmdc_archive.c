@@ -10,6 +10,199 @@
 #include "cmdc_archive.h"
 #include "cmdc_core_utils.h"
 
+typedef LONG NTSTATUS;
+
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} ArchiveUnicodeString;
+
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    ArchiveUnicodeString *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} ArchiveObjectAttributes;
+
+typedef struct {
+    NTSTATUS Status;
+    ULONG_PTR Information;
+} ArchiveIoStatusBlock;
+
+typedef NTSTATUS (WINAPI *ArchiveNtCreateFileFn)(
+    PHANDLE, ACCESS_MASK, ArchiveObjectAttributes *, ArchiveIoStatusBlock *,
+    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+
+#ifndef FILE_DIRECTORY_FILE
+#define FILE_DIRECTORY_FILE 0x00000001
+#endif
+#ifndef FILE_NON_DIRECTORY_FILE
+#define FILE_NON_DIRECTORY_FILE 0x00000040
+#endif
+#ifndef FILE_OPEN_REPARSE_POINT
+#define FILE_OPEN_REPARSE_POINT 0x00200000
+#endif
+#ifndef FILE_SYNCHRONOUS_IO_NONALERT
+#define FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
+#endif
+
+static ArchiveNtCreateFileFn ArchiveNtCreateFile(void) {
+    static ArchiveNtCreateFileFn fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        fn = ntdll
+            ? (ArchiveNtCreateFileFn)(void *)GetProcAddress(ntdll, "NtCreateFile")
+            : NULL;
+    }
+    return fn;
+}
+
+static bool ArchiveHandleIsSafe(HANDLE handle, bool expectDirectory) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) !=
+         expectDirectory)) {
+        return false;
+    }
+    return true;
+}
+
+static HANDLE OpenExtractionRoot(const wchar_t *baseDir) {
+    if (!baseDir || !*baseDir) return INVALID_HANDLE_VALUE;
+    EnsureParentDirectories(baseDir);
+    CreateDirectoryW(baseDir, NULL);
+    HANDLE root = CreateFileW(baseDir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS |
+                                  FILE_FLAG_OPEN_REPARSE_POINT,
+                              NULL);
+    if (root == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    if (!ArchiveHandleIsSafe(root, true)) {
+        CloseHandle(root);
+        return INVALID_HANDLE_VALUE;
+    }
+    return root;
+}
+
+static bool OpenExtractionRelative(HANDLE root, const wchar_t *relative,
+                                   bool directory, bool failIfExists,
+                                   HANDLE *outHandle) {
+    if (!outHandle) return false;
+    *outHandle = INVALID_HANDLE_VALUE;
+    ArchiveNtCreateFileFn ntCreate = ArchiveNtCreateFile();
+    if (!ntCreate || root == INVALID_HANDLE_VALUE || !relative || !*relative) {
+        return false;
+    }
+
+    wchar_t clean[MAX_PATH_LEN] = {0};
+    wcscpy_s(clean, _countof(clean), relative);
+    for (wchar_t *p = clean; *p; p++) if (*p == L'/') *p = L'\\';
+    size_t length = wcslen(clean);
+    while (length > 0 && clean[length - 1] == L'\\') clean[--length] = L'\0';
+    if (length == 0) return false;
+
+    HANDLE parent = root;
+    HANDLE ownedParent = INVALID_HANDLE_VALUE;
+    wchar_t *component = clean;
+    for (;;) {
+        wchar_t *separator = wcschr(component, L'\\');
+        if (separator) *separator = L'\0';
+        bool last = separator == NULL;
+        if (wcscmp(component, L".") == 0 ||
+            wcscmp(component, L"..") == 0 || !*component) {
+            if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+            return false;
+        }
+
+        ArchiveUnicodeString unicode = {0};
+        unicode.Length = (USHORT)(wcslen(component) * sizeof(wchar_t));
+        unicode.MaximumLength = unicode.Length;
+        unicode.Buffer = component;
+        ArchiveObjectAttributes attributes = {0};
+        attributes.Length = sizeof(attributes);
+        attributes.RootDirectory = parent;
+        attributes.ObjectName = &unicode;
+        attributes.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+        ArchiveIoStatusBlock io = {0};
+        HANDLE created = INVALID_HANDLE_VALUE;
+        bool wantDirectory = !last || directory;
+        ULONG disposition = wantDirectory
+            ? 3 /* FILE_OPEN_IF */
+            : (failIfExists ? 2 /* FILE_CREATE */ : 5 /* FILE_OVERWRITE_IF */);
+        ULONG options = FILE_SYNCHRONOUS_IO_NONALERT |
+                        FILE_OPEN_REPARSE_POINT |
+                        (wantDirectory ? FILE_DIRECTORY_FILE
+                                       : FILE_NON_DIRECTORY_FILE);
+        ACCESS_MASK access = wantDirectory
+            ? (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            : (GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        NTSTATUS status = ntCreate(&created, access, &attributes, &io,
+                                   NULL, FILE_ATTRIBUTE_NORMAL,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                       FILE_SHARE_DELETE,
+                                   disposition, options, NULL, 0);
+        if (status < 0 || created == INVALID_HANDLE_VALUE ||
+            !ArchiveHandleIsSafe(created, wantDirectory)) {
+            if (created != INVALID_HANDLE_VALUE) CloseHandle(created);
+            if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+            return false;
+        }
+        if (last) {
+            if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+            *outHandle = created;
+            return true;
+        }
+        if (ownedParent != INVALID_HANDLE_VALUE) CloseHandle(ownedParent);
+        parent = created;
+        ownedParent = created;
+        component = separator + 1;
+    }
+}
+
+static FILE *OpenExtractionFile(HANDLE root, const wchar_t *relativePath,
+                                bool failIfExists) {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    if (!OpenExtractionRelative(root, relativePath, false, failIfExists,
+                                &hFile)) {
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)hFile, _O_WRONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+    return file;
+}
+
+static bool EnsureExtractionDirectory(HANDLE root, const wchar_t *relativePath) {
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    if (!OpenExtractionRelative(root, relativePath, true, false, &directory)) {
+        return false;
+    }
+    CloseHandle(directory);
+    return true;
+}
+
+static void DeleteOpenedExtractionFile(FILE *file) {
+    if (!file) return;
+    fflush(file);
+    intptr_t raw = _get_osfhandle(_fileno(file));
+    if (raw >= 0) {
+        FILE_DISPOSITION_INFO disposition = { TRUE };
+        SetFileInformationByHandle((HANDLE)raw, FileDispositionInfo,
+                                   &disposition, sizeof(disposition));
+    }
+}
+
 bool IsPathSafeForExtraction(const wchar_t *baseDir, const wchar_t *relPath) {
     if (!baseDir || !*baseDir) return false;
     if (!relPath || !*relPath) return false;
@@ -74,7 +267,7 @@ bool IsPathSafeForExtraction(const wchar_t *baseDir, const wchar_t *relPath) {
     if (_wcsnicmp(canonical, canonicalBase, baseLen) != 0) return false;
     if (canonical[baseLen] != L'\\' && canonical[baseLen] != L'\0') return false;
 
-    return true;
+    return !PathHasReparseComponent(baseDir) && !PathHasReparseComponent(combined);
 }
 
 /* ========================================================================= */
@@ -107,10 +300,69 @@ static void WriteTarHeader(FILE *archive, const wchar_t *arcPath, uint64_t size,
     TarHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
 
-    char utf8Name[100] = {0};
-    WideCharToMultiByte(CP_UTF8, 0, arcPath, -1, utf8Name, sizeof(utf8Name) - 1, NULL, NULL);
+    char utf8Name[MAX_PATH_LEN * 3] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, arcPath, -1, utf8Name,
+                        _countof(utf8Name), NULL, NULL);
     for (size_t i = 0; utf8Name[i]; i++) if (utf8Name[i] == '\\') utf8Name[i] = '/';
-    strncpy_s(hdr.name, sizeof(hdr.name), utf8Name, _TRUNCATE);
+    size_t nameLength = strlen(utf8Name);
+    const char *bestSplit = NULL;
+    if (nameLength <= sizeof(hdr.name)) {
+        memcpy(hdr.name, utf8Name, nameLength);
+    } else {
+        for (const char *slash = utf8Name; *slash; slash++) {
+            if (*slash != '/') continue;
+            size_t prefixLength = (size_t)(slash - utf8Name);
+            size_t suffixLength = nameLength - prefixLength - 1;
+            if (prefixLength > 0 && prefixLength <= sizeof(hdr.prefix) &&
+                suffixLength > 0 && suffixLength <= sizeof(hdr.name)) {
+                bestSplit = slash;
+            }
+        }
+        if (bestSplit) {
+            size_t prefixLength = (size_t)(bestSplit - utf8Name);
+            size_t suffixLength = nameLength - prefixLength - 1;
+            memcpy(hdr.name, bestSplit + 1, suffixLength);
+            memcpy(hdr.prefix, utf8Name, prefixLength);
+        } else {
+            memcpy(hdr.name, utf8Name, sizeof(hdr.name));
+        }
+    }
+
+    if (nameLength > sizeof(hdr.name) && !bestSplit) {
+        char paxRecord[MAX_PATH_LEN * 3 + 64] = {0};
+        size_t recordLength = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            recordLength = (size_t)snprintf(
+                paxRecord, _countof(paxRecord), "%zu path=%s\n",
+                recordLength, utf8Name);
+            if (recordLength >= _countof(paxRecord)) return;
+        }
+        TarHeader pax;
+        memset(&pax, 0, sizeof(pax));
+        memcpy(pax.name, "PaxHeaders/entry", 16);
+        sprintf_s(pax.mode, sizeof(pax.mode), "%07o", 0644);
+        sprintf_s(pax.uid, sizeof(pax.uid), "%07o", 0);
+        sprintf_s(pax.gid, sizeof(pax.gid), "%07o", 0);
+        sprintf_s(pax.size, sizeof(pax.size), "%011llo",
+                  (unsigned long long)recordLength);
+        sprintf_s(pax.mtime, sizeof(pax.mtime), "%011llo",
+                  (unsigned long long)time(NULL));
+        pax.typeflag = 'x';
+        memcpy(pax.magic, "ustar\0", 6);
+        memcpy(pax.version, "00", 2);
+        memset(pax.chksum, ' ', 8);
+        unsigned int paxSum = 0;
+        const unsigned char *paxBytes = (const unsigned char *)&pax;
+        for (size_t i = 0; i < sizeof(pax); i++) paxSum += paxBytes[i];
+        sprintf_s(pax.chksum, sizeof(pax.chksum), "%06o", paxSum);
+        fwrite(&pax, 1, sizeof(pax), archive);
+        fwrite(paxRecord, 1, recordLength, archive);
+        size_t padding = (512 - (recordLength % 512)) % 512;
+        if (padding) {
+            char zeroes[512] = {0};
+            fwrite(zeroes, 1, padding, archive);
+        }
+    }
 
     sprintf_s(hdr.mode, sizeof(hdr.mode), "%07o", isDir ? 0755 : 0644);
     sprintf_s(hdr.uid, sizeof(hdr.uid), "%07o", 0);
@@ -139,6 +391,7 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         if (verbose) wprintf(L"a %s/\n", arcPath);
         WriteTarHeader(archive, arcPath, 0, true);
+        if (ferror(archive)) return false;
 
         wchar_t search[MAX_PATH_LEN];
         swprintf_s(search, _countof(search), L"%s\\*", fsPath);
@@ -152,11 +405,14 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
                 wchar_t subFs[MAX_PATH_LEN], subArc[MAX_PATH_LEN];
                 swprintf_s(subFs, _countof(subFs), L"%s\\%s", fsPath, fd.cFileName);
                 swprintf_s(subArc, _countof(subArc), L"%s/%s", arcPath, fd.cFileName);
-                TarAddEntryRecursive(archive, subFs, subArc, verbose, depth + 1);
+                if (!TarAddEntryRecursive(archive, subFs, subArc, verbose, depth + 1)) {
+                    FindClose(hFind);
+                    return false;
+                }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
         }
-        return true;
+        return !ferror(archive);
     }
 
     if (verbose) wprintf(L"a %s\n", arcPath);
@@ -174,6 +430,7 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
         fwrite(buf, 1, n, archive);
         totalWritten += n;
     }
+    bool inputOk = !ferror(in) && totalWritten == sz.QuadPart;
     fclose(in);
 
     size_t rem = (size_t)(totalWritten % 512);
@@ -181,7 +438,7 @@ static bool TarAddEntryRecursive(FILE *archive, const wchar_t *fsPath, const wch
         uint8_t zero[512] = {0};
         fwrite(zero, 1, 512 - rem, archive);
     }
-    return true;
+    return inputOk && !ferror(archive);
 }
 
 /* Writes an RFC 1952 gzip stream of `in`, compressing with RFC 1951 deflate when <= 64MB */
@@ -365,16 +622,28 @@ int Builtin_Tar(wchar_t *args) {
             return 1;
         }
         for (size_t i = 0; i < inputCount; i++) {
-            TarAddEntryRecursive(arc, inputs[i], inputs[i], verbose, 0);
+            if (!TarAddEntryRecursive(arc, inputs[i], inputs[i], verbose, 0)) {
+                wprintf(L"tar: failed to add %s\n", inputs[i]);
+                fclose(arc);
+                DeleteFileW(tarPath);
+                for (size_t j = 0; j < inputCount; j++) free(inputs[j]);
+                free(inputs);
+                return 1;
+            }
         }
         uint8_t eofBlocks[1024] = {0};
-        fwrite(eofBlocks, 1, sizeof(eofBlocks), arc);
-        fclose(arc);
+        bool writeOk = fwrite(eofBlocks, 1, sizeof(eofBlocks), arc) == sizeof(eofBlocks) && !ferror(arc);
+        if (fclose(arc) != 0) writeOk = false;
         if (inputs) {
             for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
             free(inputs);
             inputs = NULL;
             inputCount = 0;
+        }
+        if (!writeOk) {
+            DeleteFileW(tarPath);
+            wprintf(L"tar: cannot write %s\n", archivePath);
+            return 1;
         }
         if (!gzipped) return 0;
 
@@ -429,7 +698,21 @@ int Builtin_Tar(wchar_t *args) {
         return 1;
     }
 
+    HANDLE extractionRoot = INVALID_HANDLE_VALUE;
+    if (modeExtract && !dryRun) {
+        extractionRoot = OpenExtractionRoot(outDir);
+        if (extractionRoot == INVALID_HANDLE_VALUE) {
+            fclose(arc);
+            if (gzipped) DeleteFileW(readPath);
+            wprintf(L"tar: cannot securely open extraction directory %s\n",
+                    outDir);
+            return 1;
+        }
+    }
+
     TarHeader hdr;
+    int extractRc = 0;
+    wchar_t paxPath[MAX_PATH_LEN] = {0};
     while (!g_Interrupted && fread(&hdr, 1, sizeof(hdr), arc) == sizeof(hdr)) {
         if (hdr.name[0] == '\0') break;
         char sizeBuf[13] = {0};
@@ -437,13 +720,57 @@ int Builtin_Tar(wchar_t *args) {
         unsigned long long fileSize = strtoull(sizeBuf, NULL, 8);
         if (fileSize > (1ULL << 40)) {
             wprintf(L"tar: corrupted or oversized entry in archive.\n");
+            extractRc = 1;
             break;
         }
         char nameBuf[101] = {0};
         memcpy(nameBuf, hdr.name, 100);
+        char fullNameBuf[512] = {0};
+        char prefixBuf[156] = {0};
+        memcpy(prefixBuf, hdr.prefix, sizeof(hdr.prefix));
+        if (prefixBuf[0]) {
+            snprintf(fullNameBuf, sizeof(fullNameBuf), "%s/%s",
+                     prefixBuf, nameBuf);
+        } else {
+            strncpy_s(fullNameBuf, sizeof(fullNameBuf), nameBuf, _TRUNCATE);
+        }
         wchar_t wName[MAX_PATH_LEN] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, nameBuf, -1, wName, _countof(wName));
+        MultiByteToWideChar(CP_UTF8, 0, fullNameBuf, -1, wName, _countof(wName));
         uint64_t skip = ((fileSize + 511ULL) / 512ULL) * 512ULL;
+
+        if (hdr.typeflag == 'x' && fileSize < _countof(paxPath) * 3) {
+            char paxData[MAX_PATH_LEN * 3] = {0};
+            if (fread(paxData, 1, (size_t)fileSize, arc) != fileSize) {
+                extractRc = 1;
+                break;
+            }
+            paxData[fileSize] = L'\0';
+            const char *pathRecord = strstr(paxData, " path=");
+            if (pathRecord) {
+                pathRecord += 6;
+                const char *recordEnd = strchr(pathRecord, '\n');
+                if (recordEnd) {
+                    size_t valueLength = (size_t)(recordEnd - pathRecord);
+                    if (valueLength >= _countof(paxData)) valueLength =
+                        _countof(paxData) - 1;
+                    MultiByteToWideChar(CP_UTF8, 0, pathRecord,
+                                        (int)valueLength, paxPath,
+                                        _countof(paxPath));
+                    paxPath[_countof(paxPath) - 1] = L'\0';
+                }
+            }
+            uint64_t padding = skip - fileSize;
+            if (padding > 0 &&
+                _fseeki64(arc, (long long)padding, SEEK_CUR) != 0) {
+                extractRc = 1;
+                break;
+            }
+            continue;
+        }
+        if (paxPath[0]) {
+            wcscpy_s(wName, _countof(wName), paxPath);
+            paxPath[0] = L'\0';
+        }
 
         if (modeList) {
             if (verbose) wprintf(L"%10llu  %s\n", fileSize, wName);
@@ -453,6 +780,7 @@ int Builtin_Tar(wchar_t *args) {
             if (!IsPathSafeForExtraction(outDir, wName)) {
                 wprintf(L"tar: skipping dangerous entry with path traversal: %s\n", wName);
                 if (_fseeki64(arc, (long long)skip, SEEK_CUR) != 0) break;
+                extractRc = 1;
                 continue;
             }
             if (dryRun) {
@@ -471,8 +799,7 @@ int Builtin_Tar(wchar_t *args) {
             for (wchar_t *p = fullOut; *p; p++) if (*p == L'/') *p = L'\\';
 
             if (hdr.typeflag == '5' || (wName[0] && wName[wcslen(wName) - 1] == L'/')) {
-                EnsureParentDirectories(fullOut);
-                CreateDirectoryW(fullOut, NULL);
+                EnsureExtractionDirectory(extractionRoot, wName);
             } else {
                 DWORD existAttr = GetFileAttributesW(fullOut);
                 if (existAttr != INVALID_FILE_ATTRIBUTES && !(existAttr & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -487,6 +814,8 @@ int Builtin_Tar(wchar_t *args) {
                         if (ch == L'c' || ch == L'C' || ch == L'q' || ch == L'Q') {
                             wprintf(L"tar: Operation cancelled.\n");
                             fclose(arc);
+                            if (extractionRoot != INVALID_HANDLE_VALUE)
+                                CloseHandle(extractionRoot);
                             if (gzipped) DeleteFileW(readPath);
                             return 1;
                         }
@@ -502,12 +831,13 @@ int Builtin_Tar(wchar_t *args) {
                     wprintf(L"tar: extraction exceeds %llu byte limit at %s (use --max-size to raise it)\n",
                             maxExtractBytes, wName);
                     fclose(arc);
+                    if (extractionRoot != INVALID_HANDLE_VALUE)
+                        CloseHandle(extractionRoot);
                     if (gzipped) DeleteFileW(readPath);
                     return 1;
                 }
-                EnsureParentDirectories(fullOut);
-                FILE *out = NULL;
-                if (_wfopen_s(&out, fullOut, L"wb") == 0 && out) {
+                FILE *out = OpenExtractionFile(extractionRoot, wName, noClobber);
+                if (out) {
                     uint64_t rem = fileSize;
                     uint64_t written = 0;
                     uint8_t buf[512];
@@ -522,22 +852,28 @@ int Builtin_Tar(wchar_t *args) {
                         rem -= chunk;
                         written += chunk;
                     }
+                    if (!readOk) {
+                        DeleteOpenedExtractionFile(out);
+                        wprintf(L"tar: unexpected EOF while extracting %s\n", wName);
+                        extractRc = 1;
+                    }
                     fclose(out);
                     extractedBytes += written;
                     if (!readOk) {
-                        wprintf(L"tar: unexpected EOF while extracting %s\n", wName);
-                        DeleteFileW(fullOut);
                         break;
                     }
                 } else {
                     if (_fseeki64(arc, (long long)skip, SEEK_CUR) != 0) break;
+                    extractRc = 1;
                 }
             }
         }
     }
     fclose(arc);
+    if (extractionRoot != INVALID_HANDLE_VALUE) CloseHandle(extractionRoot);
     if (gzipped) DeleteFileW(readPath);
-    return 0;
+    if (g_Interrupted) extractRc = 1;
+    return extractRc;
 }
 
 /* ========================================================================= */
@@ -600,13 +936,100 @@ typedef struct ZipEntryMeta {
     uint32_t offset;
 } ZipEntryMeta;
 
-static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wchar_t *arcPath,
+typedef struct ZipReadEntry {
+    char name[256];
+    uint32_t crc32;
+    uint32_t compSize;
+    uint32_t size;
+    uint32_t offset;
+    uint16_t method;
+    uint16_t flags;
+} ZipReadEntry;
+
+static bool ReadZipCentralEntries(FILE *file, ZipReadEntry **outEntries, size_t *outCount) {
+    if (!file || !outEntries || !outCount) return false;
+    *outEntries = NULL;
+    *outCount = 0;
+    if (_fseeki64(file, 0, SEEK_END) != 0) return false;
+    long long fileSize = _ftelli64(file);
+    if (fileSize < (long long)sizeof(ZipEndCentral)) return false;
+    size_t tailSize = (size_t)min(fileSize, (long long)(sizeof(ZipEndCentral) + UINT16_MAX));
+    uint8_t *tail = (uint8_t *)malloc(tailSize);
+    if (!tail) return false;
+    if (_fseeki64(file, fileSize - (long long)tailSize, SEEK_SET) != 0 ||
+        fread(tail, 1, tailSize, file) != tailSize) {
+        free(tail);
+        return false;
+    }
+
+    size_t eocdPos = SIZE_MAX;
+    for (size_t i = tailSize; i >= 4; i--) {
+        uint32_t signature = 0;
+        memcpy(&signature, tail + i - 4, sizeof(signature));
+        if (signature == 0x06054b50u) {
+            if (i - 4 + sizeof(ZipEndCentral) <= tailSize) {
+                ZipEndCentral candidate;
+                memcpy(&candidate, tail + i - 4, sizeof(candidate));
+                if (i - 4 + sizeof(candidate) + candidate.commentLen != tailSize) continue;
+                eocdPos = i - 4;
+                break;
+            }
+        }
+    }
+    if (eocdPos == SIZE_MAX) {
+        free(tail);
+        return false;
+    }
+    ZipEndCentral eocd;
+    memcpy(&eocd, tail + eocdPos, sizeof(eocd));
+    free(tail);
+    if (eocd.diskNum != 0 || eocd.diskStart != 0 ||
+        eocd.totalEntriesDisk != eocd.totalEntries || eocd.totalEntries == UINT16_MAX ||
+        (uint64_t)eocd.centralOffset + eocd.centralSize > (uint64_t)fileSize) {
+        return false;
+    }
+
+    ZipReadEntry *entries = (ZipReadEntry *)calloc(eocd.totalEntries ? eocd.totalEntries : 1,
+                                                     sizeof(ZipReadEntry));
+    if (!entries) return false;
+    if (_fseeki64(file, eocd.centralOffset, SEEK_SET) != 0) {
+        free(entries);
+        return false;
+    }
+    for (size_t i = 0; i < eocd.totalEntries; i++) {
+        ZipCentralHeader hdr;
+        if (fread(&hdr, 1, sizeof(hdr), file) != sizeof(hdr) ||
+            hdr.signature != 0x02014b50u || hdr.diskStart != 0) {
+            free(entries);
+            return false;
+        }
+        size_t nameRead = min((size_t)hdr.nameLen, sizeof(entries[i].name) - 1);
+        if (fread(entries[i].name, 1, nameRead, file) != nameRead ||
+            _fseeki64(file, (long long)(hdr.nameLen - nameRead + hdr.extraLen + hdr.commentLen),
+                      SEEK_CUR) != 0) {
+            free(entries);
+            return false;
+        }
+        entries[i].name[nameRead] = L'\0';
+        entries[i].crc32 = hdr.crc32;
+        entries[i].compSize = hdr.compSize;
+        entries[i].size = hdr.uncompSize;
+        entries[i].offset = hdr.localHeaderOffset;
+        entries[i].method = hdr.method;
+        entries[i].flags = hdr.flags;
+    }
+    *outEntries = entries;
+    *outCount = eocd.totalEntries;
+    return true;
+}
+
+static bool ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wchar_t *arcPath,
                                 ZipEntryMeta **entries, size_t *entryCount, size_t *entryCapacity, int depth,
                                 bool quiet, bool junkPaths) {
-    if (depth > 32 || g_Interrupted) return;
+    if (depth > 32 || g_Interrupted) return false;
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(fsPath, GetFileExInfoStandard, &fad)) return;
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return;
+    if (!GetFileAttributesExW(fsPath, GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return true;
 
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         wchar_t search[MAX_PATH_LEN];
@@ -621,15 +1044,19 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
                 wchar_t subFs[MAX_PATH_LEN], subArc[MAX_PATH_LEN];
                 swprintf_s(subFs, _countof(subFs), L"%s\\%s", fsPath, fd.cFileName);
                 swprintf_s(subArc, _countof(subArc), L"%s/%s", arcPath, fd.cFileName);
-                ZipAddPathRecursive(zipFile, subFs, subArc, entries, entryCount, entryCapacity, depth + 1, quiet, junkPaths);
+                if (!ZipAddPathRecursive(zipFile, subFs, subArc, entries, entryCount, entryCapacity,
+                                         depth + 1, quiet, junkPaths)) {
+                    FindClose(hFind);
+                    return false;
+                }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
         }
-        return;
+        return !ferror(zipFile);
     }
 
     FILE *in = NULL;
-    if (_wfopen_s(&in, fsPath, L"rb") != 0 || !in) return;
+    if (_wfopen_s(&in, fsPath, L"rb") != 0 || !in) return false;
 
     uint32_t crc = 0;
     uint32_t size = 0;
@@ -693,7 +1120,7 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     if (*entryCount >= *entryCapacity) {
         size_t newCap = (*entryCapacity == 0) ? 512 : (*entryCapacity * 2);
         ZipEntryMeta *newEntries = (ZipEntryMeta *)realloc(*entries, newCap * sizeof(ZipEntryMeta));
-        if (!newEntries) return;
+        if (!newEntries) return false;
         *entries = newEntries;
         *entryCapacity = newCap;
     }
@@ -706,6 +1133,7 @@ static void ZipAddPathRecursive(FILE *zipFile, const wchar_t *fsPath, const wcha
     meta->method = method;
     meta->offset = localOffset;
     if (!quiet) wprintf(L"  adding: %S (%u -> %u bytes, %s)\n", utf8Name, size, compSize, method == 8 ? L"deflated" : L"stored");
+    return !ferror(zipFile);
 }
 
 int Builtin_Zip(wchar_t *args) {
@@ -777,8 +1205,22 @@ int Builtin_Zip(wchar_t *args) {
     ZipEntryMeta *entries = (ZipEntryMeta *)calloc(entryCapacity, sizeof(ZipEntryMeta));
     size_t entryCount = 0;
     if (entries) {
+        bool addOk = true;
         for (size_t i = 0; i < inputCount; i++) {
-            ZipAddPathRecursive(zipFile, inputs[i], inputs[i], &entries, &entryCount, &entryCapacity, 0, quiet, junkPaths);
+            if (!ZipAddPathRecursive(zipFile, inputs[i], inputs[i], &entries, &entryCount,
+                                     &entryCapacity, 0, quiet, junkPaths)) {
+                wprintf(L"zip: failed to add %s\n", inputs[i]);
+                addOk = false;
+                break;
+            }
+        }
+        if (!addOk) {
+            fclose(zipFile);
+            DeleteFileW(archivePath);
+            free(entries);
+            for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
+            free(inputs);
+            return 1;
         }
         uint32_t centralOffset = (uint32_t)ftell(zipFile);
         for (size_t i = 0; i < entryCount; i++) {
@@ -798,6 +1240,12 @@ int Builtin_Zip(wchar_t *args) {
         };
         fwrite(&eocd, 1, sizeof(eocd), zipFile);
         free(entries);
+    } else {
+        fclose(zipFile);
+        DeleteFileW(archivePath);
+        for (size_t i = 0; i < inputCount; i++) free(inputs[i]);
+        free(inputs);
+        return 1;
     }
     fclose(zipFile);
     if (inputs) {
@@ -867,14 +1315,53 @@ int Builtin_Unzip(wchar_t *args) {
         wprintf(L"---------  ----------  ----\n");
     }
 
-    ZipLocalHeader lhdr;
-    while (!g_Interrupted && fread(&lhdr, 1, sizeof(lhdr), zipFile) == sizeof(lhdr)) {
-        if (lhdr.signature != 0x04034b50u) break;
+    ZipReadEntry *centralEntries = NULL;
+    size_t centralCount = 0;
+    if (!ReadZipCentralEntries(zipFile, &centralEntries, &centralCount) || centralCount == 0) {
+        fclose(zipFile);
+        free(centralEntries);
+        wprintf(L"unzip: invalid or unsupported ZIP directory\n");
+        return 1;
+    }
+
+    HANDLE extractionRoot = INVALID_HANDLE_VALUE;
+    if (!listOnly && !dryRun) {
+        extractionRoot = OpenExtractionRoot(outDir);
+        if (extractionRoot == INVALID_HANDLE_VALUE) {
+            fclose(zipFile);
+            free(centralEntries);
+            wprintf(L"unzip: cannot securely open extraction directory %s\n",
+                    outDir);
+            return 1;
+        }
+    }
+
+    int extractRc = 0;
+    for (size_t entryIndex = 0; !g_Interrupted && entryIndex < centralCount; entryIndex++) {
+        const ZipReadEntry *central = &centralEntries[entryIndex];
+        if (_fseeki64(zipFile, central->offset, SEEK_SET) != 0) {
+            extractRc = 1;
+            break;
+        }
+        ZipLocalHeader lhdr;
+        if (fread(&lhdr, 1, sizeof(lhdr), zipFile) != sizeof(lhdr) ||
+            lhdr.signature != 0x04034b50u) {
+            extractRc = 1;
+            break;
+        }
         char utf8Name[256] = {0};
         uint16_t readName = lhdr.nameLen < 255 ? lhdr.nameLen : 255;
-        if (readName > 0 && fread(utf8Name, 1, readName, zipFile) != readName) break;
+        if (readName > 0 && fread(utf8Name, 1, readName, zipFile) != readName) {
+            extractRc = 1;
+            break;
+        }
         if (lhdr.nameLen > readName && _fseeki64(zipFile, (long long)(lhdr.nameLen - readName), SEEK_CUR) != 0) break;
         if (lhdr.extraLen > 0 && _fseeki64(zipFile, (long long)lhdr.extraLen, SEEK_CUR) != 0) break;
+        lhdr.method = central->method;
+        lhdr.flags = central->flags;
+        lhdr.crc32 = central->crc32;
+        lhdr.compSize = central->compSize;
+        lhdr.uncompSize = central->size;
 
         wchar_t wName[MAX_PATH_LEN] = {0};
         MultiByteToWideChar(CP_UTF8, 0, utf8Name, -1, wName, _countof(wName));
@@ -899,6 +1386,7 @@ int Builtin_Unzip(wchar_t *args) {
                 if (base != wName) memmove(wName, base, (wcslen(base) + 1) * sizeof(wchar_t));
             }
             if (!IsPathSafeForExtraction(outDir, wName)) {
+                extractRc = 1;
                 if (_fseeki64(zipFile, (long long)lhdr.compSize, SEEK_CUR) != 0) break;
                 continue;
             }
@@ -917,8 +1405,7 @@ int Builtin_Unzip(wchar_t *args) {
             for (wchar_t *p = fullOut; *p; p++) if (*p == L'/') *p = L'\\';
 
             if (wName[0] && (wName[wcslen(wName) - 1] == L'/' || wName[wcslen(wName) - 1] == L'\\')) {
-                EnsureParentDirectories(fullOut);
-                CreateDirectoryW(fullOut, NULL);
+                EnsureExtractionDirectory(extractionRoot, wName);
             } else {
                 DWORD existAttr = GetFileAttributesW(fullOut);
                 if (existAttr != INVALID_FILE_ATTRIBUTES && !(existAttr & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -933,6 +1420,9 @@ int Builtin_Unzip(wchar_t *args) {
                         if (ch == L'c' || ch == L'C' || ch == L'q' || ch == L'Q') {
                             wprintf(L"unzip: Operation cancelled.\n");
                             fclose(zipFile);
+                            free(centralEntries);
+                            if (extractionRoot != INVALID_HANDLE_VALUE)
+                                CloseHandle(extractionRoot);
                             return 1;
                         }
                         if (ch == L'a' || ch == L'A') {
@@ -946,32 +1436,39 @@ int Builtin_Unzip(wchar_t *args) {
                 if (lhdr.uncompSize > maxExtractBytes - extractedBytes) {
                     wprintf(L"unzip: extraction exceeds %llu byte limit at %s\n", maxExtractBytes, wName);
                     fclose(zipFile);
+                    free(centralEntries);
+                    if (extractionRoot != INVALID_HANDLE_VALUE)
+                        CloseHandle(extractionRoot);
                     return 1;
                 }
-                EnsureParentDirectories(fullOut);
                 if (!quiet) wprintf(L"  extracting: %s\n", wName);
-                FILE *out = NULL;
-                if (_wfopen_s(&out, fullOut, L"wb") == 0 && out) {
+                FILE *out = OpenExtractionFile(extractionRoot, wName, noClobber);
+                if (out) {
                     uint32_t outCrc = 0;
                     int rc = CmdcZipDecompressStream(zipFile, lhdr.compSize, lhdr.method, out, &outCrc);
-                    fclose(out);
                     if (rc != CMDC_DEFLATE_OK) {
                         wprintf(L"  error decompressing %s\n", wName);
-                        DeleteFileW(fullOut);
+                        DeleteOpenedExtractionFile(out);
+                        extractRc = 1;
                     } else if (lhdr.crc32 != 0 && outCrc != lhdr.crc32) {
                         wprintf(L"  unzip: CRC-32 checksum mismatch on %s (expected %08x, got %08x)\n", wName, lhdr.crc32, outCrc);
-                        DeleteFileW(fullOut);
+                        DeleteOpenedExtractionFile(out);
+                        extractRc = 1;
                     } else {
                         extractedBytes += lhdr.uncompSize;
                     }
+                    fclose(out);
                 } else {
                     if (_fseeki64(zipFile, (long long)lhdr.compSize, SEEK_CUR) != 0) break;
                 }
             }
         }
     }
+    free(centralEntries);
     fclose(zipFile);
-    return 0;
+    if (extractionRoot != INVALID_HANDLE_VALUE) CloseHandle(extractionRoot);
+    if (g_Interrupted) extractRc = 1;
+    return extractRc;
 }
 
 /* ========================================================================= */

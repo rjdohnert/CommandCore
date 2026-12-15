@@ -38,7 +38,9 @@
 #include <stdarg.h>
 #include <crtdbg.h>
 
-#define CMDC_VERSION     L"2.6.6-2026"
+#include "cmdc_posix_runtime.h"
+
+#define CMDC_VERSION     L"2.6.7-2026"
 #define MAX_CMD_LEN      8192
 #define MAX_PATH_LEN     4096
 #define MAX_PIPE_STAGES  32
@@ -58,7 +60,7 @@ typedef struct SetlocalFrame SetlocalFrame;
 /* Script Execution Context */
 typedef struct ScriptContext {
     wchar_t scriptPath[MAX_PATH_LEN];
-    wchar_t args[MAX_SCRIPT_ARGS][MAX_CMD_LEN];
+    wchar_t *args[MAX_SCRIPT_ARGS];
     wchar_t allArgs[MAX_CMD_LEN];
     wchar_t gotoLabel[256];
     size_t argCount;
@@ -83,6 +85,12 @@ typedef struct ScriptContext {
     SetlocalFrame *localBase;
 } ScriptContext;
 
+/* Immutable transport view made available while a command is dispatched. */
+typedef struct CmdcCommandInvocation {
+    const CmdcPosixArgv *argv;
+    const wchar_t *raw;
+} CmdcCommandInvocation;
+
 /* Command Alias Entry */
 typedef struct AliasEntry {
     wchar_t name[128];
@@ -95,6 +103,7 @@ typedef struct SetlocalFrame {
     LPWCH envSnapshot;
     wchar_t dirSnapshot[MAX_PATH_LEN];
     bool delayedExpansionSnapshot;
+    void *shellStateSnapshot;
     struct SetlocalFrame *next;
 } SetlocalFrame;
 
@@ -106,6 +115,8 @@ typedef enum JobStatus {
     JOB_DONE
 } JobStatus;
 
+typedef struct CmdcSignalMailbox CmdcSignalMailbox;
+
 typedef struct JobEntry {
     int id;
     DWORD pid;
@@ -115,6 +126,7 @@ typedef struct JobEntry {
     JobStatus status;
     int exitCode;
     bool notified;
+    CmdcSignalMailbox *signalMailbox;
 } JobEntry;
 
 /* Global Shell State */
@@ -125,11 +137,12 @@ extern ScriptContext *g_CurrentScript;
 extern AliasEntry g_Aliases[64];
 extern wchar_t g_DirStack[16][MAX_PATH_LEN];
 extern size_t g_DirStackSize;
-extern wchar_t g_CommandHistory[HISTORY_SIZE][MAX_CMD_LEN];
+extern wchar_t *g_CommandHistory[HISTORY_SIZE];
 extern size_t g_HistoryStart;
 extern size_t g_HistoryCount;
 extern SetlocalFrame *g_SetlocalStack;
 extern bool g_DelayedExpansion;
+extern bool g_PrivilegedMode;
 extern bool g_AnsiVtEnabled;
 
 /* Job Control State & Management */
@@ -160,6 +173,7 @@ bool ReadTokenEx(wchar_t **pCursor, wchar_t *outTok, size_t maxLen, bool stripQu
 bool ReadPathToken(wchar_t **pCursor, wchar_t *outTok, size_t maxLen);
 bool ParseSignedInteger(const wchar_t *str, long long *outVal);
 bool ParseSinglePath(const wchar_t *args, wchar_t *outPath, size_t maxPathLen);
+bool PathHasReparseComponent(const wchar_t *path);
 bool ContainsSubstring(const wchar_t *str, const wchar_t *sub, bool ignoreCase);
 const wchar_t *FindSubstringI(const wchar_t *haystack, const wchar_t *needle);
 int ReadWideLine(FILE *stream, wchar_t **lineBuf, size_t *capacity);
@@ -168,6 +182,12 @@ wchar_t XdelReadChoice(void);
 bool XdelIsProtectedSystemPath(const wchar_t *dirPath, const wchar_t *filePat, bool recursive);
 void CmdcWriteAuditLog(const wchar_t *cmd, const wchar_t *action, const wchar_t *targetPath);
 bool CmdcRecycleFileOrDir(const wchar_t *path);
+bool ShellGetVariable(const wchar_t *name, wchar_t *outValue, size_t outSize);
+void ExpandPosixCommandVariables(const wchar_t *src, wchar_t *dst,
+                                 size_t dstSize);
+const CmdcCommandInvocation *CmdcCurrentCommandInvocation(void);
+const CmdcPosixArgv *CmdcCurrentCommandArgv(void);
+const wchar_t *CmdcCurrentCommandRaw(void);
 
 /* Command & Script Engine Forward Declarations */
 int ExecuteCommand(wchar_t *cmdLine);

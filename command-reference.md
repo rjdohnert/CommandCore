@@ -742,7 +742,7 @@ Displays the local Windows computer hostname.
 - **Syntax**: `hostname`
 - **Example**: `hostname`
 
-### `kill` (alias: `taskkill`)
+### `kill`
 Terminates a running process by its numeric Process ID (PID) or executable name.
 - **Syntax**: `kill [-f] <pid|process_name>`
 - **Flags**:
@@ -759,10 +759,20 @@ Displays the underlying Windows operating system version, build number, and kern
 - **Syntax**: `osver`
 - **Example**: `osver`
 
-### `ps` (alias: `tasklist`)
+### `ps`
 Lists all running system processes with Process IDs (PIDs), thread counts, and executable names. Supports optional text filtering.
 - **Syntax**: `ps [filter]`
 - **Example**: `ps clang`
+
+### `tasklist`
+Displays currently running processes in Windows `cmd` format with full support for `/M`, `/SVC`, `/V`, `/FI`, `/FO`, `/NH`, `/S`, `/U`, `/P`, and `/?` qualifiers.
+- **Syntax**: `tasklist [/S system [/U username [/P [password]]]] [/M [module] | /SVC | /V] [/FI filter] [/FO TABLE|LIST|CSV] [/NH]`
+- **Example**: `tasklist /V /FI "STATUS eq RUNNING" /FO CSV`
+
+### `taskkill`
+Terminates processes by PID (`/PID`), image name (`/IM`), or filter (`/FI`) with support for `/T` (process tree) and `/F` (forceful termination).
+- **Syntax**: `taskkill [/S system [/U username [/P [password]]]] { [/FI filter] [/PID processid | /IM imagename] } [/T] [/F]`
+- **Example**: `taskkill /F /IM notepad.exe /T`
 
 ### `reg`
 Queries, sets, or deletes keys and values in the Windows Registry.

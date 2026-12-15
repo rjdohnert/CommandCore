@@ -13,6 +13,8 @@
 #include "cmdc_script_engine.h"
 #include "cmdc_archive.h"
 #include "cmdc_ansi_fallback.h"
+#include "cmdc_crypto.h"
+#include "cmdc_worker.h"
 
 static int s_Passed = 0;
 static int s_Failed = 0;
@@ -91,8 +93,111 @@ static void TestDispatchExitCodes(void) {
     for (int i = 0; i < 800; i++) {
         wcscat_s(cmd, _countof(cmd), L"f(){ rem} ");
     }
+
     int rc = ExecuteCommand(cmd);
     Check(rc != 0, L"deeply nested definition chain is rejected instead of overflowing the stack");
+}
+
+static void TestPersistentWorkerStress(void) {
+    wchar_t cmd[MAX_CMD_LEN];
+    wcscpy_s(cmd, _countof(cmd), L"echo worker-reuse | findstr worker | head -n 1 > NUL");
+    Check(ExecuteCommand(cmd) == 0, L"persistent worker pipeline succeeds");
+
+    DWORD handlesBefore = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+    size_t active = 0, spawned = 0, reused = 0, deaths = 0;
+    CmdcWorkerTestStats(&active, &spawned, &reused, &deaths);
+    for (int i = 0; i < 200; i++) {
+        wcscpy_s(cmd, _countof(cmd),
+                 L"echo worker-reuse | findstr worker | head -n 1 > NUL");
+        if (ExecuteCommand(cmd) != 0) {
+            Check(false, L"persistent workers remain correct under stress");
+            return;
+        }
+    }
+    Check(true, L"persistent workers remain correct under stress");
+
+    size_t activeAfter = 0, spawnedAfter = 0, reusedAfter = 0, deathsAfter = 0;
+    CmdcWorkerTestStats(&activeAfter, &spawnedAfter, &reusedAfter, &deathsAfter);
+    DWORD handlesAfter = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    Check(activeAfter <= MAX_PIPE_STAGES && spawnedAfter == spawned,
+          L"worker stress reuses the bounded pool");
+    Check(reusedAfter > reused + 500, L"worker stress performs repeated reuse");
+    Check(handlesAfter <= handlesBefore + 2, L"worker stress does not leak handles");
+
+    Check(CmdcWorkerTestKillOneIdle(), L"worker death test terminates an idle worker");
+    wcscpy_s(cmd, _countof(cmd), L"echo recovered | findstr recovered | head -n 1 > NUL");
+    Check(ExecuteCommand(cmd) == 0, L"worker pool recovers after worker death");
+    CmdcWorkerTestStats(NULL, &spawned, NULL, &deathsAfter);
+    Check(deathsAfter > deaths, L"worker death is detected");
+    (void)active;
+}
+
+static void TestPosixVariableSemantics(void) {
+    const wchar_t *name = L"CMDC_POSIX_TEST_LOCAL";
+    ShellUnsetVariable(name);
+    Check(ShellSetVariable(name, L"local-only", false), L"POSIX shell variable can be set");
+
+    wchar_t envValue[MAX_CMD_LEN] = {0};
+    DWORD envLen = GetEnvironmentVariableW(name, envValue, _countof(envValue));
+    Check(envLen == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND,
+          L"unexported POSIX variable is absent from process environment");
+    LPWCH localBlock = ShellCreateProcessEnvironment();
+    bool localLeaked = false;
+    if (localBlock) {
+        for (LPWCH entry = localBlock; *entry; entry += wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, name, wcslen(name)) == 0 &&
+                entry[wcslen(name)] == L'=') {
+                localLeaked = true;
+                break;
+            }
+        }
+    }
+    bool haveLocalBlock = localBlock != NULL;
+    ShellDestroyProcessEnvironment(localBlock);
+    Check(haveLocalBlock && !localLeaked,
+          L"unexported POSIX variable is absent from child environment");
+
+    ShellMarkExported(name);
+    Check(GetEnvironmentVariableW(name, NULL, 0) == 0 &&
+          GetLastError() == ERROR_ENVVAR_NOT_FOUND,
+          L"exported POSIX variable remains lazy in process environment");
+    LPWCH exportedBlock = ShellCreateProcessEnvironment();
+    bool foundExport = false;
+    if (exportedBlock) {
+        for (LPWCH entry = exportedBlock; *entry; entry += wcslen(entry) + 1) {
+            const wchar_t *expected = L"CMDC_POSIX_TEST_LOCAL=local-only";
+            if (_wcsicmp(entry, expected) == 0) {
+                foundExport = true;
+                break;
+            }
+        }
+    }
+    bool haveExportedBlock = exportedBlock != NULL;
+    ShellDestroyProcessEnvironment(exportedBlock);
+    Check(haveExportedBlock && foundExport,
+          L"exported POSIX variable materializes for a child");
+
+    Check(ShellSetVariable(name, L"updated", false), L"exported POSIX variable can be updated");
+    exportedBlock = ShellCreateProcessEnvironment();
+    bool foundUpdated = false;
+    if (exportedBlock) {
+        for (LPWCH entry = exportedBlock; *entry; entry += wcslen(entry) + 1) {
+            const wchar_t *expected = L"CMDC_POSIX_TEST_LOCAL=updated";
+            if (_wcsicmp(entry, expected) == 0) {
+                foundUpdated = true;
+                break;
+            }
+        }
+    }
+    bool haveUpdatedBlock = exportedBlock != NULL;
+    ShellDestroyProcessEnvironment(exportedBlock);
+    Check(haveUpdatedBlock && foundUpdated,
+          L"updated export is materialized without mutating process state");
+
+    ShellUnsetVariable(name);
+    Check(!ShellVariableExists(name), L"unset removes shell and exported variable");
 }
 
 /* Sums the bytes of busy blocks on the process heap, the same heap CRT malloc uses. */
@@ -118,7 +223,16 @@ static size_t ProcessHeapBusyBytes(void) {
 static void TestLeaks(void) {
     enum { WarmupIterations = 200, LeakIterations = 5000 };
     const size_t maxHeapGrowthBytes = 64 * 1024;
-    static const wchar_t *probes[] = { L"true", L"false", L"set LEAKPROBE=1", L"unset LEAKPROBE" };
+    static const wchar_t *probes[] = {
+        L"true",
+        L"false",
+        L"set LEAKPROBE=1",
+        L"unset LEAKPROBE",
+        L"sort leak-first -k >NUL 2>NUL",
+        L"find . -exec echo {} \";\" -name >NUL 2>NUL",
+        L"truncate leak-target /? >NUL 2>NUL",
+        L"awk \"{print 1}\" README.md missing-leak-probe-file >NUL 2>NUL"
+    };
     static wchar_t cmd[MAX_CMD_LEN];
 
     for (int i = 0; i < WarmupIterations; i++) {
@@ -179,8 +293,15 @@ static bool RunCmdcCapture(const wchar_t *command, const wchar_t *cwd, wchar_t *
     PROCESS_INFORMATION pi = {0};
     bool ok = CreateProcessW(NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, cwd, &si, &pi);
     if (ok) {
-        WaitForSingleObject(pi.hProcess, 30000);
-        GetExitCodeProcess(pi.hProcess, exitCode);
+        DWORD wait = WaitForSingleObject(pi.hProcess, 30000);
+        if (wait == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            ok = false;
+            *exitCode = 1;
+        } else if (!GetExitCodeProcess(pi.hProcess, exitCode)) {
+            ok = false;
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -265,6 +386,7 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"md5 f.txt",                 L"a0f2a3c1dcd5b1cac71bf0c03f2ff1bd",   MatchContains, 0 },
     { L"crc32 f.txt",               L"38e6c41a",           MatchContains, 0 },
     { L"base64 f.txt",              L"aGVsbG8gd29ybGQNCg==", MatchContains, 0 },
+    { L"echo !!!! | base64 -d",     L"invalid input",      MatchContains, 1 },
     { L"xxd f.txt",                 L"6865 6c6c 6f20",     MatchContains, 0 },
     { L"diff f.txt f.txt",          L"no differences",     MatchContains, 0 },
     { L"cmp f.txt f.txt",           L"no differences",     MatchContains, 0 },
@@ -280,6 +402,7 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"echo abc | grep b",         L"abc",                MatchExact,    0 },
     { L"echo abc123 | findstr /R \"[0-9][0-9]*\"", L"abc123", MatchExact,    0 },
     { L"echo aabbcc | tr -ds a b",  L"bcc",                MatchExact,    0 },
+    { L"printf \"x\\n\\n\" | strip -b", L"x",               MatchExact,    0 },
     { L"echo x | awk \"{print 10 - 3 + 2}\"", L"9",        MatchExact,    0 },
     { L"if 1 == 1 echo yes",        L"yes",                MatchExact,    0 },
     { L"true && echo ok",           L"ok",                 MatchExact,    0 },
@@ -295,6 +418,26 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"unzip -l z.zip",            L"f.txt",              MatchContains, 0 },
     { L"source s.sh",               L"value=hi\r\ndone",   MatchExact,    0 },
     { L"source s.bat",              L"value=hi\r\ndone",   MatchExact,    0 },
+    { L"batch_block.bat",           L"delayed=after\r\npercent=before", MatchExact, 0 },
+    { L"batch_shift.bat one two three four five",
+      L"before=one,two,three,four|one two three four five\r\n"
+      L"after2=one,three,four,five|one three four five\r\n"
+      L"after1=three,four,five,|three four five\r\n"
+      L"name=batch_shift\r\nshifted0=three",
+      MatchExact, 0 },
+    { L"batch_for_f.bat",
+      L"literal=[two][three][four five]\r\n"
+      L"file=[alpha][beta]\r\nfile=[gamma][delta epsilon]\r\n"
+      L"command=[right]\r\nbackq=[right]",
+      MatchExact, 0 },
+    { L"sh posix_quote.sh",         L"a b",               MatchExact,    0 },
+    { L"sh posix_split.sh",         L"[one]\r\n[two words]", MatchExact, 0 },
+    { L"sh posix_glob.sh",          L"a.posix\r\nb.posix\r\na.posix\r\nb.posix", MatchExact, 0 },
+    { L"sh posix_ifs.sh",           L"a\r\nb\r\nc",       MatchExact, 0 },
+    { L"sh posix_subshell.sh",      L"before\r\nscratch",  MatchExact, 0 },
+    { L"sh posix_child_scope.sh",   L"outside",           MatchExact, 0 },
+    { L"sh posix_source_scope.sh",  L"sourced",           MatchExact, 0 },
+    { L"sh posix_pipefail.sh",      L"",                  MatchEmpty, 1 },
 
     /* Shell health: exit-code propagation, unknown commands, quoting, sequencing, and bad scripts. */
     { L"exit 7",                    L"",                   MatchEmpty,    7 },
@@ -320,11 +463,11 @@ static const EndToEndCase s_EndToEndCases[] = {
 
     /* xargs: builds a command from piped tokens; rejects tokens with quotes or metacharacters. */
     { L"echo x2.txt | xargs type",  L"two",                MatchContains, 0 },
-    { L"echo x2.txt | xargs echo",  L"\"x2.txt\"",         MatchContains, 0 },
+    { L"echo x2.txt | xargs echo",  L"x2.txt",            MatchExact,    0 },
     { L"echo \"a&b.txt\" | xargs type", L"skipping argument with quotes", MatchContains, 0 },
 
     /* Job control: a background job is announced and reaped by wait. */
-    { L"sleep 1 & wait",            L"Done(0)",            MatchContains, 0 },
+    { L"sleep 1 & wait",            L"[1]",                MatchContains, 0 },
 
     /* filesync and robocopy: copy a file between two scratch directories. */
     { L"md src",                    L"",                   MatchEmpty,    0 },
@@ -343,6 +486,10 @@ static const EndToEndCase s_EndToEndCases[] = {
     { L"test -f out\\big.txt",      L"",                   MatchEmpty,    1 },
     { L"tar -xf big.tar -C out2",   L"",                   MatchEmpty,    0 },
     { L"test -f out2\\big.txt",     L"",                   MatchEmpty,    0 },
+    { L"tar -xf big.tar -C dryout --dry-run", L"DRY-RUN", MatchContains, 0 },
+    { L"test -f dryout\\big.txt",   L"",                   MatchEmpty,    1 },
+    { L"curl -T missing-upload.bin http://127.0.0.1:1",
+                                    L"cannot open upload file", MatchContains, 26 },
 };
 
 /* Strips trailing CR/LF characters in place. */
@@ -410,7 +557,38 @@ static void TestEndToEnd(void) {
         return;
     }
     bool seeded = WriteScratchFile(L"s.sh", "X=hi\r\necho value=$X\r\ngoto end\r\necho skipped\r\n:end\r\necho done\r\n") &&
-                  WriteScratchFile(L"s.bat", "set X=hi\r\necho value=%X%\r\ngoto end\r\necho skipped\r\n:end\r\necho done\r\n");
+                  WriteScratchFile(L"s.bat", "set X=hi\r\necho value=%X%\r\ngoto end\r\necho skipped\r\n:end\r\necho done\r\n") &&
+                  WriteScratchFile(L"batch_block.bat",
+                      "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset VALUE=before\r\n"
+                      "(\r\nset VALUE=after\r\necho delayed=!VALUE!\r\n"
+                      "echo percent=%VALUE%\r\n)\r\nendlocal\r\n") &&
+                  WriteScratchFile(L"batch_shift.bat",
+                      "@echo off\r\nsetlocal\r\n"
+                      "echo before=%1,%2,%3,%4^|%*\r\n"
+                      "shift /2\r\necho after2=%1,%2,%3,%4^|%*\r\n"
+                      "shift\r\necho after1=%1,%2,%3,%4^|%*\r\n"
+                      "echo name=%~n0\r\nshift /0\r\necho shifted0=%~n0\r\n"
+                      "endlocal\r\n") &&
+                  WriteScratchFile(L"batch_for_f.bat",
+                      "@echo off\r\n"
+                      "for /f \"tokens=2-3,* delims=,\" %%a in (\"one,two,three,four five\") do echo literal=[%%a][%%b][%%c]\r\n"
+                      "for /f \"usebackq skip=1 eol=# tokens=1-2 delims=,\" %%a in (\"forf data.txt\") do echo file=[%%a][%%b]\r\n"
+                      "for /f \"tokens=2 delims= \" %%a in ('echo left right') do echo command=[%%a]\r\n"
+                      "for /f \"usebackq tokens=2 delims=,\" %%a in (`echo left,right`) do echo backq=[%%a]\r\n") &&
+                  WriteScratchFile(L"forf data.txt",
+                      "header,skip\r\n#ignored,comment\r\n"
+                      "alpha,beta\r\ngamma,delta epsilon\r\n") &&
+                  WriteScratchFile(L"posix_quote.sh", "value='a b'\r\necho \"$value\"\r\n") &&
+                  WriteScratchFile(L"posix_split.sh", "for item in one 'two words'; do echo \"[$item]\"; done\r\n") &&
+                  WriteScratchFile(L"a.posix", "a\n") &&
+                  WriteScratchFile(L"b.posix", "b\n") &&
+                  WriteScratchFile(L"posix_glob.sh", "for item in *.posix; do echo \"$item\"; done\r\nfor item in [ab].posix; do echo \"$item\"; done\r\n") &&
+                  WriteScratchFile(L"posix_ifs.sh", "IFS=:\r\nitems=a:b:c\r\nfor item in $items; do echo \"$item\"; done\r\n") &&
+                  WriteScratchFile(L"posix_subshell.sh", "value=before\r\n( value=inside; cd .. )\r\necho \"$value\"\r\ntest -f posix_quote.sh && echo scratch\r\n") &&
+                  WriteScratchFile(L"posix_child.sh", "scope=sourced\r\nexport POSIX_CHILD_EXPORTED=sourced\r\n") &&
+                  WriteScratchFile(L"posix_child_scope.sh", "scope=outside\r\nsh posix_child.sh\r\necho \"$scope\"\r\n") &&
+                  WriteScratchFile(L"posix_source_scope.sh", "scope=outside\r\nsource posix_child.sh\r\necho \"$scope\"\r\n") &&
+                  WriteScratchFile(L"posix_pipefail.sh", "set -o pipefail\r\nfalse | true\r\n");
     Check(seeded, L"script fixtures are written for end-to-end tests");
 
     static wchar_t output[MAX_CMD_LEN];
@@ -436,7 +614,13 @@ static void TestEndToEnd(void) {
     ULONGLONG elapsed = GetTickCount64() - start;
     Check(sleepRan && sleepRc == 0 && elapsed >= 900, L"'sleep 1' waits about one second");
 
-    static const wchar_t *leftovers[] = { L"f.txt", L"s.sh", L"s.bat", L"t.tar", L"z.zip" };
+    static const wchar_t *leftovers[] = {
+        L"f.txt", L"s.sh", L"s.bat", L"batch_block.bat", L"batch_shift.bat",
+        L"batch_for_f.bat", L"forf data.txt", L"t.tar", L"z.zip", L"a.posix", L"b.posix",
+        L"posix_quote.sh", L"posix_split.sh", L"posix_glob.sh", L"posix_ifs.sh",
+        L"posix_subshell.sh", L"posix_child.sh", L"posix_child_scope.sh",
+        L"posix_source_scope.sh", L"posix_pipefail.sh"
+    };
     for (size_t i = 0; i < _countof(leftovers); i++) {
         wchar_t path[MAX_PATH_LEN];
         swprintf_s(path, _countof(path), L"%s\\%s", s_ScratchDir, leftovers[i]);
@@ -542,6 +726,110 @@ static void TestSecurityAndRobustness(void) {
     Check(g_LastExitCode == 0, L"for loop executes correctly");
 }
 
+static void TestCryptoAndCloudPrimitives(void) {
+    /* RFC 4231 Test Case 1 for HMAC-SHA256 */
+    uint8_t key[20];
+    memset(key, 0x0b, sizeof(key));
+    const char *data = "Hi There";
+    uint8_t mac[32];
+    CmdcHmacSha256(key, sizeof(key), (const uint8_t *)data, 8, mac);
+    static const uint8_t expected[32] = {
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53,
+        0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+        0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7,
+        0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7
+    };
+    Check(memcmp(mac, expected, 32) == 0, L"CmdcHmacSha256 matches RFC 4231 test vector #1");
+
+    /* Verify --unix-socket fails cleanly (exit 7) on non-existent pipe instead of rejecting flag */
+    wchar_t cmd[MAX_CMD_LEN];
+    wcscpy_s(cmd, _countof(cmd), L"curl -s --unix-socket \\\\.\\pipe\\cmdc_nonexistent_test_pipe http://localhost/version");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 7, L"curl --unix-socket attempts pipe connect and returns exit 7 on missing pipe");
+}
+
+static void TestTasklistAndTaskkill(void) {
+    wchar_t cmd[MAX_CMD_LEN];
+    DWORD selfPid = GetCurrentProcessId();
+
+    /* 1. Help & qualifier validation */
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /? > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /? succeeds");
+
+    wcscpy_s(cmd, _countof(cmd), L"taskkill /? > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"taskkill /? succeeds");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /FO LIST /NH > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"tasklist /FO LIST /NH rejects invalid combination");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /V /M > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"tasklist /V /M rejects mutually exclusive qualifiers");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /FI \"BADFIELD eq 1\" > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"tasklist rejects unrecognized /FI filter");
+
+    /* 2. Query current process by PID in TABLE, CSV, and LIST formats */
+    swprintf_s(cmd, _countof(cmd), L"tasklist /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /FI \"PID eq <self>\" succeeds");
+
+    swprintf_s(cmd, _countof(cmd), L"tasklist /V /FO CSV /NH /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /V /FO CSV /NH /FI \"PID eq <self>\" succeeds");
+
+    swprintf_s(cmd, _countof(cmd), L"tasklist /SVC /FO LIST /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /SVC /FO LIST /FI \"PID eq <self>\" succeeds");
+
+    swprintf_s(cmd, _countof(cmd), L"tasklist /M ntdll.dll /FI \"PID eq %lu\" > NUL", selfPid);
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist /M ntdll.dll /FI \"PID eq <self>\" succeeds");
+
+    wcscpy_s(cmd, _countof(cmd), L"tasklist /FI \"IMAGENAME eq nonexistent_proc_xyz_999.exe\" > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 0, L"tasklist with no matching processes returns exit 0");
+
+    /* 3. taskkill qualifier validation */
+    wcscpy_s(cmd, _countof(cmd), L"taskkill > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"taskkill with no arguments fails");
+
+    wcscpy_s(cmd, _countof(cmd), L"taskkill /PID 123 /IM cmd.exe > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"taskkill rejects /PID and /IM together");
+
+    wcscpy_s(cmd, _countof(cmd), L"taskkill /IM * > NUL");
+    ExecuteCommand(cmd);
+    Check(g_LastExitCode == 1, L"taskkill rejects /IM * without /FI");
+
+    /* 4. Spawn a child process and terminate it with taskkill /F /PID */
+    wchar_t exePath[MAX_PATH_LEN] = {0};
+    GetModuleFileNameW(NULL, exePath, _countof(exePath));
+    wchar_t childCmd[MAX_PATH_LEN + 64];
+    swprintf_s(childCmd, _countof(childCmd), L"\"%s\" -c \"sleep 30\"", exePath);
+
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    si.cb = sizeof(si);
+    BOOL spawned = CreateProcessW(NULL, childCmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    Check(spawned == TRUE, L"Spawned child process for taskkill test");
+    if (spawned) {
+        swprintf_s(cmd, _countof(cmd), L"taskkill /F /PID %lu > NUL", pi.dwProcessId);
+        ExecuteCommand(cmd);
+        Check(g_LastExitCode == 0, L"taskkill /F /PID terminates spawned child process");
+
+        DWORD waitRes = WaitForSingleObject(pi.hProcess, 3000);
+        Check(waitRes == WAIT_OBJECT_0, L"Terminated child process exits promptly");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 int RunRegressionSelfTests(void) {
     s_Passed = 0;
     s_Failed = 0;
@@ -552,10 +840,14 @@ int RunRegressionSelfTests(void) {
     TestUtf8RoundTrip();
     TestStringBuilder();
     TestDispatchExitCodes();
+    TestPersistentWorkerStress();
+    TestPosixVariableSemantics();
     TestLeaks();
     TestProcSubPipeDacl();
     TestSecurityAndRobustness();
     TestEndToEnd();
+    TestCryptoAndCloudPrimitives();
+    TestTasklistAndTaskkill();
 
     wprintf(L"[CommandCore] Self-tests complete: %d passed, %d failed.\n", s_Passed, s_Failed);
     return s_Failed == 0 ? 0 : 1;

@@ -8,6 +8,7 @@
  */
 
 #include "cmdc_core_utils.h"
+#include "cmdc_path_cache.h"
 
 /* Global Shell State Definition */
 volatile BOOL g_Interrupted = FALSE;
@@ -17,11 +18,12 @@ ScriptContext *g_CurrentScript = NULL;
 AliasEntry g_Aliases[64] = {0};
 wchar_t g_DirStack[16][MAX_PATH_LEN] = {{0}};
 size_t g_DirStackSize = 0;
-wchar_t g_CommandHistory[HISTORY_SIZE][MAX_CMD_LEN] = {{0}};
+wchar_t *g_CommandHistory[HISTORY_SIZE] = {NULL};
 size_t g_HistoryStart = 0;
 size_t g_HistoryCount = 0;
 SetlocalFrame *g_SetlocalStack = NULL;
 bool g_DelayedExpansion = false;
+bool g_PrivilegedMode = false;
 JobEntry g_Jobs[MAX_JOBS] = {{0}};
 size_t g_JobCount = 0;
 int g_CurrentJobId = 0;
@@ -39,35 +41,7 @@ wchar_t *TrimWhitespace(wchar_t *str) {
 }
 
 bool ReadTokenEx(wchar_t **pCursor, wchar_t *outTok, size_t maxLen, bool stripQuotes) {
-    if (!pCursor || !*pCursor || !**pCursor || !outTok || maxLen == 0) return false;
-    wchar_t *p = *pCursor;
-    while (*p == L' ' || *p == L'\t') p++;
-    if (!*p) {
-        *pCursor = p;
-        return false;
-    }
-
-    size_t ti = 0;
-    bool inQuote = false;
-
-    while (*p && (inQuote || (*p != L' ' && *p != L'\t'))) {
-        if (*p == L'\"') {
-            inQuote = !inQuote;
-            if (!stripQuotes && ti < maxLen - 1) {
-                outTok[ti++] = *p;
-            }
-            p++;
-            continue;
-        }
-        if (ti < maxLen - 1) {
-            outTok[ti++] = *p;
-        }
-        p++;
-    }
-    outTok[ti] = L'\0';
-    while (*p == L' ' || *p == L'\t') p++;
-    *pCursor = p;
-    return true;
+    return CmdcPosixReadToken(pCursor, outTok, maxLen, stripQuotes);
 }
 
 bool ReadPathToken(wchar_t **pCursor, wchar_t *outTok, size_t maxLen) {
@@ -97,26 +71,7 @@ bool ParseUnsignedCount(const wchar_t *text, unsigned long long *value) {
 }
 
 bool MatchWildcard(const wchar_t *pat, const wchar_t *str) {
-    if (!pat || !str) return false;
-    const wchar_t *starPat = NULL;
-    const wchar_t *starStr = NULL;
-
-    while (*str) {
-        if (*pat == L'*') {
-            starPat = ++pat;
-            starStr = str;
-        } else if (*pat == L'?' || towlower(*pat) == towlower(*str)) {
-            pat++;
-            str++;
-        } else if (starPat) {
-            pat = starPat;
-            str = ++starStr;
-        } else {
-            return false;
-        }
-    }
-    while (*pat == L'*') pat++;
-    return *pat == L'\0';
+    return CmdcPosixMatchWildcard(pat, str);
 }
 
 void EnsureExtendedPathPrefix(wchar_t *path, size_t maxLen) {
@@ -154,6 +109,50 @@ bool ParseSinglePath(const wchar_t *rawPath, wchar_t *outPath, size_t outCount) 
     bool ok = (wcscpy_s(outPath, outCount, trimmed) == 0);
     if (ok) EnsureExtendedPathPrefix(outPath, outCount);
     return ok;
+}
+
+bool PathHasReparseComponent(const wchar_t *path) {
+    if (!path || !*path || wcslen(path) >= MAX_PATH_LEN) return true;
+
+    wchar_t full[MAX_PATH_LEN];
+    DWORD fullLen = GetFullPathNameW(path, _countof(full), full, NULL);
+    if (fullLen == 0 || fullLen >= _countof(full)) return true;
+
+    size_t prefix = 0;
+    if (wcsncmp(full, L"\\\\?\\UNC\\", 8) == 0) {
+        const wchar_t *p = full + 8;
+        while (*p && *p != L'\\') p++;
+        if (*p) p++;
+        while (*p && *p != L'\\') p++;
+        prefix = (size_t)(p - full);
+    } else if (wcsncmp(full, L"\\\\?\\", 4) == 0) {
+        prefix = (wcslen(full) > 6 && full[5] == L':' && full[6] == L'\\') ? 6 : 4;
+    } else if (full[0] == L'\\' && full[1] == L'\\') {
+        const wchar_t *p = full + 2;
+        while (*p && *p != L'\\') p++;
+        if (*p) p++;
+        while (*p && *p != L'\\') p++;
+        prefix = (size_t)(p - full);
+    } else if (iswalpha(full[0]) && full[1] == L':') {
+        prefix = 2;
+    }
+
+    for (wchar_t *p = full + prefix; *p; p++) {
+        if (*p != L'\\') continue;
+        *p = L'\0';
+        if (full[0]) {
+            DWORD attrs = GetFileAttributesW(full);
+            *p = L'\\';
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+        } else {
+            *p = L'\\';
+        }
+    }
+
+    DWORD attrs = GetFileAttributesW(full);
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
 bool ParsePathPair(wchar_t *args, wchar_t *source, wchar_t *destination) {
@@ -199,6 +198,7 @@ int ReadWideLine(FILE *stream, wchar_t **lineBuf, size_t *capacity) {
             break;
         }
         if (pos + 2 >= *capacity) {
+            if (*capacity > SIZE_MAX / (2 * sizeof(wchar_t))) return -1;
             size_t newCap = *capacity * 2;
             wchar_t *newBuf = (wchar_t *)realloc(*lineBuf, newCap * sizeof(wchar_t));
             if (!newBuf) {
@@ -231,69 +231,39 @@ bool EnsureParentDirectories(const wchar_t *filePath) {
             *p = L'\\';
         }
     }
+    CmdcPathCacheInvalidate();
     return true;
 }
 
 void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
-    if (!src || !dst || dstSize == 0) return;
-    dst[0] = L'\0';
+    (void)CmdcPathCacheTranslate(src, dst, dstSize);
+}
 
-    /* Strip surrounding quotes if present */
-    const wchar_t *s = src;
-    size_t sLen = wcslen(src);
-    wchar_t unquoted[MAX_PATH_LEN] = {0};
-    if (sLen >= 2 && s[0] == L'"' && s[sLen - 1] == L'"') {
-        if (sLen - 2 >= _countof(unquoted)) return;
-        wcsncpy_s(unquoted, _countof(unquoted), s + 1, sLen - 2);
-        s = unquoted;
-        sLen = wcslen(s);
-    }
+typedef struct CmdcGlobAdapter {
+    CmdcPosixWordSink emit;
+    void *context;
+} CmdcGlobAdapter;
 
-    /* 1. /dev/null, \dev\null, dev/null -> NUL */
-    if (_wcsicmp(s, L"/dev/null") == 0 || _wcsicmp(s, L"\\dev\\null") == 0 ||
-        _wcsicmp(s, L"dev/null") == 0 || _wcsicmp(s, L"dev\\null") == 0) {
-        wcscpy_s(dst, dstSize, L"NUL");
-        return;
-    }
+static bool CmdcEmitCachedGlob(void *context, const wchar_t *path) {
+    CmdcGlobAdapter *adapter = (CmdcGlobAdapter *)context;
+    return adapter->emit(adapter->context, path);
+}
 
-    /* 2. /tmp, \tmp, /tmp/..., \tmp\... -> %TEMP%\... */
-    if (_wcsicmp(s, L"/tmp") == 0 || _wcsicmp(s, L"\\tmp") == 0) {
-        wchar_t tempDir[MAX_PATH_LEN] = {0};
-        DWORD tlen = GetTempPathW(_countof(tempDir), tempDir);
-        while (tlen > 0 && (tempDir[tlen - 1] == L'\\' || tempDir[tlen - 1] == L'/')) {
-            tempDir[--tlen] = L'\0';
-        }
-        wcscpy_s(dst, dstSize, tempDir);
-        return;
-    }
-    if (_wcsnicmp(s, L"/tmp/", 5) == 0 || _wcsnicmp(s, L"\\tmp\\", 5) == 0) {
-        wchar_t tempDir[MAX_PATH_LEN] = {0};
-        GetTempPathW(_countof(tempDir), tempDir);
-        swprintf_s(dst, dstSize, L"%s%s", tempDir, s + 5);
-        for (wchar_t *p = dst; *p; p++) {
-            if (*p == L'/') *p = L'\\';
-        }
-        return;
-    }
+static int CmdcExpandWindowsGlob(void *context, const wchar_t *token,
+                                 CmdcPosixWordSink emit, void *emitContext) {
+    CmdcGlobAdapter adapter = {emit, emitContext};
+    (void)context;
+    return CmdcPathCacheGlob(token, CmdcEmitCachedGlob, &adapter);
+}
 
-    /* 3. Unix drive letters: /[a-zA-Z]/... -> [A-Z]:\... */
-    if (s[0] == L'/' && iswalpha(s[1]) && (s[2] == L'/' || s[2] == L'\0')) {
-        wchar_t drive = (wchar_t)towupper(s[1]);
-        if (s[2] == L'/') {
-            swprintf_s(dst, dstSize, L"%c:\\%s", drive, s + 3);
-        } else {
-            swprintf_s(dst, dstSize, L"%c:", drive);
-        }
-        for (wchar_t *p = dst; *p; p++) {
-            if (*p == L'/') *p = L'\\';
-        }
-        return;
+bool ExpandPosixCommandWords(const wchar_t *src, wchar_t *dst, size_t dstSize) {
+    wchar_t configuredIfs[MAX_CMD_LEN] = {0};
+    const wchar_t *ifs = NULL;
+    if (ShellGetVariable(L"IFS", configuredIfs, _countof(configuredIfs))) {
+        ifs = configuredIfs;
     }
-
-    /* 4. Default: copy verbatim */
-    if (wcslen(s) < dstSize) {
-        wcscpy_s(dst, dstSize, s);
-    }
+    return CmdcPosixExpandWords(src, dst, dstSize, ifs,
+                                CmdcExpandWindowsGlob, NULL);
 }
 
 /* ========================================================================= */
@@ -303,6 +273,7 @@ void NormalizePosixPath(const wchar_t *src, wchar_t *dst, size_t dstSize) {
 void CmdcSbInit(CmdcStringBuilder *sb, size_t initialCapacity) {
     if (!sb) return;
     if (initialCapacity == 0) initialCapacity = 128;
+    if (initialCapacity > SIZE_MAX / sizeof(wchar_t) - 1) initialCapacity = 128;
     sb->data = (wchar_t *)malloc((initialCapacity + 1) * sizeof(wchar_t));
     if (sb->data) {
         sb->data[0] = L'\0';
@@ -321,6 +292,7 @@ void CmdcSbAppend(CmdcStringBuilder *sb, const wchar_t *str) {
 void CmdcSbAppendChar(CmdcStringBuilder *sb, wchar_t ch) {
     if (!sb) return;
     if (sb->length + 1 >= sb->capacity) {
+        if (sb->capacity > SIZE_MAX / (2 * sizeof(wchar_t)) - 1) return;
         size_t newCap = sb->capacity ? sb->capacity * 2 : 128;
         wchar_t *newData = (wchar_t *)realloc(sb->data, (newCap + 1) * sizeof(wchar_t));
         if (!newData) return;
@@ -334,10 +306,17 @@ void CmdcSbAppendChar(CmdcStringBuilder *sb, wchar_t ch) {
 void CmdcSbAppendN(CmdcStringBuilder *sb, const wchar_t *str, size_t n) {
     if (!sb || !str || n == 0) return;
     /* Bound lengths so capacity doubling and byte-size math cannot overflow size_t. */
-    if (n > SIZE_MAX / 8 || sb->length > SIZE_MAX / 8 - n) return;
+    if (n > SIZE_MAX / sizeof(wchar_t) - 1 ||
+        sb->length > SIZE_MAX / sizeof(wchar_t) - n - 1) return;
     if (sb->length + n >= sb->capacity) {
         size_t newCap = (sb->capacity ? sb->capacity * 2 : 128);
-        while (newCap <= sb->length + n) newCap *= 2;
+        while (newCap <= sb->length + n) {
+            if (newCap > SIZE_MAX / (2 * sizeof(wchar_t)) - 1) {
+                newCap = sb->length + n;
+                break;
+            }
+            newCap *= 2;
+        }
         wchar_t *newData = (wchar_t *)realloc(sb->data, (newCap + 1) * sizeof(wchar_t));
         if (!newData) return;
         sb->data = newData;

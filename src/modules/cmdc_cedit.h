@@ -26,6 +26,7 @@ void RenderShellPrompt(void);
 void AddHistoryEntry(const wchar_t *cmd);
 void LoadHistoryFile(void);
 void SaveHistoryFile(void);
+void HistoryCleanup(void);
 int Builtin_History(wchar_t *args);
 
 #endif /* CMDC_CEDIT_H */
