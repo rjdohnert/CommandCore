@@ -1,3 +1,5 @@
+<img width="500" height="256" alt="image" src="https://github.com/user-attachments/assets/034147a7-dc1f-43ef-ba7e-009d9f45156c" />
+
 # CommandCore (`cmdc`)
 
 **CommandCore (`cmdc.exe`)** is a standalone, zero-dependency Windows command processor, coreutils toolkit, and hybrid **DOS Batch + POSIX `sh`** shell written in pure C against the native Win32 API.
