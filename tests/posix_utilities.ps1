@@ -102,3 +102,5 @@ try {
 } finally {
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 }
+
+exit 0
